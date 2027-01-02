@@ -24,8 +24,12 @@ export function createHeartbeatQueueTestDependencies(db: Db): QueueTestDependenc
   const state = createHeartbeatRunState(db);
   const preparation = createHeartbeatRunPreparation(db);
   const admission = createWakeQueue(db, {
-    resolveResponsibleUserId: async () => { throw new Error("Unexpected wake promotion"); },
-    getRoutineEnv: async () => { throw new Error("Unexpected wake promotion"); },
+    resolveResponsibleUserId: async (input) => {
+      const userId = input.issue?.responsibleUserId ?? (input.requestedByActorType === "user" ? input.requestedByActorId : null);
+      if (userId) return userId;
+      throw new Error("Unexpected wake promotion");
+    },
+    getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
     resolveSessionBeforeForWakeup: async () => null,
     wakeAdmissionHelpers: { filterZombieCoalesceTarget, mergeCoalescedContextSnapshot,
       shouldDeferFollowupWakeForSameIssue, shouldQueueFollowupForRunningIssueWake },
@@ -64,6 +68,7 @@ export function createHeartbeatQueueTestDependencies(db: Db): QueueTestDependenc
     wakeQueue: {
       preflightIssueWake: vi.fn(admission.preflightIssueWake),
       admitIssueWake: vi.fn(admission.admitIssueWake),
+      resumeStrandedDeferredWakes: vi.fn(admission.resumeStrandedDeferredWakes),
     },
     activeRunExecutions: new Set<string>(),
     activeRunExecutionPromises: new Set<Promise<void>>(),

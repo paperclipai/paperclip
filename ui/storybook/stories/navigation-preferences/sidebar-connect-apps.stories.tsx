@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { DesignPageShell } from "@/components/DesignPageShell";
+import { DesignPageShell } from "../../support/DesignPageShell";
 import { DesignSidebar, type DesignSidebarRecentTask } from "@/components/DesignSidebar";
 import { SidebarAccountMenu } from "@/components/SidebarAccountMenu";
 import {

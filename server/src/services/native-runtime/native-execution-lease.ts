@@ -356,13 +356,18 @@ type RenewalInput = {
   confirmedDeadline?: number;
   onLost: () => Promise<unknown>;
 };
-export interface NativeExecutionLeaseRenewal { stop(): Promise<void>; remainingMs(): number; }
+export interface NativeExecutionLeaseRenewal {
+  stop(): Promise<void>;
+  remainingMs(): number;
+  onRenewed(listener: () => void): () => void;
+}
 
 type RenewalState = {
   input: RenewalInput; references: number;
   pending: Promise<void>; busy: boolean; lost: Error | null;
   deadline: ReturnType<typeof setTimeout>; loss: Promise<unknown>;
   confirmedDeadline: number; adopt(confirmedDeadline: number): void;
+  listeners: Set<() => void>;
   /** `performance.now()` at which the next renewal is due, and the cadence. */
   nextRenewAt: number; intervalMs: number; ttlMs: number;
   /** Renews alone (not in a shared batch) after its own renewal failed where others succeeded. */
@@ -676,9 +681,17 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
       clearTimeout(state!.deadline);
       state!.confirmedDeadline = confirmed;
       state!.deadline = deadline(confirmed - performance.now());
+      for (const listener of [...state!.listeners]) {
+        try {
+          listener();
+        } catch {
+          // Listener errors must never disrupt lease renewal accounting.
+        }
+      }
     };
     state = { input, references: 1, pending: Promise.resolve(), busy: false, lost: null,
       deadline: deadline(confirmedDeadline - performance.now()), confirmedDeadline, loss: Promise.resolve(), adopt,
+      listeners: new Set(),
       nextRenewAt: performance.now() + intervalMs, intervalMs, ttlMs, solo: false, renew };
     owners.set(input.leaseOwner, state);
     schedule.leases.add(state);
@@ -686,19 +699,35 @@ export function startNativeSessionExecutionLeaseRenewal(input: RenewalInput): Na
   }
   const owned = state;
   let stopped = false;
-  return { remainingMs: () => owned.lost ? 0 : Math.max(0, owned.confirmedDeadline - performance.now()), stop: async () => {
-    if (!stopped) {
-      stopped = true;
-      if (--owned.references === 0) {
-        const schedule = renewalSchedule(input.db);
-        schedule.leases.delete(owned);
-        scheduleRenewals(input.db, schedule);
-        clearTimeout(owned.deadline);
-        owners!.delete(input.leaseOwner);
+  const handleListeners = new Set<() => void>();
+  return {
+    remainingMs: () => owned.lost ? 0 : Math.max(0, owned.confirmedDeadline - performance.now()),
+    onRenewed: (listener: () => void) => {
+      if (stopped || owned.lost) return () => {};
+      owned.listeners.add(listener);
+      handleListeners.add(listener);
+      return () => {
+        owned.listeners.delete(listener);
+        handleListeners.delete(listener);
+      };
+    },
+    stop: async () => {
+      if (!stopped) {
+        stopped = true;
+        for (const listener of handleListeners) owned.listeners.delete(listener);
+        handleListeners.clear();
+        if (--owned.references === 0) {
+          const schedule = renewalSchedule(input.db);
+          schedule.leases.delete(owned);
+          scheduleRenewals(input.db, schedule);
+          clearTimeout(owned.deadline);
+          owned.listeners.clear();
+          owners!.delete(input.leaseOwner);
+        }
       }
-    }
-    await owned.pending;
-    await owned.loss;
-    if (owned.lost) throw owned.lost;
-  } };
+      await owned.pending;
+      await owned.loss;
+      if (owned.lost) throw owned.lost;
+    },
+  };
 }

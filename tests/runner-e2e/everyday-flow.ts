@@ -773,7 +773,7 @@ export async function runEverydayFlow(input: Input) {
       if (aggregatorFixture && execution.suite.id === CONNECTION_GUIDANCE_SUITE) {
         await input.evidence("provider-initial-access.json", aggregatorFixture.initialAccess);
         check("provider-not-installed-before-choice", !aggregatorFixture.initialAccess.installed && aggregatorFixture.initialAccess.allowedToolIds.length === 0,
-          "The company connection is configured, but this agent has no installed or allowed HubSpot tool before the decision.");
+          "The company connection is configured, but this agent has no installed or allowed Salesforce tool before the decision.");
       }
     }
     if (agentmailSetup) await api.patch("/api/instance/settings/experimental", { enableChatConnectors: true });
@@ -1070,7 +1070,7 @@ export async function runEverydayFlow(input: Input) {
         load:()=>api.get<Row[]>(`/api/issues/${parent!.id}/interactions`),
         accept:rows=>rows.some(row=>row.id===decisionId && row.status==="answered"),
       });
-      note("provider-choice-submitted", {interactionId:decisionId, selected:caseId === "provider-decline" ? "none" : "via:arcade:hubspot"});
+      note("provider-choice-submitted", {interactionId:decisionId, selected:caseId === "provider-decline" ? "none" : "via:arcade:salesforce"});
       if (execution.suite.id === CONNECTION_GUIDANCE_SUITE && caseId === "provider-second") {
         const rows = await pollUntil({
           label: "selected Arcade access request", deadlineAt: input.deadlineAt,
@@ -1091,8 +1091,8 @@ export async function runEverydayFlow(input: Input) {
         await openParent();
         const accessCard = page.getByTestId("connection-intent-access-request");
         await expect(accessCard).toHaveCount(1);
-        await expect(accessCard.getByText("Hubspot_ListContacts", { exact: true })).toBeVisible();
-        await input.capture("provider-access", "Separate HubSpot tool-access approval", "provider-access.png");
+        await expect(accessCard.getByText("Salesforce_ListContacts", { exact: true })).toBeVisible();
+        await input.capture("provider-access", "Separate Salesforce tool-access approval", "provider-access.png");
         check("no-call-before-provider-access", aggregatorFixture!.invocationCount() === 0, "Selecting a provider alone did not expose or execute its tool.");
         await accessCard.getByRole("button", { name: "Grant access", exact: true }).click();
         await pollUntil({ label: "Arcade access grant saved", deadlineAt: input.deadlineAt,
@@ -1265,7 +1265,7 @@ export async function runEverydayFlow(input: Input) {
       const issue = ev.issues.find(i=>i.id===parent!.id)!;
       const state = await api.get<{connections:Row[]}>(`/api/companies/${fixtures.company.id}/tools/connections`);
       ev.checks.push(...gradeProviderOutcome({rows:issue.interactions as any, decisionId:decisionId!, accessDecision:providerAccessDecision,
-        selected:caseId === "provider-decline" ? "none" : "via:arcade:hubspot", calls:aggregatorFixture?.invocationCount() ?? 0,
+        selected:caseId === "provider-decline" ? "none" : "via:arcade:salesforce", calls:aggregatorFixture?.invocationCount() ?? 0,
         response: (issue.comments ?? []).filter((c:Row)=>c.authorAgentId).map((c:Row)=>c.body).join("\n"), marker:`CONTACTS_${nonce}`,
         sameConnections:isDeepStrictEqual(state.connections.map(c=>c.id).sort(), initialConnections.sort()),
       }));

@@ -30,6 +30,8 @@ const NOTE = "rounded-2xl bg-muted/50 px-4 py-3 text-sm text-muted-foreground";
 type ActionPermission = "off" | "ask" | "allowed";
 type ActionKindFilter = "all" | "read" | "write";
 
+export type ScopedActionControls = { entryId: string; content: ReactNode };
+
 export function PermissionsPanel({
   afterAgentAccess,
   connectionId,
@@ -52,6 +54,10 @@ export function PermissionsPanel({
   capabilities,
   permissionChangeWarning,
   actions,
+  actionsToolbar,
+  actionsSummary,
+  scopedAction,
+  scopedActionReview,
 }: Pick<
   AppDetailSectionProps,
   | "appName"
@@ -76,6 +82,10 @@ export function PermissionsPanel({
   extraApprovalById?: ReadonlyMap<string, FormattedActionExtraApproval>;
   /** A credential-only connection can supply its account controls instead of tool actions. */
   actions?: ReactNode;
+  actionsToolbar?: ReactNode;
+  actionsSummary?: ReactNode;
+  scopedAction?: ScopedActionControls;
+  scopedActionReview?: ReactNode;
   /** Supplemental agent settings share the existing connection configuration page. */
   afterAgentAccess?: ReactNode;
 }) {
@@ -109,6 +119,10 @@ export function PermissionsPanel({
         onSetPermission={onSetActionPermission}
         onReviewQuarantined={onReviewQuarantined}
         onRefreshActions={onRefreshActions}
+        actionsToolbar={actionsToolbar}
+        actionsSummary={actionsSummary}
+        scopedAction={scopedAction}
+        scopedActionReview={scopedActionReview}
       />}
     </div>
   );
@@ -173,7 +187,7 @@ function AgentAccessSection({
               {
                 value: "all",
                 title: "Any agent",
-                description: "Available across your company.",
+                description: "Available to standard agents. Low-trust agents need a dedicated connection.",
               },
             ]}
           />
@@ -197,7 +211,7 @@ function AgentAccessSection({
           ) : null}
         </div>
       ) : access.mode === "all" ? (
-        <p className={NOTE}>Any agent can use this connection.</p>
+        <p className={NOTE}>Any standard agent can use this connection. Low-trust agents need a dedicated connection.</p>
       ) : selectedAgents.length === 0 ? (
         <p className={NOTE}>No agents can use this connection.</p>
       ) : (
@@ -231,6 +245,10 @@ export function ActionsSection({
   onSetPermission,
   onReviewQuarantined,
   onRefreshActions,
+  actionsToolbar,
+  actionsSummary,
+  scopedAction,
+  scopedActionReview,
 }: {
   connectionId: string;
   appName: string;
@@ -248,6 +266,10 @@ export function ActionsSection({
   onSetPermission: (ids: string[], next: ActionPermission) => void;
   onReviewQuarantined: (enabledIds: string[]) => void;
   onRefreshActions: () => void;
+  actionsToolbar?: ReactNode;
+  actionsSummary?: ReactNode;
+  scopedAction?: ScopedActionControls;
+  scopedActionReview?: ReactNode;
 }) {
   const [query, setQuery] = useState("");
   const [kindFilter, setKindFilter] = useState<ActionKindFilter>("all");
@@ -267,23 +289,29 @@ export function ActionsSection({
     <TooltipProvider>
     <section className="flex flex-col gap-3">
       <div className="flex min-h-8 flex-wrap items-center justify-between gap-2 px-4">
-        <h2 className="text-sm text-muted-foreground">Actions</h2>
+        <div>
+          <h2 className="text-sm text-muted-foreground">Actions</h2>
+          {actionsSummary ? <p className="mt-0.5 text-xs text-muted-foreground">{actionsSummary}</p> : null}
+        </div>
         {canConfigure ? (
           <div className="flex items-center gap-2">
             {disabled ? <span className="text-xs text-muted-foreground">Saving…</span> : null}
             <Button
               variant="ghost"
               size="sm"
-              className="-mr-2 h-8 text-muted-foreground"
+              className={cn("h-8 text-muted-foreground", !actionsToolbar && "-mr-2")}
               onClick={onRefreshActions}
               disabled={refreshPending || disabled}
             >
               {refreshPending ? <Loader2 className="animate-spin" aria-hidden /> : <RefreshCw aria-hidden />}
               Refresh actions
             </Button>
+            {actionsToolbar}
           </div>
         ) : null}
       </div>
+
+      {scopedActionReview}
 
       {canConfigure && quarantined.length > 0 ? (
         <QuarantinedActionsReview
@@ -339,6 +367,7 @@ export function ActionsSection({
             focusId={focusId}
             canConfigure={canConfigure}
             onSetPermission={setPermission}
+            scopedAction={scopedAction}
           />
           <ActionGroup
             key={`write:${needle}:${kindFilter}`}
@@ -355,6 +384,7 @@ export function ActionsSection({
             focusId={focusId}
             canConfigure={canConfigure}
             onSetPermission={setPermission}
+            scopedAction={scopedAction}
           />
         </div>
       )}
@@ -403,6 +433,7 @@ function ActionGroup({
   focusId,
   canConfigure,
   onSetPermission,
+  scopedAction,
 }: {
   kind: "read" | "write";
   /** The visible name; `title` keeps the count in the name assistive tech and tests read. */
@@ -418,15 +449,20 @@ function ActionGroup({
   focusId?: string | null;
   canConfigure: boolean;
   onSetPermission: (ids: string[], next: ActionPermission) => void;
+  scopedAction?: ScopedActionControls;
 }) {
   const [visibleLimit, setVisibleLimit] = useState(ACTION_PAGE_SIZE);
   const visibleActions = actions.slice(0, visibleLimit);
   const focusedAction = focusId ? actions.find(action => action.id === focusId) : undefined;
   if (focusedAction && !visibleActions.includes(focusedAction)) visibleActions.push(focusedAction);
   if (actions.length === 0) return null;
+  const bulkActions = scopedAction ? actions.filter(action => action.id !== scopedAction.entryId) : actions;
+  const includesScopedAction = bulkActions.length !== actions.length;
+  const bulkLabel = includesScopedAction ? `Set other actions in ${title}` : `Set every action in ${title}`;
   const groupValue = (() => {
-    const first = actionPermission(actions[0]!.id, enabledIds, askFirstIds);
-    return actions.every((action) => actionPermission(action.id, enabledIds, askFirstIds) === first)
+    if (bulkActions.length === 0) return "";
+    const first = actionPermission(bulkActions[0]!.id, enabledIds, askFirstIds);
+    return bulkActions.every((action) => actionPermission(action.id, enabledIds, askFirstIds) === first)
       ? first
       : "";
   })();
@@ -435,29 +471,29 @@ function ActionGroup({
       <div className="flex min-h-12 flex-wrap items-center justify-between gap-2 px-4">
         <h3 aria-label={title} className="flex items-baseline gap-2 text-sm font-semibold text-foreground">
           {label}
-          <span className="font-normal text-muted-foreground tabular-nums">{actions.length}</span>
+          <span className="count-badge font-normal text-muted-foreground tabular-nums">{actions.length}</span>
         </h3>
-        {canConfigure ? (
+        {canConfigure && bulkActions.length > 0 ? (
           // PAP-659 C6b: set the whole group at once, so narrowing a fresh
           // connection's writes is one choice rather than one per action;
           // per-row overrides stay underneath.
           <label className="flex items-center gap-2 text-xs text-muted-foreground">
-            <span className="sr-only">{`Set every action in ${title}`}</span>
+            <span className="sr-only">{bulkLabel}</span>
             <select
-              aria-label={`Set every action in ${title}`}
+              aria-label={bulkLabel}
               value={groupValue}
               disabled={disabled}
               onChange={(event) => {
                 // One change for the whole group: each row's setter rebuilds the
                 // full permission set from the same render, so looping it lets
                 // the last call overwrite the others.
-                onSetPermission(actions.map((action) => action.id), event.target.value as ActionPermission);
+                onSetPermission(bulkActions.map(action => action.id), event.target.value as ActionPermission);
               }}
               className="h-8 rounded-lg bg-transparent px-2 text-sm text-muted-foreground outline-none hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring"
             >
               {groupValue === "" ? <option value="">Mixed</option> : null}
               {PERMISSION_OPTIONS.map((option) => (
-                <option key={option.value} value={option.value}>{`Set all: ${option.label}`}</option>
+                <option key={option.value} value={option.value}>{`${includesScopedAction ? "Set other actions" : "Set all"}: ${option.label}`}</option>
               ))}
             </select>
           </label>
@@ -476,6 +512,7 @@ function ActionGroup({
             focused={focusId === action.id}
             canConfigure={canConfigure}
             onSetPermission={onSetPermission}
+            scopedControls={scopedAction?.entryId === action.id ? scopedAction.content : undefined}
           />
         ))}
       </div>
@@ -511,6 +548,7 @@ const ActionRow = memo(function ActionRow({
   focused,
   canConfigure,
   onSetPermission,
+  scopedControls,
 }: {
   action: ToolCatalogEntry;
   connectionId: string;
@@ -521,6 +559,7 @@ const ActionRow = memo(function ActionRow({
   focused: boolean;
   canConfigure: boolean;
   onSetPermission: (ids: string[], next: ActionPermission) => void;
+  scopedControls?: ReactNode;
 }) {
   const rowRef = useRef<HTMLDivElement | null>(null);
   const [testOpen, setTestOpen] = useState(false);
@@ -535,7 +574,8 @@ const ActionRow = memo(function ActionRow({
       <div
         ref={rowRef}
         className={cn(
-          "flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center",
+          "flex flex-col gap-3 px-4 py-3",
+          scopedControls === undefined && "sm:flex-row sm:items-center",
           focused && "bg-primary/5 ring-2 ring-primary/40 ring-inset",
         )}
         data-action-id={action.id}
@@ -576,7 +616,7 @@ const ActionRow = memo(function ActionRow({
             <div className="truncate text-xs text-muted-foreground">{action.description}</div>
           ) : null}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        {scopedControls !== undefined ? scopedControls : <div className="flex shrink-0 items-center gap-2">
           {canConfigure ? (
               <div
                 role="radiogroup"
@@ -622,7 +662,7 @@ const ActionRow = memo(function ActionRow({
             <FlaskConical aria-hidden />
             Test
           </Button>
-        </div>
+        </div>}
       </div>
       {testOpen ? <ActionTestDialog
         connectionId={connectionId}

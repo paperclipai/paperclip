@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import { pendingNewToolsForProfile, profileCoversCatalogScope, profileEntryMatchesCatalog, type ProfileCatalogEntry } from "../services/tool-access/profiles/projection.js";
+import { describe, expect, it, vi } from "vitest";
+import { countPendingNewToolsForProfile, createCatalogById, pendingNewToolsForProfile, profileCoversCatalogScope, profileEntryMatchesCatalog, type ProfileCatalogEntry } from "../services/tool-access/profiles/projection.js";
 import type { toolProfiles, toolProfileEntries } from "@paperclipai/db";
 
 type Input = Parameters<typeof pendingNewToolsForProfile>[0];
@@ -44,12 +44,44 @@ describe("pending profile projection", () => {
     const scopes = [rule({ selectorType: "application", applicationId: null }), rule({ selectorType: "connection", connectionId: "connection-1" }), rule({ catalogEntryId: "tool-2" }), rule({ catalogEntryId: "missing" })];
     for (const scope of scopes) for (const selected of [[], ...rules.map(entry => [entry]), rules.slice(0, 50), rules]) {
       const input = { profile: profile(), catalog, entries: [scope, ...selected], applicationsById: new Map([["app-1", { id: "app-1", name: "Application" }]]), connectionsById: new Map([["connection-1", { id: "connection-1", name: "Connection" }]]) };
-      expect(pendingNewToolsForProfile(input)).toEqual(legacy(input));
+      const expected = legacy(input);
+      expect(pendingNewToolsForProfile(input)).toEqual(expected);
+      expect(countPendingNewToolsForProfile(input)).toBe(expected.length);
     }
     for (const changes of [{ status: "archived" as const }, { defaultAction: "allow" as const }, { newToolsReviewedAt: later }]) {
       const input = { profile: profile(changes), catalog, entries: scopes };
-      expect(pendingNewToolsForProfile(input)).toEqual(legacy(input));
+      const expected = legacy(input);
+      expect(pendingNewToolsForProfile(input)).toEqual(expected);
+      expect(countPendingNewToolsForProfile(input)).toBe(expected.length);
     }
+  });
+
+  it("defers catalogById construction when no catalog_entry rules exist and shares it across profiles", () => {
+    const getCatalogById = vi.fn(createCatalogById(catalog));
+    expect(countPendingNewToolsForProfile({
+      profile: profile(),
+      entries: [rule({ selectorType: "connection", connectionId: "connection-1", catalogEntryId: null })],
+      catalog,
+      catalogById: getCatalogById,
+    })).toBe(0);
+    expect(getCatalogById).not.toHaveBeenCalled();
+
+    const first = countPendingNewToolsForProfile({
+      profile: profile(),
+      entries: [rule({ selectorType: "catalog_entry", catalogEntryId: "tool-2" })],
+      catalog,
+      catalogById: getCatalogById,
+    });
+    const second = countPendingNewToolsForProfile({
+      profile: profile(),
+      entries: [rule({ selectorType: "catalog_entry", catalogEntryId: "tool-5" })],
+      catalog,
+      catalogById: getCatalogById,
+    });
+    expect(first).toBeGreaterThan(0);
+    expect(second).toBeGreaterThan(0);
+    expect(getCatalogById).toHaveBeenCalledTimes(2);
+    expect(getCatalogById.mock.results[0]?.value).toBe(getCatalogById.mock.results[1]?.value);
   });
 
   it("does not broaden an individual tool's null application scope to unrelated null applications", () => {

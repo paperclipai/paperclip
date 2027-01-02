@@ -25,6 +25,7 @@ import {
   primeDatabaseWorkTransactionId,
   projects,
 } from "@paperclipai/db";
+import { assertLowTrustTaskWriteAllowed } from "../services/low-trust-privacy.js";
 import {
   createChannelInputSchema,
   ISSUE_PRIORITIES,
@@ -63,6 +64,7 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
+import { prepareIssueCommentInsert } from "../services/issue-comment-writes.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "../services/issues.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -99,6 +101,7 @@ import {
   resolveProjectReference,
   serializeCommentView,
   touchChannelsLastActivity,
+  tryResolveFastBoardReadActor,
 } from "../services/headless-common.js";
 import { executeCoalescedHeadlessComment } from "../services/headless-comment-group-commit.js";
 import { emitChatStartedIfFirstOwnerTurn } from "../services/product-telemetry.js";
@@ -224,12 +227,23 @@ export function headlessChannelsSchemasRoutes(
     "/companies/:companyId/channels",
     async (req: Request, res: Response) => {
       const companyId = req.params.companyId as string;
+      const prefix =
+        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
+      const fastActor = tryResolveFastBoardReadActor(req, companyId, {
+        deploymentMode,
+        requiredAction: "read",
+      });
+      if (fastActor) {
+        const items = await listChannels(db, companyId, fastActor, prefix, {
+          verifyCompanyExists: true,
+        });
+        res.json({ items });
+        return;
+      }
       const actor = await resolveHeadlessActor(db, req, companyId, {
         deploymentMode,
         requiredAction: "read",
       });
-      const prefix =
-        typeof req.query.prefix === "string" ? req.query.prefix : undefined;
       const items = await listChannels(db, companyId, actor, prefix);
       res.json({ items });
     },
@@ -440,6 +454,7 @@ export function headlessChannelsSchemasRoutes(
       requiredAction: "label",
     });
     await assertCanonicalIssueAccess(db, req, issue, "issue:mutate");
+    await assertLowTrustTaskWriteAllowed(db, issue.companyId, issue, req.actor);
     await assertIssueChannelScopeAccess(db, issue, actor);
     const updated = await mutateIssueKvLabels(
       db,
@@ -709,11 +724,12 @@ export function headlessChannelsSchemasRoutes(
 
       const txResult = await db.transaction(async (tx) => {
         if (needsSerializedThreadCheck) {
-          await tx
-            .select({ id: issues.id })
+          const [locked] = await tx
+            .select({ xid: sql<string>`pg_current_xact_id()::text` })
             .from(issues)
             .where(eq(issues.id, targetIssue.id))
             .for("update");
+          if (locked?.xid) primeDatabaseWorkTransactionId(tx, locked.xid);
         }
 
         if (clientRequestId) {
@@ -772,8 +788,8 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
-        const [inserted] = await tx
-          .insert(issueComments)
+        const insertComment = await prepareIssueCommentInsert(tx, targetIssue.companyId);
+        const [inserted] = await insertComment
           .values({
             id: mintTimeOrderedUuid(now.getTime()),
             companyId: targetIssue.companyId,
@@ -802,12 +818,7 @@ export function headlessChannelsSchemasRoutes(
             schemaBlocks: issueComments.schemaBlocks,
             noSync: issueComments.noSync,
             createdAt: issueComments.createdAt,
-            xid: sql<string>`pg_current_xact_id()::text`,
           });
-
-        if (inserted?.xid) {
-          primeDatabaseWorkTransactionId(tx, inserted.xid);
-        }
 
         await tx
           .update(issues)

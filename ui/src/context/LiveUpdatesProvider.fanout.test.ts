@@ -188,6 +188,58 @@ describe("open-task request fan-out", () => {
   });
 });
 
+describe("onboarding live refresh", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  it("refreshes onboarding completion while an unrelated company read is still running", async () => {
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, staleTime: Infinity } } });
+    const live = liveWiring(client);
+    const onboardingKey = queryKeys.issues.onboardingFirstTask(COMPANY);
+    const onboarding = { id: TASK_UUID, originKind: "onboarding_first_task", status: "todo" };
+    const readOnboarding = vi.fn(async () => [{ ...onboarding, status: "done" }]);
+    let completeDashboard!: (value: Record<string, never>) => void;
+    const dashboardRequest = new Promise<Record<string, never>>(resolve => { completeDashboard = resolve; });
+    const readDashboard = vi.fn(() => dashboardRequest);
+    const stopDashboard = observe(client, {
+      queryKey: queryKeys.dashboard(COMPANY), initialData: {}, queryFn: readDashboard,
+    });
+    const stopOnboarding = observe(client, {
+      queryKey: onboardingKey, initialData: [onboarding], queryFn: readOnboarding,
+    });
+    try {
+      void live.client.invalidateQueries({ queryKey: queryKeys.dashboard(COMPANY) });
+      await vi.advanceTimersByTimeAsync(400);
+      expect(readDashboard).toHaveBeenCalledOnce();
+      expect(client.isFetching({ queryKey: queryKeys.dashboard(COMPANY) })).toBe(1);
+
+      const completeTask = (entityId: string) => __liveUpdatesTestUtils.invalidateActivityQueries(live.client, COMPANY, {
+        entityType: "issue", entityId, action: "issue.updated", actorType: "user",
+        actorId: ACTOR.userId, details: { status: "done" },
+      }, ACTOR);
+      completeTask("another-task");
+      await vi.advanceTimersByTimeAsync(400);
+      expect(readOnboarding).not.toHaveBeenCalled();
+
+      completeTask(TASK_UUID);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(readOnboarding).toHaveBeenCalledOnce();
+      expect(client.getQueryData(onboardingKey)).toEqual([{ ...onboarding, status: "done" }]);
+      expect(client.isFetching({ queryKey: queryKeys.dashboard(COMPANY) })).toBe(1);
+
+      completeTask(TASK_UUID);
+      await vi.advanceTimersByTimeAsync(400);
+      expect(readOnboarding).toHaveBeenCalledOnce();
+    } finally {
+      completeDashboard({});
+      stopDashboard();
+      stopOnboarding();
+      live.dispose();
+      client.clear();
+    }
+  });
+});
+
 describe("task browser refresh", () => {
   beforeEach(() => vi.useFakeTimers());
   afterEach(() => vi.useRealTimers());

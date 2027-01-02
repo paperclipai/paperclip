@@ -50,7 +50,8 @@ vi.mock("../api/instanceSettings", () => ({
   },
 }));
 
-vi.mock("../api/companies-query", () => ({
+vi.mock("../api/companies-query", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../api/companies-query")>()),
   useCompanyListQuery: () => ({
     isSuccess: true,
     isFetching: false,
@@ -88,8 +89,15 @@ vi.mock("../adapters/use-adapter-capabilities", () => ({
   useAdapterCapabilities: () => () => ({}),
 }));
 
-vi.mock("../hooks/useCloudInstance", () => ({
-  useCloudInstance: () => ({ stackId: "stack-1" }),
+vi.mock("../hooks/useDeploymentHealth", () => ({
+  useDeploymentHealth: () => ({
+    status: "ok",
+    features: {
+      companyCreation: { mode: "external", externalUrl: "https://app.paperclip.app/stacks/new" },
+      managedRuntime: true,
+      trialInferenceAvailable: true,
+    },
+  }),
 }));
 
 vi.mock("./ai-connections/useLocalAiLogin", () => ({
@@ -221,9 +229,9 @@ describe("OnboardingWizard model sources", () => {
     await reachModelSourceStep();
 
     expect(sourceTiles().map((tile) => tile.textContent)).toEqual([
-      "ClaudeSubscription",
-      "OpenAISubscription",
-      "GrokSubscription",
+      "Claude",
+      "OpenAI",
+      "Grok",
     ]);
   });
 
@@ -231,7 +239,7 @@ describe("OnboardingWizard model sources", () => {
     disabledAdapterTypes = new Set(["grok_local"]);
     await reachModelSourceStep();
 
-    expect(sourceTiles().map((tile) => tile.textContent)).toEqual(["ClaudeSubscription", "OpenAISubscription"]);
+    expect(sourceTiles().map((tile) => tile.textContent)).toEqual(["Claude", "OpenAI"]);
   });
 
   it("connects a Grok subscription automatically and falls back to the next preferred model", async () => {

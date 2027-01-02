@@ -139,6 +139,34 @@ describe("deriveRecoveryCardState", () => {
 });
 
 describe("IssueRecoveryActionCard", () => {
+  it.each(["full", "compact"] as const)("names the expired Dot subscription in the %s recovery card", variant => {
+    const action = buildAction({
+      kind: "configuration_validation",
+      cause: "configuration_incomplete",
+      ownerType: "board",
+      ownerAgentId: null,
+      evidence: { configurationIncompleteReason: "dot_subscription_expired" },
+      nextAction: "Open the Dot agent’s Runtime settings and choose Copy renewal prompt.",
+    });
+    const view = render(<IssueRecoveryActionCard action={action} agentMap={new Map()} variant={variant} />);
+    expect(view.textContent).toContain("Dot’s task updates expired or stopped before it received this work.");
+    expect(view.textContent).not.toContain("secret/env bindings");
+    if (variant === "full") expect(view.textContent).toContain("Copy renewal prompt");
+  });
+
+  it("keeps the specific repair step when a required secret is missing", () => {
+    const action = buildAction({
+      kind: "configuration_validation",
+      cause: "configuration_incomplete",
+      evidence: {},
+      nextAction: "Restore the required secret in the agent’s configuration, then retry.",
+    });
+    const view = render(<IssueRecoveryActionCard action={action} agentMap={new Map()} />);
+    expect(view.textContent).toContain("configuration needs attention");
+    expect(view.textContent).toContain("Restore the required secret in the agent’s configuration, then retry.");
+    expect(view.textContent).not.toContain("Dot’s task updates");
+  });
+
   it.each(["running", "scheduled", "missed"] as const)("describes native %s finalization without claiming another agent turn", (state) => {
     const node = render(<IssueRecoveryActionCard action={buildAction({
       kind: "active_run_watchdog", cause: "native_finalization_invalid",
@@ -1132,9 +1160,9 @@ describe("IssueRecoveryActionCard owner-sticky retry lineage", () => {
     expect(section?.getAttribute("data-recovery-lane")).toBe("board");
     expect(node.textContent).toContain("Automatic recovery is exhausted");
     expect(node.textContent).toContain("Waiting for you");
-    expect(node.textContent).not.toContain("Board decision required");
+    expect(node.textContent).not.toContain("Decision required");
     const recoveryOwner = node.querySelector("[data-testid='recovery-recovery-owner']");
-    expect(recoveryOwner?.textContent).toContain("Board");
+    expect(recoveryOwner?.textContent).toContain("User input");
     expect(recoveryOwner?.textContent).toContain("decides the next step only");
     expect(
       node.querySelector("[data-testid='recovery-source-owner']")?.textContent,

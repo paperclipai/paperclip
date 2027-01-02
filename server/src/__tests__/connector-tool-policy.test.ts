@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
-import { companies, companyMemberships, createDb, toolPolicies } from "@paperclipai/db";
+import { companies, companyMemberships, createDb, toolConnections, toolPolicies } from "@paperclipai/db";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { connectorToolPolicy } from "../services/connectors/tool-policy.js";
 import { DAYTONA_API_URL, DAYTONA_METHOD } from "../services/daytona.js";
+import { instanceSettingsService } from "../services/instance-settings.js";
 import { classifyRisk, toolAccessService, type McpToolDescriptor } from "../services/tool-access.js";
 import { RAILWAY_MCP_URL } from "../services/railway.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
@@ -14,11 +15,34 @@ describe("reviewed connector risk dispatch", () => {
       ["railway", "list-projects"], ["daytona", "daytona_api_list_sandboxes"],
       ["enterpret", "run_graph_query"], ["braintrust", "sql_query"],
       ["spreadjam", "get_me"], ["okara", "get_audit_report"],
+      ["dreamdata", "list_saved_reports"],
     ]) {
       for (const annotations of [{ destructiveHint: true }, { destructive: true }]) {
         expect(classifyRisk({ name, annotations }, source)).toBe("destructive");
       }
     }
+  });
+
+  it("keeps Greptile's declared MCP review alongside its REST adapter risk", () => {
+    // Red before the policy merge: the REST policy shadowed the declared review,
+    // so MCP names fell through to generic verbs and MCP connections lost quarantine.
+    expect(classifyRisk({ name: "update_review_settings" }, "greptile")).toBe("destructive");
+    expect(classifyRisk({ name: "create_code_review" }, "greptile")).toBe("destructive");
+    expect(classifyRisk({ name: "create_invitation" }, "greptile")).toBe("write");
+    expect(classifyRisk({ name: "list_findings" }, "greptile")).toBe("read");
+    expect(classifyRisk({ name: "future_tool", annotations: { readOnlyHint: true } }, "greptile")).toBe("write");
+    expect(classifyRisk({ name: "greptile_create_code_review" }, "greptile")).toBe("write");
+    expect(classifyRisk({ name: "greptile_list_findings" }, "greptile")).toBe("read");
+    for (const method of ["mcp-oauth", "mcp-api-key"]) {
+      expect(connectorToolPolicy("greptile", {
+        transport: "mcp_remote",
+        config: { sourceTemplateKey: "greptile", connectionMethodKey: method, url: "https://api.greptile.com/mcp" },
+      }).quarantineNewEntries).toBe(true);
+    }
+    expect(connectorToolPolicy("greptile", {
+      transport: "rest_api",
+      config: { sourceTemplateKey: "greptile", connectionMethodKey: "rest-api-key", url: "https://api.greptile.com/v1" },
+    }).quarantineNewEntries).toBe(true);
   });
 
   it("retains each provider's reviewed annotation precedence", () => {
@@ -38,14 +62,14 @@ describe("reviewed connector risk dispatch", () => {
   it("classifies Circleback's sharing and feedback tools as writes the generic verbs miss", () => {
     // Red without the reviewed policy: "share" and "submit" are not generic write verbs.
     expect(classifyRisk({ name: "ShareMeeting" }, "custom")).toBe("read");
-    for (const name of ["ShareMeeting", "ShareFolder", "SubmitFeedback", "UpdateMeeting", "UpdateCalendarEvent",
-      "CreateActionItem", "UpdateActionItem", "CreateTag", "UpdateTag", "CreateFolder", "UpdateFolder"]) {
+    for (const name of ["CreateActionItem", "CreateTag", "CreateFolder", "SetCalendarEventRecording", "SubmitFeedback"]) {
       expect(classifyRisk({ name }, "circleback")).toBe("write");
     }
-    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder"]) {
+    for (const name of ["DeleteActionItem", "DeleteTag", "DeleteFolder", "ShareMeeting", "ShareFolder",
+      "UpdateActionItem", "UpdateCalendarEvent", "UpdateFolder", "UpdateMeeting", "UpdateTag"]) {
       expect(classifyRisk({ name }, "circleback")).toBe("destructive");
     }
-    for (const name of ["SearchMeetings", "ReadMeetings", "GetTranscriptsForMeetings", "SearchTranscripts",
+    for (const name of ["SearchMeetings", "ReadMeetings", "GetMeetingTranscript", "ListAssigneeOptions",
       "SearchActionItems", "SearchCalendarEvents", "SearchEmails", "FindProfiles", "FindCompanies", "ListTags",
       "ListFolders", "ReadFolders", "ListTeams", "SearchSupportArticles",
       "DisplayMeetings", "DisplayActionItems", "DisplayCalendarEvents"]) {
@@ -55,7 +79,7 @@ describe("reviewed connector risk dispatch", () => {
     expect(classifyRisk({ name: "ExportMeetings", annotations: { readOnlyHint: true } }, "circleback")).toBe("write");
     expect(classifyRisk({ name: "SearchMeetings", annotations: { readOnlyHint: false } }, "circleback")).toBe("write");
     expect(classifyRisk({ name: "SearchMeetings", annotations: { destructiveHint: true } }, "circleback")).toBe("destructive");
-    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(false);
+    expect(connectorToolPolicy("circleback").quarantineNewEntries).toBe(true);
   });
 
   it("classifies SpreadJam reviewed read, write, and destructive tools conservatively", () => {
@@ -99,8 +123,13 @@ describe("reviewed connector risk dispatch", () => {
 });
 
 describe("reviewed connector catalog policies", () => {
-  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer"])("declares the initial drift policy for %s", source => {
+  it.each(["railway", "enterpret", "daytona", "unikraft", "braintrust", "spreadjam", "okara", "buffer", "higgsfield", "x", "webshare"])("declares the initial drift policy for %s", source => {
     expect(connectorToolPolicy(source).quarantineNewEntries).toBe(true);
+  });
+
+  it.each(["higgsfield", "x", "webshare"])("enforces initial discovery quarantine for %s while reviewedTools is empty", source => {
+    expect(connectorToolPolicy(source).quarantineInitialDiscovery).toBe(true);
+    expect(classifyRisk({ name: "unlisted_tool", annotations: { readOnlyHint: true } }, source)).toBe("write");
   });
 
   it.each([undefined, null, "custom", "notion"])("keeps existing initial defaults for %s", source => {
@@ -179,6 +208,42 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(request).toHaveBeenCalled();
   });
 
+  it("quarantines newly discovered tools on first refresh when an existing Honcho connection had quarantineNewEntries: false", async () => {
+    const [company] = await db.insert(companies).values({ name: "Honcho upgrade fixture", issuePrefix: `HU${randomUUID().slice(0, 6)}` }).returning();
+    let tools: McpToolDescriptor[] = [{ name: "inspect_workspace", annotations: { readOnlyHint: true } }];
+    const request = vi.fn(async (_url: string, init: RequestInit) => {
+      const rpc = JSON.parse(String(init.body));
+      if (rpc.method === "initialize") return Response.json({ jsonrpc: "2.0", id: rpc.id,
+        result: { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "Honcho fixture", version: "3.4.0" } } });
+      if (rpc.method === "notifications/initialized") return new Response(null, { status: 202 });
+      return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+    });
+    const service = toolAccessService(db, { remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }] });
+    const actor = { actorType: "user" as const, actorId: "policy-reviewer" };
+    // Simulate a pre-upgrade Honcho connection whose persisted config had quarantineNewEntries: false.
+    const connection = await service.createConnection(company.id, {
+      name: "Legacy Honcho", connectionPurpose: "tool", transport: "mcp_remote", authKind: "none", ownership: "customer", connectionKind: "managed",
+      transportConfig: { quarantineNewEntries: false }, credentialSecretRefs: [], enabled: true, status: "active",
+      config: { sourceTemplateKey: "honcho", url: "https://mcp.honcho.dev", quarantineNewEntries: false },
+    }, actor);
+    const initial = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(initial.catalog).toEqual([expect.objectContaining({ toolName: "inspect_workspace", riskLevel: "read", status: "active" })]);
+    // Reset saved flag to false directly in DB to simulate a pre-upgrade connection before its first post-upgrade refresh.
+    await db.update(toolConnections).set({
+      config: { sourceTemplateKey: "honcho", url: "https://mcp.honcho.dev", quarantineNewEntries: false },
+      transportConfig: { quarantineNewEntries: false },
+    }).where(eq(toolConnections.id, connection.id));
+    tools = [...tools, { name: "provider_added_honcho_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connection.id, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find(tool => tool.toolName === "provider_added_honcho_tool")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(refreshed.connection.config?.quarantineNewEntries).toBe(true);
+  });
+
   it.each([
     {
       galleryKey: "spreadjam",
@@ -198,18 +263,6 @@ const support = await getEmbeddedPostgresTestSupport();
       destructiveTool: { name: "publish_article" },
       expectedAskFirstWrites: true,
     },
-    {
-      galleryKey: "buffer",
-      issuer: "https://auth.buffer.com",
-      serverUrl: "https://mcp.buffer.com/mcp",
-      readTool: { name: "get_account", annotations: { readOnlyHint: true } },
-      writeTool: { name: "create_post" },
-      destructiveTool: { name: "delete_post" },
-      expectedScope: "account:read posts:read posts:write ideas:read ideas:write insights:read offline_access",
-      expectedPrompt: "consent",
-      expectedInstructionsTemplateId: "buffer-default-v1",
-      expectedAskFirstWrites: false,
-    },
   ])("completes a fresh $galleryKey OAuth connection with reviewed risk classes and default action policies", async ({
     galleryKey,
     issuer,
@@ -217,9 +270,6 @@ const support = await getEmbeddedPostgresTestSupport();
     readTool,
     writeTool,
     destructiveTool,
-    expectedScope,
-    expectedPrompt,
-    expectedInstructionsTemplateId,
     expectedAskFirstWrites,
   }) => {
     const [company] = await db.insert(companies).values({
@@ -303,8 +353,6 @@ const support = await getEmbeddedPostgresTestSupport();
     );
     const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
     const startUrl = new URL(start.authorizationUrl);
-    if (expectedScope) expect(startUrl.searchParams.get("scope")).toBe(expectedScope);
-    if (expectedPrompt) expect(startUrl.searchParams.get("prompt")).toBe(expectedPrompt);
     const state = startUrl.searchParams.get("state")!;
     const completed = await service.completeOAuthCallback({
       state,
@@ -318,12 +366,6 @@ const support = await getEmbeddedPostgresTestSupport();
       sourceTemplateKey: galleryKey,
       quarantineNewEntries: true,
     });
-    if (expectedInstructionsTemplateId) {
-      expect(completed.connection.agentInstructions).toMatchObject({
-        enabled: true,
-        template: { id: expectedInstructionsTemplateId, version: 1 },
-      });
-    }
     const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
     expect(byName.get(readTool.name)).toMatchObject({ riskLevel: "read", status: "active" });
     expect(byName.get(writeTool.name)).toMatchObject({ riskLevel: "write", status: "active" });
@@ -354,6 +396,143 @@ const support = await getEmbeddedPostgresTestSupport();
     });
   });
 
+  it("quarantines unreviewed tools on first Higgsfield OAuth sign-in instead of auto-enabling them", async () => {
+    expect(connectorToolPolicy("higgsfield")).toMatchObject({
+      quarantineNewEntries: true,
+      quarantineInitialDiscovery: true,
+    });
+    expect(connectorToolPolicy("spreadjam")).toMatchObject({
+      quarantineNewEntries: true,
+      quarantineInitialDiscovery: false,
+    });
+
+    const [company] = await db.insert(companies).values({
+      name: "Higgsfield OAuth quarantine fixture",
+      issuePrefix: `HF${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "higgsfield-operator",
+      status: "active",
+      membershipRole: "admin",
+    });
+
+    const issuer = "https://higgsfield.ai/_clerk";
+    const serverUrl = "https://mcp.higgsfield.ai/mcp";
+    const redirectUri = "http://127.0.0.1:3100/api/tools/oauth/callback";
+    const discoveredTools: McpToolDescriptor[] = [
+      { name: "list_models", annotations: { readOnlyHint: true } },
+      { name: "generate_video" },
+      { name: "delete_asset", annotations: { destructiveHint: true } },
+    ];
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url.includes("/.well-known/oauth-protected-resource")) {
+        return Response.json({
+          resource: serverUrl,
+          authorization_servers: [issuer],
+          scopes_supported: ["openid", "email", "offline_access"],
+        });
+      }
+      if (url.includes("/.well-known/oauth-authorization-server")) {
+        return Response.json({
+          issuer,
+          authorization_endpoint: `${issuer}/oauth/authorize`,
+          token_endpoint: `${issuer}/oauth/token`,
+          registration_endpoint: `${issuer}/oauth/register`,
+          response_types_supported: ["code"],
+          grant_types_supported: ["authorization_code", "refresh_token"],
+          code_challenge_methods_supported: ["S256"],
+          token_endpoint_auth_methods_supported: ["none"],
+        });
+      }
+      if (url === `${issuer}/oauth/register`) {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        return Response.json({
+          client_id: "higgsfield-dcr-client",
+          redirect_uris: body.redirect_uris ?? [redirectUri],
+          grant_types: body.grant_types ?? ["authorization_code", "refresh_token"],
+          response_types: body.response_types ?? ["code"],
+          token_endpoint_auth_method: body.token_endpoint_auth_method ?? "none",
+        }, { status: 201 });
+      }
+      if (url === `${issuer}/oauth/token`) {
+        return Response.json({
+          access_token: "higgsfield-access-token",
+          token_type: "Bearer",
+          expires_in: 3600,
+        });
+      }
+      if (url === serverUrl) {
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "higgsfield", version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools: discoveredTools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+    });
+    const actor = { actorType: "user" as const, actorId: "higgsfield-operator" };
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      { galleryKey: "higgsfield", connectionMethodKey: "mcp-oauth", grantKind: "user" },
+      actor,
+    );
+    const start = await service.startOAuth(company!.id, connected.connectionId, { redirectUri, actor });
+    const state = new URL(start.authorizationUrl).searchParams.get("state")!;
+    const completed = await service.completeOAuthCallback({
+      state,
+      code: "higgsfield-auth-code",
+      iss: issuer,
+      redirectUri,
+      actor,
+    });
+
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: "higgsfield",
+      quarantineNewEntries: true,
+    });
+    expect(completed.suggestedDefaults).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: ["write", "destructive"],
+    });
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get("list_models")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(byName.get("generate_video")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(byName.get("delete_asset")).toMatchObject({
+      riskLevel: "destructive",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+    expect(completed.catalog.filter((entry) => entry.status === "active")).toHaveLength(0);
+  });
+
   it("connects Buffer with a vaulted personal API key, Allowed read/write defaults, agent instructions, and zero secret leakage", async () => {
     const [company] = await db.insert(companies).values({
       name: "Buffer API key policy fixture",
@@ -368,7 +547,7 @@ const support = await getEmbeddedPostgresTestSupport();
     });
     const canaryKey = `buf_canary_${randomUUID().replaceAll("-", "")}`;
     let seenAuthHeader: string | null = null;
-    const tools: McpToolDescriptor[] = [
+    let tools: McpToolDescriptor[] = [
       { name: "get_account", annotations: { readOnlyHint: true } },
       { name: "get_aggregated_post_metrics", annotations: { readOnlyHint: true } },
       { name: "create_post" },
@@ -434,5 +613,180 @@ const support = await getEmbeddedPostgresTestSupport();
     expect(byName.get("get_aggregated_post_metrics")).toMatchObject({ riskLevel: "read", status: "active" });
     expect(byName.get("create_post")).toMatchObject({ riskLevel: "write", status: "active" });
     expect(byName.get("delete_post")).toMatchObject({ riskLevel: "destructive", status: "active" });
+    expect(connected.connection.config).toMatchObject({
+      sourceTemplateKey: "buffer",
+      quarantineNewEntries: true,
+    });
+    const policies = await db
+      .select()
+      .from(toolPolicies)
+      .where(
+        and(
+          eq(toolPolicies.companyId, company!.id),
+          eq(toolPolicies.policyType, "require_approval"),
+          eq(toolPolicies.enabled, true),
+        ),
+      );
+    expect(policies).toHaveLength(0);
+
+    tools = [...tools, { name: "provider_added_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "provider_added_tool")).toMatchObject({
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
+  });
+
+  it("completes Dreamdata managed Cloud OAuth (dreamdata.mcp) with reviewed tools, agent instructions, refresh enforcement, and quarantine", async () => {
+    const [company] = await db.insert(companies).values({
+      name: "Dreamdata managed OAuth fixture",
+      issuePrefix: `DD${randomUUID().slice(0, 6)}`,
+    }).returning();
+    await db.insert(companyMemberships).values({
+      companyId: company!.id,
+      principalType: "user",
+      principalId: "dreamdata-operator",
+      status: "active",
+      membershipRole: "admin",
+    });
+
+    const canaryAccess = `dd_access_${randomUUID().replaceAll("-", "")}`;
+    const canaryRefresh = `dd_refresh_${randomUUID().replaceAll("-", "")}`;
+    let seenAuthHeader: string | null = null;
+    let tools: McpToolDescriptor[] = [
+      { name: "list_my_accounts", annotations: { readOnlyHint: true } },
+      { name: "get_account_currency", annotations: { readOnlyHint: true } },
+      { name: "run_saved_report", annotations: { readOnlyHint: true } },
+      { name: "save_audience" },
+      { name: "report_builder_save_report" },
+      { name: "create_dashboard" },
+    ];
+
+    let returnRefreshToken: string | null = canaryRefresh;
+    const cloudConnector = {
+      getCapabilities: vi.fn(async () => ["dreamdata.mcp" as const]),
+      startAuthorization: vi.fn(async ({ returnState }: { returnState: string }) => ({
+        confirmationUrl: "https://my.paperclip.app/connections/confirm?session=dd-test",
+        authorizationUrl: `https://authenticate.dreamdata.io/oauth/2.1/authorize?state=${encodeURIComponent(returnState)}`,
+        expiresAt: "2099-01-01T00:00:00Z",
+      })),
+      claim: vi.fn(async () => ({
+        v: 1 as const,
+        accessToken: canaryAccess,
+        refreshToken: returnRefreshToken,
+        tokenType: "Bearer",
+        accessTokenExpiresAt: "2099-01-01T00:00:00Z",
+        refreshTokenExpiresAt: null,
+        scopes: ["read", "reports:write", "audiences:write", "dashboards:write"],
+        subject: "dreamdata-operator",
+        companyId: company!.id,
+        instanceId: "inst-dd-1",
+        environment: "test" as const,
+        provider: "dreamdata" as const,
+        profile: "dreamdata.mcp" as const,
+      })),
+      refresh: vi.fn(),
+      revoke: vi.fn(),
+    };
+
+    const request = vi.fn(async (url: string, init?: RequestInit) => {
+      if (url === "https://mcp.dreamdata.io/mcp") {
+        const headers = new Headers(init?.headers);
+        seenAuthHeader = headers.get("authorization");
+        if (seenAuthHeader !== `Bearer ${canaryAccess}`) {
+          return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+        }
+        const rpc = JSON.parse(String(init?.body ?? "{}"));
+        if (rpc.method === "initialize") {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: rpc.id,
+            result: {
+              protocolVersion: "2025-06-18",
+              capabilities: { tools: {} },
+              serverInfo: { name: "dreamdata-mcp", version: "1" },
+            },
+          });
+        }
+        if (rpc.method === "notifications/initialized") {
+          return new Response(null, { status: 202 });
+        }
+        if (rpc.method === "tools/list") {
+          return Response.json({ jsonrpc: "2.0", id: rpc.id, result: { tools } });
+        }
+      }
+      return new Response("not found", { status: 404 });
+    });
+
+    const service = toolAccessService(db, {
+      remoteHttpRequest: request,
+      remoteHttpEndpointLookup: async () => [{ address: "8.8.8.8", family: 4 }],
+      paperclipCloudConnector: cloudConnector as never,
+    });
+    const actor = { actorType: "user" as const, actorId: "dreamdata-operator" };
+    const connected = await service.connectGalleryApp(
+      company!.id,
+      {
+        galleryKey: "dreamdata",
+        connectionMethodKey: "managed",
+        grantKind: "user",
+      },
+      actor,
+    );
+    const started = await service.startOAuth(
+      company!.id,
+      connected.connectionId,
+      { redirectUri: "https://tenant.example/api/tools/oauth/cloud-connector/callback", actor },
+    );
+    const state = new URL(started.authorizationUrl).searchParams.get("state")!;
+
+    // Reject callbacks missing a refresh token before consuming state.
+    returnRefreshToken = null;
+    await expect(
+      service.completePaperclipCloudConnectorCallback({
+        state,
+        claimId: "dd-claim-no-refresh",
+        actor,
+      }),
+    ).rejects.toMatchObject({ status: 422, details: { code: "oauth_refresh_missing" } });
+
+    returnRefreshToken = canaryRefresh;
+    const completed = await service.completePaperclipCloudConnectorCallback({
+      state,
+      claimId: "dd-claim-ok",
+      actor,
+    });
+
+    expect(seenAuthHeader).toBe(`Bearer ${canaryAccess}`);
+    expect(JSON.stringify(completed)).not.toContain(canaryAccess);
+    expect(JSON.stringify(completed)).not.toContain(canaryRefresh);
+    expect(completed.connection.config).toMatchObject({
+      sourceTemplateKey: "dreamdata",
+      quarantineNewEntries: true,
+    });
+    expect(completed.connection.agentInstructions).toMatchObject({
+      enabled: true,
+      template: { id: "dreamdata-default-v1", version: 1 },
+    });
+    expect(completed.suggestedDefaults).toEqual({
+      access: "all_agents",
+      askFirstRiskLevels: [],
+    });
+
+    const byName = new Map(completed.catalog.map((entry) => [entry.toolName, entry]));
+    expect(byName.get("list_my_accounts")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("get_account_currency")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("run_saved_report")).toMatchObject({ riskLevel: "read", status: "active" });
+    expect(byName.get("save_audience")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("report_builder_save_report")).toMatchObject({ riskLevel: "write", status: "active" });
+    expect(byName.get("create_dashboard")).toMatchObject({ riskLevel: "write", status: "active" });
+
+    tools = [...tools, { name: "unlisted_dreamdata_tool", annotations: { readOnlyHint: true } }];
+    const refreshed = await service.refreshCatalog(connected.connectionId, actor, { enableAllByDefault: true });
+    expect(refreshed.catalog.find((entry) => entry.toolName === "unlisted_dreamdata_tool")).toMatchObject({
+      riskLevel: "write",
+      status: "quarantined",
+      quarantineReason: "pending_review",
+    });
   });
 });

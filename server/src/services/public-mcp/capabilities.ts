@@ -1,9 +1,8 @@
 import { IncomingMessage } from "node:http";
 import express, { type Router } from "express";
 import { inject } from "light-my-request";
-import { and, eq } from "drizzle-orm";
 import { z } from "zod";
-import { type Db, mcpMutationReceipts } from "@paperclipai/db";
+import type { Db } from "@paperclipai/db";
 import {
   ISSUE_STATUSES,
   addIssueCommentSchema,
@@ -12,11 +11,12 @@ import {
 import { errorHandler } from "../../middleware/error-handler.js";
 import { DEFAULT_JSON_BODY_LIMIT } from "../../http/body-limits.js";
 import { logActivity } from "../activity-log.js";
+import { executeMcpMutation } from "./mutation-receipts.js";
 import { hashMcpSecret, type McpPrincipal, type PublicMcpOAuth } from "./oauth.js";
 
 export { McpApiError, McpCapabilityError } from "./contracts.js";
 export type { ApiDispatch } from "./contracts.js";
-import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, commentFields, documentFields, pathId, stable } from "./contracts.js";
+import { McpApiError, McpCapabilityError, type ApiDispatch, type Capability, company, task, requestId, boundedLimit, object, pick, rows, taskFields, commentFields, documentFields, pathId } from "./contracts.js";
 import { fileTransferCapabilities, type PublicMcpTransfers } from "./file-transfers.js";
 import { expandedMcpCapabilities } from "./expanded-capabilities.js";
 
@@ -221,29 +221,10 @@ export function createPublicMcpExecutor(db: Db, oauth: PublicMcpOAuth, api: ApiD
     if (!principal.grant.scopes.includes(scope) || principal.actor.memberships?.[0]?.membershipRole === "viewer") throw new McpCapabilityError(`${scope} permission is required. Reconnect and approve this permission.`);
     if (capability.ephemeral) return capability.run(principal, args, api, oauth.config.origin, transfers);
 
-    const key = { grantId: principal.grant.id, userId: principal.grant.userId, operation: name, requestId: String(args.requestId) };
-    const argumentsHash = hashMcpSecret(stable(args));
-    const [receipt] = await db.insert(mcpMutationReceipts).values({ ...key, companyId: principal.grant.companyId, argumentsHash }).onConflictDoNothing().returning();
-    if (!receipt) {
-      const [existing] = await db.select().from(mcpMutationReceipts).where(and(eq(mcpMutationReceipts.companyId, principal.grant.companyId), eq(mcpMutationReceipts.userId, principal.grant.userId), eq(mcpMutationReceipts.operation, name), eq(mcpMutationReceipts.requestId, key.requestId)));
-      if (!existing || existing.argumentsHash !== argumentsHash) throw new McpCapabilityError("requestId was already used with different arguments.");
-      if (existing.status === "completed" && existing.result) return existing.result;
-      return { outcome: "unknown", requestId: key.requestId, message: "This action is in progress or its outcome is unknown. Inspect tasks/comments in Paperclip before taking another action. Do not retry with a new requestId." };
-    }
-    try {
+    return executeMcpMutation(db, principal, name, args, async () => {
       await logActivity(db, { companyId: principal.grant.companyId, actorType: "user", actorId: principal.grant.userId,
-        action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id, details: { clientId: principal.grant.clientId, operation: name, requestId: key.requestId } });
-      const result = await capability.run(principal, args, api, oauth.config.origin, transfers);
-      await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
-      return result;
-    } catch (error) {
-      if (error instanceof McpApiError && error.status < 500) {
-        const result = { outcome: "rejected", requestId: key.requestId, status: error.status, message: error.message, ...error.details };
-        await db.update(mcpMutationReceipts).set({ status: "completed", result }).where(eq(mcpMutationReceipts.id, receipt.id));
-        return result;
-      }
-      await db.update(mcpMutationReceipts).set({ status: "unknown" }).where(eq(mcpMutationReceipts.id, receipt.id));
-      return { outcome: "unknown", requestId: key.requestId, message: "Paperclip did not confirm this action. Inspect the task and comments before another action; do not retry with a new requestId." };
-    }
+        action: "mcp.tool_called", entityType: "mcp_connection", entityId: principal.grant.id, details: { clientId: principal.grant.clientId, operation: name, requestId: args.requestId } });
+      return capability.run(principal, args, api, oauth.config.origin, transfers);
+    });
   };
 }

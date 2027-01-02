@@ -22,12 +22,15 @@ describe("tool app gallery URL matching", () => {
     expect(getAppDefinitionForUrl("https://www.superagent.sh/mcp")?.slug).toBe("superagent");
     expect(getAppDefinitionForUrl("https://mcp.buffer.com/mcp")?.slug).toBe("buffer");
     expect(getAppDefinitionForUrl("https://publish.buffer.com/settings/api")?.slug).toBe("buffer");
+    expect(getAppDefinitionForUrl("https://mcp.dreamdata.io/mcp")?.slug).toBe("dreamdata");
+    expect(getAppDefinitionForUrl("https://app.dreamdata.io/paperclip_ing/home")?.slug).toBe("dreamdata");
   });
 
   it("returns null for invalid or unknown links", () => {
     expect(getAppDefinitionForUrl("not a url")).toBeNull();
     expect(getAppDefinitionForUrl("https://example.com/mcp")).toBeNull();
     expect(getAppDefinitionForUrl("https://docs.googleapis.com/drive/v3/files")).toBeNull();
+    expect(getAppDefinitionForUrl("https://teams.microsoft.com/l/channel/19%3Aabc")).toBeNull();
   });
 
   it("lists each reviewed Google Workspace MCP endpoint independently", () => {

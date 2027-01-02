@@ -215,6 +215,16 @@ const plugin = definePlugin({
         : { status: "ok", checkedAt: new Date().toISOString(), message: "LLM Wiki worker is running" };
     });
 
+    const registerRawAction = ctx.actions.register.bind(ctx.actions);
+    ctx.actions.register = (key, handler) => {
+      registerRawAction(key, async (params, context) => {
+        if (context?.actor?.type === "agent") {
+          throw new Error(`LLM Wiki action "${key}" requires a board user and cannot be invoked by an agent`);
+        }
+        return handler(params, context);
+      });
+    };
+
     ctx.actions.register("bootstrap-root", async (params) => {
       return bootstrapWikiRoot(ctx, {
         companyId: readCompanyIdFromParams(params),

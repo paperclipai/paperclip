@@ -34,7 +34,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
   beforeAll(() => { db = h.db; });
   const gh = createGitHubHarness(h);
   const rf = createRetryFixtures(h, gh);
-  const { companyPrefixAttempts, freshCompanyPrefix, seedCompany, readChatDeliveriesByEndpointId, readChatDeliveriesById, readChatPublicationsByEndpointId, readChatPublicationsById, readChatConversationsById, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, readAgentWakeupRequestsById, createService, retirePublicationFixture, chatWakeContext, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTeamsEndpoint, configuredTelegramEndpoint, deliverMessage } = h;
+  const { companyPrefixAttempts, freshCompanyPrefix, seedCompany, readChatDeliveriesByEndpointId, readChatDeliveriesById, readChatPublicationsByEndpointId, readChatPublicationsById, readChatConversationsById, readChatPublicationsByCommentId, readHeartbeatRunsByCompanyId, readAgentWakeupRequestsById, createService, retirePublicationFixture, chatWakeContext, qualifySetupRoundTrip, configuredSlackEndpoint, configuredTeamsEndpoint, configuredTelegramEndpoint, deliverMessage, linkLifecycleFixtureActor } = h;
   const { configuredGitHubEndpoint } = gh;
   const { busyChatRetryHttpFixture, safeNativeProgressFixture, committedChatResponseRecoveryFixture, deferredChatQueueFixture } = rf;
 
@@ -112,12 +112,13 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
       endpoint.id,
       principal.id,
       1_800,
+      null,
     );
     const linkToken = new URL(linkIntent.confirmationUrl).searchParams.get(
       "token",
     );
     if (!linkToken) throw new Error("Telegram identity token was absent");
-    await service.confirmIdentityLink(linkToken, linkedUserId);
+    await service.confirmIdentityLink(linkToken, linkedUserId, null);
 
     const interaction = await issueThreadInteractionService(db).create(
       {
@@ -971,6 +972,11 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
           const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: fixture.companyId, provider: "slack", providerAccountId: "T-PAPERCLIP", externalId: "UBOARD" }).returning();
           await db.insert(chatIdentityLinks).values({ companyId: fixture.companyId, endpointId: context.endpoint.id, principalId: principal.id, paperclipUserId: "owner-user", status: "linked", confirmedAt: new Date() });
         }
+        if (provider === "microsoft-teams") {
+          const configured = await context.service.get(context.endpoint.id);
+          const [principal] = await db.insert(chatExternalPrincipals).values({ companyId: fixture.companyId, provider: "microsoft-teams", providerAccountId: configured.providerAccountId!, externalId: `teams-board-${randomUUID()}` }).returning();
+          await db.insert(chatIdentityLinks).values({ companyId: fixture.companyId, endpointId: context.endpoint.id, principalId: principal.id, paperclipUserId: "owner-user", status: "linked", confirmedAt: new Date() });
+        }
         const teamsChannel = `teams:${Buffer.from("19:long-publication@thread.tacv2").toString("base64url")}:${Buffer.from("https://smba.trafficmanager.net/amer/").toString("base64url")}`;
         if (provider === "microsoft-teams") {
           await db.insert(chatEndpointResources).values({
@@ -1116,7 +1122,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
             "@here ".repeat(1_000) +
             "END-OF-RICH-BOARD";
           expect(body.length).toBeLessThanOrEqual(100_000);
-          const safe = projectSafeChatPublicationText(provider === "slack" ? `**Owner User (via Paperclip)**\n\n${body}` : body);
+          const safe = projectSafeChatPublicationText(provider === "slack" || provider === "microsoft-teams" ? `**Owner User (via Paperclip)**\n\n${body}` : body);
           const publication = await service.publishBoardMessage(
             endpoint.id,
             conversation.id,
@@ -1163,11 +1169,56 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
               : "U-SAFE-PROGRESS",
           );
           await context.service.test(context.endpoint.id);
+          if (provider === "telegram") {
+            const [principal] = await db
+              .select()
+              .from(chatExternalPrincipals)
+              .where(
+                and(
+                  eq(chatExternalPrincipals.companyId, context.fixture.companyId),
+                  eq(chatExternalPrincipals.provider, "telegram"),
+                  eq(chatExternalPrincipals.externalId, context.thread.thread.channelId),
+                ),
+              );
+            if (!principal) throw new Error("Expected Telegram principal for long board send");
+            const intent = await context.service.createLinkIntent(
+              context.endpoint.id,
+              principal.id,
+              1_800,
+              null,
+            );
+            const token = new URL(intent.confirmationUrl).searchParams.get("token");
+            if (!token) throw new Error("Missing Telegram link token");
+            await context.service.confirmIdentityLink(token, "owner-user", null);
+          } else if (provider === "discord") {
+            await linkLifecycleFixtureActor({
+              companyId: context.endpoint.companyId,
+              endpointId: context.endpoint.id,
+              externalId: "U-SAFE-PROGRESS",
+            });
+          }
           context.providerRuntime.posts.length = 0;
           const marker = "\n```\nEND-OF-COMPLETE-DOCUMENT";
           const body =
             "```txt\n" + "x".repeat(100_000 - marker.length - 7) + marker;
           expect(body.length).toBe(100_000);
+          const [ownerUser] =
+            provider === "telegram"
+              ? await db
+                  .select({ name: authUsers.name })
+                  .from(authUsers)
+                  .where(eq(authUsers.id, "owner-user"))
+              : [];
+          const telegramAuthor = (ownerUser?.name ?? "owner-user")
+            .replace(/[\r\n*_`<>\[\]()\\]/g, " ")
+            .trim()
+            .slice(0, 160);
+          const expectedBody =
+            provider === "telegram"
+              ? `**${telegramAuthor} (via Paperclip)**\n\n${body}`
+              : provider === "discord"
+                ? `**Owner User (via Paperclip)**\n\n${body}`
+                : body;
           const publication = await context.service.publishBoardMessage(
             context.endpoint.id,
             context.conversation.id,
@@ -1180,7 +1231,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
           const rows = await orderedBatch(publication.commentId!);
           expect(rows).toHaveLength(1);
           expect(rows[0]!.state).toBe("published");
-          expect(rows[0]!.payload.text).toBe(body);
+          expect(rows[0]!.payload.text).toBe(expectedBody);
           expect(rows[0]!.payload.transportPart?.mode).toBe(
             `${provider}_markdown_attachment`,
           );
@@ -1190,7 +1241,7 @@ describeEmbeddedPostgres("chat channels: board and shared core", () => {
             provider === "discord" ? post.files?.[0] : post.attachments?.[0]
           ) as { data: Buffer };
           expect(Buffer.isBuffer(upload.data)).toBe(true);
-          expect(upload.data.equals(Buffer.from(body))).toBe(true);
+          expect(upload.data.equals(Buffer.from(expectedBody))).toBe(true);
           await context.service.processPendingPublications();
           expect(context.providerRuntime.posts).toHaveLength(1);
         } finally {

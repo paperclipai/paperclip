@@ -346,6 +346,20 @@ export function createRetryFixtures(h: ChatChannelHarness, gh: GitHubHarness) {
         enabled: true,
       });
     }
+    if (provider === "discord" && !thread.thread.isDM) {
+      await db
+        .insert(chatEndpointResources)
+        .values({
+          companyId: fixture.companyId,
+          endpointId: endpoint.id,
+          type: "channel",
+          providerResourceId: thread.thread.channelId,
+          label: `safe-progress-${suffix}`,
+          availability: "available",
+          enabled: true,
+        })
+        .onConflictDoNothing();
+    }
     if (linkedOriginalActor) {
       const currentEndpoint = await service.get(endpoint.id);
       const originalActorId =

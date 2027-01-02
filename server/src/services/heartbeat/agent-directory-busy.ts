@@ -52,7 +52,11 @@ export async function deferRunForBusyAgentDirectory(db: Db, input: {
   record: (retryAt: Date) => Promise<void>;
   random?: () => number;
 }): Promise<AgentDirectoryDeferralOutcome> {
-  if (!(input.error instanceof AgentDirectoryPreparationDeferral)) return "not_applicable";
+  const isBusy =
+    input.error instanceof AgentDirectoryPreparationDeferral ||
+    input.error instanceof AgentDirectoryOperationBusyError ||
+    (input.error instanceof Error && input.error.cause instanceof AgentDirectoryOperationBusyError);
+  if (!isBusy) return "not_applicable";
   const retryAt = new Date(Date.now() + agentDirectoryBusyRetryDelayMs(input.random));
   const outcome = await deferNativeRunForBusyAgentDirectory(db, {
     companyId: input.run.companyId, runId: input.run.id, leaseOwner: input.leaseOwner ?? input.restartRecovery?.leaseOwner,

@@ -1,0 +1,86 @@
+{
+  "schemaVersion": 1,
+  "slug": "brandfetch",
+  "name": "Brandfetch",
+  "description": "Search companies and retrieve official brand logos, colors, fonts, social links, and company profiles via Brandfetch API.",
+  "categories": [
+    "data",
+    "content"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/brandfetch.png"
+  },
+  "urlPatterns": [
+    "https://brandfetch.com/*",
+    "https://developers.brandfetch.com/*",
+    "https://api.brandfetch.io/*"
+  ],
+  "docsUrl": "https://docs.brandfetch.com/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://docs.brandfetch.com/",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "brandfetch_search_brands",
+      "brandfetch_get_brand_by_domain",
+      "brandfetch_get_brand_by_ticker",
+      "brandfetch_get_brand_assets"
+    ],
+    "write": [],
+    "destructive": []
+  },
+  "agentInstructions": {
+    "id": "brandfetch-default-v1",
+    "version": 1,
+    "title": "Tell agents to use Brandfetch",
+    "text": "Use Brandfetch to search brands by name and retrieve official logos, color palettes, typography, social links, and company profiles by domain or stock ticker. Start with brandfetch_search_brands when you only know a company name, then call brandfetch_get_brand_by_domain, brandfetch_get_brand_by_ticker, or brandfetch_get_brand_assets for exact brand details and asset URLs. This connector is strictly read-only; share only the non-secret company names, domains, tickers, and brand metadata needed for the user's task, and if a lookup returns 404 or rate limits, report the exact status without retrying blindly."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Brandfetch with your Brand API key from the Brandfetch Developer Portal.",
+      "defaults": {
+        "serverUrl": "https://api.brandfetch.io"
+      },
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Brandfetch API key",
+          "type": "password",
+          "required": true,
+          "secret": true,
+          "placeholder": "Paste your Brandfetch API key",
+          "helperMd": "Create or copy your Brand API key from https://developers.brandfetch.com/."
+        }
+      ],
+      "guidanceMd": "Copy your Brand API key from the **Brandfetch Developer Portal** (`developers.brandfetch.com`) and paste it here. Paperclip sends the key as a Bearer token to `https://api.brandfetch.io` and exposes 4 read-only brand intelligence tools defaulted to Allowed.",
+      "consoleLinks": {
+        "console": "https://developers.brandfetch.com/",
+        "docs": "https://docs.brandfetch.com/"
+      },
+      "riskTier": "S2",
+      "recommendedDefaults": {
+        "access": "all_agents",
+        "askFirstRiskLevels": []
+      },
+      "capabilityProfile": {
+        "key": "read",
+        "label": "Read only",
+        "description": "Search brands and read official logos, colors, fonts, links, and company profiles from Brandfetch."
+      }
+    }
+  ]
+}

@@ -110,6 +110,12 @@ export function startMuseMaintenance(
                   bindingId: b.id, generation: b.generation, expectedRevision: b.revision,
                 });
               } catch (error) {
+                if (error instanceof HttpError && error.status === 409) {
+                  const current = await pendingMuseContactVerifications(db, {
+                    companyId: b.companyId, bindingId: b.id, generation: b.generation,
+                  });
+                  if (!current.some(({ binding }) => binding.id === b.id && binding.generation === b.generation)) continue;
+                }
                 if (!(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) {
                   failed = true;
                   requested.add(hint);

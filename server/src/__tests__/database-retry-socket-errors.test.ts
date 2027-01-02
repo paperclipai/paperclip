@@ -37,6 +37,12 @@ describe("socket-level database connection failures", () => {
     },
   );
 
+  it("treats a write to a pooled socket the peer already closed (EPIPE) as transient", () => {
+    // Sentry PAPERCLIP-BACKEND-B5: postgres.js `nextWrite` failed with EPIPE.
+    const epipe = Object.assign(new Error("write EPIPE"), { code: "EPIPE", errno: -32, syscall: "write" });
+    expect(isTransientDbConnectionError(new Error("Failed query: select 1", { cause: epipe }))).toBe(true);
+  });
+
   it("retries a read whose connection attempt timed out on every resolved address", async () => {
     let calls = 0;
     const result = await retryIdempotentDatabaseOperation(async () => {

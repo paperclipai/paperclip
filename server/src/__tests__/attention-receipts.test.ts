@@ -2,7 +2,8 @@ import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { and, eq, sql } from "drizzle-orm";
+import { and, desc, eq, gte, sql } from "drizzle-orm";
+import { PgDialect } from "drizzle-orm/pg-core";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import {
   activityLog,
@@ -17,7 +18,7 @@ import {
   issueThreadInteractions,
   issues,
 } from "@paperclipai/db";
-import { attentionReceiptText } from "@paperclipai/shared";
+import { ATTENTION_RECEIPT_DAYS, attentionReceiptText } from "@paperclipai/shared";
 import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
@@ -28,6 +29,7 @@ import { approvalRoutes } from "../routes/approvals.js";
 import {
   attentionHandledDetails,
   attentionReceiptService,
+  handledForUserCondition,
   readAttentionHandledDetails,
   type AttentionHandledFor,
 } from "../services/attention-receipts.js";
@@ -108,7 +110,7 @@ describeEmbeddedPostgres("receipts for the other person (PAP-749 task 2f)", () =
   beforeAll(async () => {
     if (!externalUrl) tempDb = await startEmbeddedPostgresTestDatabase("paperclip-attention-receipts-");
     db = createDb(externalUrl ?? tempDb!.connectionString);
-  }, 30_000);
+  });
 
   afterEach(async () => {
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
@@ -311,5 +313,63 @@ describeEmbeddedPostgres("receipts for the other person (PAP-749 task 2f)", () =
       outcome: "approved", sourceKind: "approval", sourceId: approvalId, actorUserId: SCOTT, title: "Ship v2", issue: null,
       href: `/RCA/approvals/${approvalId}`,
     });
+  });
+
+  it("uses activity_log_company_handled_for_created_idx under force_generic_plan", async () => {
+    const { companyId } = await seedCompany("RCP");
+    const issueId = await insertIssue(companyId, RILEY);
+    const sourceId = randomUUID();
+    await db.execute(sql`
+      insert into ${activityLog} (company_id, actor_type, actor_id, action, entity_type, entity_id, details, created_at)
+      select ${companyId}::uuid, 'user', ${SCOTT}, 'issue.updated', 'issue', ${issueId}, '{"status":"in_progress"}'::jsonb,
+        now() - (n * interval '1 second')
+      from generate_series(1, 1500) n
+    `);
+    await db.insert(activityLog).values({
+      companyId,
+      actorType: "user",
+      actorId: SCOTT,
+      action: "attention.closed",
+      entityType: "issue",
+      entityId: issueId,
+      details: attentionHandledDetails(
+        { userId: RILEY, actorUserId: SCOTT, sourceKind: "issue_thread_interaction", sourceId, issueId, title: "Plan?" },
+        "withdrawn",
+      ),
+    });
+    await db.execute(sql`analyze ${activityLog}`);
+
+    const since = new Date(Date.now() - ATTENTION_RECEIPT_DAYS * 86_400_000);
+    const receiptQuery = db
+      .select({ id: activityLog.id, createdAt: activityLog.createdAt, details: activityLog.details })
+      .from(activityLog)
+      .where(and(
+        eq(activityLog.companyId, companyId),
+        handledForUserCondition(RILEY),
+        gte(activityLog.createdAt, since),
+      ))
+      .orderBy(desc(activityLog.createdAt), desc(activityLog.id))
+      .limit(200);
+
+    const dialect = new PgDialect();
+    const { sql: queryText, params } = dialect.sqlToQuery(receiptQuery.getSQL());
+    const formattedParams = params.map((param) => {
+      if (typeof param === "number") return String(param);
+      if (param instanceof Date) return `'${param.toISOString()}'`;
+      if (typeof param === "string") return `'${param.replaceAll("'", "''")}'`;
+      throw new Error(`Unsupported param type: ${typeof param}`);
+    }).join(", ");
+
+    const plan = await db.transaction(async (tx) => {
+      await tx.execute(sql.raw("SET LOCAL plan_cache_mode = force_generic_plan"));
+      await tx.execute(sql.raw(`PREPARE q_receipt_generic AS ${queryText}`));
+      const rows = await tx.execute(sql.raw(`EXPLAIN (ANALYZE, BUFFERS) EXECUTE q_receipt_generic(${formattedParams})`));
+      await tx.execute(sql.raw("DEALLOCATE q_receipt_generic"));
+      return rows.map((row) => String(Object.values(row)[0])).join("\n");
+    });
+
+    expect(plan).toContain("activity_log_company_handled_for_created_idx");
+    expect(plan).not.toContain("Seq Scan on activity_log");
+    expect(plan).not.toContain("activity_log_company_created_idx");
   });
 });

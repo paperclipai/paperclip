@@ -26,4 +26,52 @@ describe("Coordinator panel visibility", () => {
     preference.enabled = true; render(); flushSync(() => panel.setPanelVisible(true));
     preference.userId = "person-b"; render(); expect(panel.panelVisible).toBe(false);
   });
+  it("persists scoped visibility independently without overwriting global classic preference or resetting on coordinator route reset", () => {
+    localStorage.setItem("paperclip:panel-visible", "false");
+    const store = new Map<string, boolean>();
+    const makeScope = (key: string) => ({
+      key,
+      read: () => store.get(key) ?? null,
+      write: (visible: boolean) => { store.set(key, visible); },
+    });
+
+    preference.enabled = true;
+    render();
+    expect(panel.panelVisible).toBe(false);
+
+    const mayerScope = makeScope("agent-chat:c1:person-a:mayer");
+    const codieScope = makeScope("agent-chat:c1:person-a:codie");
+
+    flushSync(() => panel.setPanelVisibilityScope?.(mayerScope));
+    expect(panel.panelVisible).toBe(false);
+
+    flushSync(() => panel.setPanelVisible(true));
+    expect(panel.panelVisible).toBe(true);
+    expect(store.get(mayerScope.key)).toBe(true);
+    expect(localStorage.getItem("paperclip:panel-visible")).toBe("false");
+
+    // Coordinator route-change reset must not overwrite an active chat scope.
+    flushSync(() => panel.resetCoordinatorPanel?.());
+    expect(panel.panelVisible).toBe(true);
+    expect(store.get(mayerScope.key)).toBe(true);
+
+    // Switching to Codie does not inherit Mayer's open panel.
+    flushSync(() => panel.setPanelVisibilityScope?.(codieScope));
+    expect(panel.panelVisible).toBe(false);
+
+    // Stale cleanup from Mayer must not clear Codie's active scope.
+    flushSync(() => panel.clearPanelVisibilityScope?.(mayerScope.key));
+    flushSync(() => panel.togglePanelVisible());
+    expect(panel.panelVisible).toBe(true);
+    expect(store.get(codieScope.key)).toBe(true);
+
+    // Clearing Codie returns to unscoped Coordinator state (closed).
+    flushSync(() => panel.clearPanelVisibilityScope?.(codieScope.key));
+    expect(panel.panelVisible).toBe(false);
+
+    // Returning to Mayer restores Mayer's remembered open state.
+    flushSync(() => panel.setPanelVisibilityScope?.(mayerScope));
+    expect(panel.panelVisible).toBe(true);
+    expect(localStorage.getItem("paperclip:panel-visible")).toBe("false");
+  });
 });

@@ -15,10 +15,18 @@ function fixture() {
     if (dialect.sqlToQuery(query).sql.includes("pg_current_xact_id")) return [{ xid: "42" }];
     throw new Error("unexpected SQL");
   });
-  const load = vi.fn((table: unknown, distinct = false) => distinct
-    ? table === issueRecoveryActions ? rows.actions : rows.blockers
+  const load = vi.fn((table: unknown, distinct = false, joined = false) => distinct
+    ? table === issueRecoveryActions || joined ? rows.actions : rows.blockers
     : table === issueWatchdogs ? rows.watchdogs : rows.issues);
-  const query = (distinct = false) => ({ from: (table: unknown) => ({ where: () => ({ orderBy: () => ({ limit: async () => load(table, distinct) }) }) }) });
+  const query = (distinct = false) => ({
+    from: (table: unknown) => {
+      const chain = (joined = false) => ({
+        innerJoin: () => chain(true),
+        where: () => ({ orderBy: () => ({ limit: async () => load(table, distinct, joined) }) }),
+      });
+      return chain();
+    },
+  });
   const db: any = installDatabaseWorkSignals({ execute,
     select: () => query(), selectDistinct: () => query(true),
     transaction: async (callback: (tx: any) => Promise<unknown>) => callback({ execute, select: db.select, selectDistinct: db.selectDistinct, transaction: db.transaction }),

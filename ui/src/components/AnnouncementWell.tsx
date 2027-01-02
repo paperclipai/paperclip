@@ -9,6 +9,7 @@ import { useCompany } from "@/context/CompanyContext";
 import { useDialogState } from "@/context/DialogContext";
 import { useOptionalToastActions, useOptionalToastState } from "@/context/ToastContext";
 import { useAnnouncement } from "@/hooks/useAnnouncement";
+import { useChatInitialLoadSettled } from "@/hooks/useChatInitialLoadSettled";
 import { queryKeys } from "@/lib/queryKeys";
 import { AnnouncementCard } from "./AnnouncementCard";
 
@@ -28,7 +29,7 @@ export function useModalOpen(enabled: boolean, selector = MODAL_SELECTOR) {
 }
 
 const FINISHED_ONBOARDING_STATUSES = new Set(["done", "cancelled"]);
-const ONBOARDING_SETTLED_STALE_MS = 5 * 60_000;
+const ONBOARDING_SETTLED_STALE_MS = Infinity;
 const ONBOARDING_ACTIVE_STALE_MS = 60_000;
 
 function hasUnfinishedOnboardingTask(
@@ -54,6 +55,7 @@ export function useOnboardingInProgress(companyId: string | null) {
       ),
     enabled: Boolean(companyId),
     refetchOnWindowFocus: false,
+    gcTime: Infinity,
     staleTime: (currentQuery) =>
       currentQuery.state.data && !hasUnfinishedOnboardingTask(currentQuery.state.data)
         ? ONBOARDING_SETTLED_STALE_MS
@@ -77,8 +79,9 @@ export function AnnouncementWell({ health, placement = "floating" }: { health?: 
   const { onboardingOpen } = useDialogState();
   const toastActions = useOptionalToastActions();
   const toasts = useOptionalToastState();
+  const chatChromeReady = useChatInitialLoadSettled();
   const userId = health?.deploymentMode === "local_trusted" ? "local-board" : (settled ? accountId : null);
-  const onboardingCheckCompanyId = userId && !loading && !onboardingOpen ? selectedCompanyId : null;
+  const onboardingCheckCompanyId = chatChromeReady && userId && !loading && !onboardingOpen ? selectedCompanyId : null;
   const onboardingInProgress = useOnboardingInProgress(onboardingCheckCompanyId);
   const { announcement, dismiss } = useAnnouncement({
     userId, companyId: selectedCompanyId,

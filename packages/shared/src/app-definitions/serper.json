@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "slug": "serper",
+  "name": "Serper",
+  "description": "Query Google Web, News, Images, Places, Scholar, and Shopping SERP results and inspect remaining query credits via Serper's REST API.",
+  "categories": [
+    "data",
+    "analytics"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/serper.png"
+  },
+  "urlPatterns": [
+    "https://serper.dev/*",
+    "https://google.serper.dev/*"
+  ],
+  "docsUrl": "https://serper.dev/playground",
+  "agentInstructions": {
+    "id": "serper-default-v1",
+    "version": 1,
+    "text": "Use Serper to retrieve live Google SERP data across Web, News, Images, Places, Scholar, and Shopping:\n- Check remaining query balance first when planning batch research; each search query consumes Serper credits (and queries requesting more than 10 results may consume additional credits).\n- Keep queries focused with appropriate country (`gl`), language (`hl`), time filter (`tbs`), and result count (`num`) parameters rather than issuing redundant broad searches."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "sourceUrl": "https://google.serper.dev",
+    "quarantineNewEntries": true,
+    "unlisted": "write",
+    "read": [
+      "serper_get_account",
+      "serper_search",
+      "serper_news",
+      "serper_images",
+      "serper_places",
+      "serper_scholar",
+      "serper_shopping"
+    ],
+    "write": []
+  },
+  "recommendedDefaults": {
+    "access": "all_agents",
+    "askFirstRiskLevels": []
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Serper",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect headlessly to Serper's Google Search REST API using a Serper API key.",
+      "defaults": {
+        "serverUrl": "https://google.serper.dev"
+      },
+      "guidanceMd": "Copy your API key from Serper Dashboard -> API Key. Paperclip stores the key in its encrypted vault and sends it in the X-API-KEY header to https://google.serper.dev.",
+      "riskTier": "S2",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Serper API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Paste your Serper API key",
+          "secret": true,
+          "helperMd": "Copy your API key from Serper Dashboard -> API Key. Paperclip stores the key in its encrypted vault and sends it in the X-API-KEY header to https://google.serper.dev."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://serper.dev/api-key",
+        "docs": "https://serper.dev/playground"
+      }
+    }
+  ]
+}

@@ -241,4 +241,70 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
     },
     20_000,
   );
+
+  it("treats the originally published 0582 as applied after its in-place correction", async () => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const currentHash = await migrationHash("0582_quarantined_artifacts_issues_to_private.sql");
+      const published = "67ba7b7f55c2075bf6892e37633c6abc7004e31df6c1b5956a4998dd36d5b42c";
+      const updated = await sql.unsafe(
+        `UPDATE "drizzle"."__drizzle_migrations" SET hash = '${published}' WHERE hash = '${currentHash}'`,
+      );
+      expect(updated.count).toBe(1);
+    } finally {
+      await sql.end();
+    }
+
+    await expect(inspectMigrations(connectionString)).resolves.toMatchObject({ status: "upToDate" });
+  }, 20_000);
+
+  it.each([
+    {
+      indexName: "issues_company_project_visible_updated_idx", migrationFile: "0603_gray_strong_guy.sql",
+      predicates: ["hidden_at IS NULL", "conversation_agent_id IS NULL", "project_id IS NOT NULL"],
+      columns: ["company_id", "project_id", "updated_at DESC", "id DESC"],
+    },
+    {
+      indexName: "muse_mailbox_offer_idx", migrationFile: "0608_fantastic_darkhawk.sql",
+      predicates: ["kind = 'assignment'"], columns: ["(assignment_id, id)"],
+    },
+    {
+      indexName: "agent_wakeup_requests_external_work_key_idx", migrationFile: "0611_external_work_receipt_keys.sql",
+      predicates: ["'muse-work:%'", "'dot-work:%'"], columns: ["(company_id, lower(idempotency_key), agent_id)"],
+    },
+    {
+      indexName: "issues_external_intake_key_idx", migrationFile: "0611_external_work_receipt_keys.sql",
+      predicates: ["'dot-intake:%'"], columns: ["(company_id, lower(origin_id))"],
+    },
+  ])("builds $indexName concurrently outside a transaction and is idempotent", async ({ indexName, migrationFile, predicates, columns }) => {
+    const connectionString = await createTempDatabase();
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      const hash = await migrationHash(migrationFile);
+      await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+      await sql.unsafe(`DROP INDEX IF EXISTS ${indexName}`);
+
+      await applyPendingMigrations(connectionString);
+
+      const [index] = await sql`
+        SELECT indisvalid, indisready, pg_get_expr(indpred, indrelid) AS predicate, pg_get_indexdef(indexrelid) AS definition
+        FROM pg_index
+        WHERE indexrelid = ${indexName}::regclass
+      `;
+      expect(index).toMatchObject({ indisvalid: true, indisready: true });
+      for (const predicate of predicates) expect(index!.predicate).toContain(predicate);
+      for (const column of columns) expect(index!.definition).toContain(column);
+
+      await sql`DELETE FROM drizzle.__drizzle_migrations WHERE hash = ${hash}`;
+      await applyPendingMigrations(connectionString);
+      await applyPendingMigrations(connectionString);
+      const [history] = await sql`
+        SELECT count(*)::int AS count FROM drizzle.__drizzle_migrations WHERE hash = ${hash}
+      `;
+      expect(history!.count).toBe(1);
+    } finally {
+      await sql.end();
+    }
+  }, 90_000);
 });

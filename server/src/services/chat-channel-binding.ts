@@ -5,24 +5,94 @@ import {
   chatEndpoints,
   chatPublications,
 } from "@paperclipai/db";
-import type { ExternalChannelBindingSummary } from "@paperclipai/shared";
+import type {
+  ChatProvider,
+  ChatPublicationState,
+  ExternalChannelBindingSummary,
+} from "@paperclipai/shared";
 import { chatProviderConversationUrl } from "./chat-provider-links.js";
 
+const bindingSummaryColumns = {
+  conversationId: chatConversations.id,
+  externalLabel: chatConversations.externalLabel,
+  providerUrl: chatConversations.providerUrl,
+  isDirectMessage: chatConversations.isDirectMessage,
+  externalThreadId: chatConversations.externalThreadId,
+  endpointId: chatEndpoints.id,
+  provider: chatEndpoints.provider,
+  botDisplayName: chatEndpoints.botDisplayName,
+  botUsername: chatEndpoints.botUsername,
+  publicationState: chatPublications.state,
+};
+
+interface BindingSummaryRow {
+  conversationId: string;
+  externalLabel: string;
+  providerUrl: string | null;
+  isDirectMessage: boolean;
+  externalThreadId: string;
+  endpointId: string;
+  provider: ChatProvider;
+  botDisplayName: string | null;
+  botUsername: string | null;
+  publicationState: ChatPublicationState | null;
+}
+
+export interface ExternalChannelBindingWithEndpointAuth {
+  binding: ExternalChannelBindingSummary;
+  endpoint: {
+    id: string;
+    companyId: string;
+    connectionId: string;
+    assignedAgentId: string;
+  };
+}
+
+function toExternalChannelBindingSummary(
+  row: BindingSummaryRow,
+): ExternalChannelBindingSummary {
+  // Retained Telegram DM URLs may predate the private-chat link correction.
+  // Task banners and issue-detail bindings must open the current configured
+  // bot, not the human username, without rewriting historical source evidence.
+  const externalUrl =
+    row.provider === "telegram" && row.isDirectMessage
+      ? chatProviderConversationUrl({
+          provider: "telegram",
+          botUsername: row.botUsername,
+          threadId: row.externalThreadId,
+          providerMessageId: "",
+          raw: { chat: { type: "private" } },
+        })
+      : row.providerUrl;
+  return {
+    endpointId: row.endpointId,
+    provider: row.provider,
+    botLabel: row.botDisplayName,
+    externalLabel: row.externalLabel,
+    externalUrl,
+    conversationId: row.conversationId,
+    publicationState: row.publicationState ?? null,
+    assignedAgentLocked: true,
+  };
+}
+
 /**
- * Derive the task-facing chat binding from durable Paperclip records. The
- * company predicate is intentionally part of the lookup so callers cannot use
- * a globally unique task id as a cross-company discovery oracle.
+ * Single-query lookup for the task-facing chat binding alongside the minimal
+ * endpoint authorization coordinates (companyId, connectionId, assignedAgentId).
+ * The company predicate is required so callers cannot use a globally unique
+ * task id as a cross-company discovery oracle.
  */
-export async function getExternalChannelBindingSummary(
+export async function getExternalChannelBindingWithEndpointAuth(
   db: Db,
   companyId: string,
   issueId: string,
-): Promise<ExternalChannelBindingSummary | null> {
+): Promise<ExternalChannelBindingWithEndpointAuth | null> {
   const row = await db
     .select({
-      conversation: chatConversations,
-      endpoint: chatEndpoints,
-      publicationState: chatPublications.state,
+      ...bindingSummaryColumns,
+      endpointCompanyId: chatEndpoints.companyId,
+      endpointConnectionId: chatEndpoints.connectionId,
+      endpointAssignedAgentId: chatEndpoints.assignedAgentId,
     })
     .from(chatConversations)
     .innerJoin(
@@ -50,27 +120,31 @@ export async function getExternalChannelBindingSummary(
     .then((rows) => rows[0] ?? null);
 
   if (!row) return null;
-  // Retained Telegram DM URLs may predate the private-chat link correction.
-  // Task banners and issue-detail bindings must open the current configured
-  // bot, not the human username, without rewriting historical source evidence.
-  const externalUrl =
-    row.endpoint.provider === "telegram" && row.conversation.isDirectMessage
-      ? chatProviderConversationUrl({
-          provider: "telegram",
-          botUsername: row.endpoint.botUsername,
-          threadId: row.conversation.externalThreadId,
-          providerMessageId: "",
-          raw: { chat: { type: "private" } },
-        })
-      : row.conversation.providerUrl;
   return {
-    endpointId: row.endpoint.id,
-    provider: row.endpoint.provider,
-    botLabel: row.endpoint.botDisplayName,
-    externalLabel: row.conversation.externalLabel,
-    externalUrl,
-    conversationId: row.conversation.id,
-    publicationState: row.publicationState ?? null,
-    assignedAgentLocked: true,
+    binding: toExternalChannelBindingSummary(row),
+    endpoint: {
+      id: row.endpointId,
+      companyId: row.endpointCompanyId,
+      connectionId: row.endpointConnectionId,
+      assignedAgentId: row.endpointAssignedAgentId,
+    },
   };
+}
+
+/**
+ * Derive the task-facing chat binding from durable Paperclip records. The
+ * company predicate is intentionally part of the lookup so callers cannot use
+ * a globally unique task id as a cross-company discovery oracle.
+ */
+export async function getExternalChannelBindingSummary(
+  db: Db,
+  companyId: string,
+  issueId: string,
+): Promise<ExternalChannelBindingSummary | null> {
+  const resolved = await getExternalChannelBindingWithEndpointAuth(
+    db,
+    companyId,
+    issueId,
+  );
+  return resolved?.binding ?? null;
 }

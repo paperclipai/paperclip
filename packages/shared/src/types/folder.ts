@@ -11,6 +11,8 @@ export interface Folder {
   path: string;
   depth: number;
   color: string | null;
+  visibility?: "open" | "private";
+  ownerTeamId?: string | null;
   position: number;
   createdAt: Date;
   updatedAt: Date;
@@ -33,6 +35,8 @@ export interface CreateFolderRequest {
   name: string;
   slug?: string | null;
   color?: string | null;
+  visibility?: "open" | "private";
+  ownerTeamId?: string | null;
   position?: number | null;
 }
 
@@ -40,6 +44,8 @@ export interface UpdateFolderRequest {
   name?: string;
   slug?: string;
   color?: string | null;
+  visibility?: "open" | "private";
+  ownerTeamId?: string | null;
   position?: number;
 }
 

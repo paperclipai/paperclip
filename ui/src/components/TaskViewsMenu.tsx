@@ -1,3 +1,4 @@
+import { useEffect, useMemo, useRef } from "react";
 import { Check, ChevronDown } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import {
@@ -10,6 +11,33 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { TASK_VIEW_GROUPS, taskView, type TaskViewKey } from "@/lib/task-views";
 import { cn } from "@/lib/utils";
+
+export const TASK_VIEW_PREFETCH_HOVER_DWELL_MS = 120;
+
+export function createTaskViewHoverPrefetcher(
+  onPrefetchView?: (next: TaskViewKey) => void,
+  dwellMs = TASK_VIEW_PREFETCH_HOVER_DWELL_MS,
+) {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const clear = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return {
+    enter(key: TaskViewKey) {
+      clear();
+      if (!onPrefetchView) return;
+      timer = setTimeout(() => {
+        timer = null;
+        onPrefetchView(key);
+      }, dwellMs);
+    },
+    leave: clear,
+    clear,
+  };
+}
 
 /**
  * The single control for Inbox views and task status presets (PAP-670).
@@ -32,8 +60,19 @@ export function TaskViewsMenu({
   coordinator?: boolean;
 }) {
   const active = taskView(value);
+  const onPrefetchViewRef = useRef(onPrefetchView);
+  onPrefetchViewRef.current = onPrefetchView;
+  const hoverPrefetcher = useMemo(
+    () =>
+      createTaskViewHoverPrefetcher((next) => {
+        onPrefetchViewRef.current?.(next);
+      }),
+    [],
+  );
+  useEffect(() => () => hoverPrefetcher.clear(), [hoverPrefetcher]);
+
   return (
-    <DropdownMenu>
+    <DropdownMenu onOpenChange={() => hoverPrefetcher.clear()}>
       <DropdownMenuTrigger asChild>
         <Button
           size="sm"
@@ -52,7 +91,7 @@ export function TaskViewsMenu({
             <DropdownMenuLabel className="flex items-center justify-between gap-2">
               <span>{group.label}</span>
               {groupIndex === 0 && badgeCount != null && badgeCount > 0 ? (
-                <span className="rounded-full bg-primary px-1.5 text-(length:--text-nano) leading-tight text-primary-foreground">
+                <span className="count-badge count-unread rounded-full bg-primary px-1.5 text-(length:--text-nano) leading-tight text-primary-foreground">
                   {badgeCount > 99 ? "99+" : badgeCount}
                 </span>
               ) : null}
@@ -62,9 +101,12 @@ export function TaskViewsMenu({
               return (
                 <DropdownMenuItem
                   key={view.key}
-                  onSelect={() => onChange(view.key)}
-                  onMouseEnter={() => onPrefetchView?.(view.key)}
-                  onFocus={() => onPrefetchView?.(view.key)}
+                  onSelect={() => {
+                    hoverPrefetcher.clear();
+                    onChange(view.key);
+                  }}
+                  onMouseEnter={() => hoverPrefetcher.enter(view.key)}
+                  onMouseLeave={() => hoverPrefetcher.leave()}
                   className="items-start gap-2"
                   aria-current={selected ? "true" : undefined}
                 >

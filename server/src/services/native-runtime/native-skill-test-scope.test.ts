@@ -25,13 +25,14 @@ describe("native Studio test authorization", () => {
     await server.db.update(heartbeatRuns).set({ contextSnapshot: {
       issueId: fixture.issueId, paperclipAgentJwtScope: { kind: "skill_test", issueId: fixture.issueId },
     } }).where(eq(heartbeatRuns.id, fixture.runId));
-    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture, workMode });
+    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture, workMode, codeModeEnabled: true });
     const call = (tool: string, args: unknown = {}) => ({ tool, callId: randomUUID(), arguments: args });
     const before = await fixture.snapshot();
     const wakes = await server.db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, fixture.companyId));
     const create = call("create_task", { title: "Must not escape Studio", idempotencyKey: "denied-create", assigneeActorId: fixture.agentId });
     for (const denied of [create, call("search_tasks"), call("list_agents"), call("list_people"), call("list_approvals"),
-      call("get_agent", { actorId: fixture.agentId }), call("connection_request", { service: "notion" })]) {
+      call("get_agent", { actorId: fixture.agentId }), call("connection_request", { service: "notion" }),
+      call("run_paperclip_script", { code: "return 1;", readOnly: true })]) {
       await expect(authority.execute(denied)).rejects.toMatchObject({ status: 403 });
       await expect(authority.recover(denied)).rejects.toMatchObject({ status: 403 });
     }
@@ -63,6 +64,7 @@ describe("native Studio test authorization", () => {
       expect(names).not.toContain("create_task");
       expect(names).not.toContain("list_agents");
       expect(names).not.toContain("connection_request");
+      expect(names).not.toContain("run_paperclip_script");
     }
   });
 

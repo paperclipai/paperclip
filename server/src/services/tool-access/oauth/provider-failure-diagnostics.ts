@@ -30,6 +30,30 @@ export function oauthProviderFailureDiagnosticsFor(error: unknown): Readonly<OAu
   return error instanceof Error ? recorded.get(error) ?? null : null;
 }
 
+/**
+ * The recorded provider failure as bounded error-report tags and context, or
+ * `null` when the error carries none. Every value is a status, an allowlisted
+ * RFC 7591 error code, an enumerated classification, or a connector label.
+ */
+export function oauthProviderFailureReportDiagnostics(error: unknown): {
+  tags: Record<string, string>;
+  contexts: { oauth_provider_failure: Readonly<OAuthProviderFailureDiagnostics> };
+} | null {
+  const diagnostics = oauthProviderFailureDiagnosticsFor(error);
+  if (!diagnostics) return null;
+  return {
+    tags: {
+      oauth_operation: diagnostics.operation,
+      oauth_provider_status: String(diagnostics.httpStatus),
+      ...(diagnostics.providerError ? { oauth_provider_error: diagnostics.providerError } : {}),
+      ...(diagnostics.responseBody ? { oauth_provider_response: diagnostics.responseBody } : {}),
+      ...(diagnostics.responseContentType ? { oauth_provider_content_type: diagnostics.responseContentType } : {}),
+      ...(diagnostics.connector ? { oauth_connector: diagnostics.connector } : {}),
+    },
+    contexts: { oauth_provider_failure: { ...diagnostics } },
+  };
+}
+
 export function addOAuthProviderFailureConnector(error: unknown, connector: string): void {
   const diagnostics = oauthProviderFailureDiagnosticsFor(error);
   if (!diagnostics) return;

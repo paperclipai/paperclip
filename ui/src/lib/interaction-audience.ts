@@ -48,10 +48,10 @@ const RESOLVER_POLICY_LABELS: Record<IssueThreadInteractionCanonicalResolverPoli
  */
 const RESOLVER_POLICY_EFFECTS: Record<IssueThreadInteractionCanonicalResolverPolicy, string> = {
   anyone:
-    "Anyone in the organization can respond — the board or any agent, including the one that asked.",
+    "Any user or agent in the organization can respond, including the agent that asked.",
   not_creator:
     "Anyone in the organization except the agent that created the card, and its run. Use this when the answer has to come from someone else.",
-  human_only: "Only a person on the board can respond. Agents are turned away.",
+  human_only: "Only users in the organization can respond.",
 };
 
 /** Accepts canonical values and the deprecated `board_*` compatibility aliases. */
@@ -189,12 +189,12 @@ export function describeResolverAudience({
   const summary = isUserAddressee
     ? `Only ${addressee} can respond.`
     : policy === "human_only"
-    ? `${hasAddressee ? `Assigned to ${addressee}. ` : ""}Only a person on the board can respond — agents cannot resolve this card.`
+    ? `${hasAddressee ? `Assigned to ${addressee}. ` : ""}Only users in the organization can respond.`
     : hasAddressee
-      ? `Only ${addressee} or a person on the board can respond.`
+      ? `Only ${addressee} or a user in the organization can respond.`
       : policy === "not_creator"
         ? `Anyone in the organization except ${creator} can respond.`
-        : "Anyone in the organization can respond — the board or any agent, including the one that asked.";
+        : "Any user or agent in the organization can respond, including the agent that asked.";
 
   // Same fact, fewer words: a collapsed row has to answer "is this mine to
   // decide?" in one glance, next to the buttons that act on the answer.
@@ -202,10 +202,10 @@ export function describeResolverAudience({
     ? `Only ${addressee} can respond`
     : policy === "human_only"
     ? hasAddressee
-      ? `Assigned to ${addressee} · board only`
-      : "Only the board can respond"
+      ? `Assigned to ${addressee} · users only`
+      : "Only users can respond"
     : hasAddressee
-      ? `Only ${addressee} or the board can respond`
+      ? `Only ${addressee} or a user can respond`
       : policy === "not_creator"
         ? `Anyone except ${creator} can respond`
         : "Anyone can respond";

@@ -98,7 +98,11 @@ function workspacePage(rows: Array<Record<string, unknown>>, limit: number) {
   return result();
 }
 
-export async function callTaskWorkspaceTool(input: { name: string; arguments: Record<string, unknown>; apiUrl: string; token: string; companyId: string; issueId: string; workspaceRoot?: string; workspacePagePrefix?: string | null }) {
+export async function callTaskWorkspaceTool(input: { name: string; arguments: Record<string, unknown>; apiUrl: string; token: string; companyId: string; issueId: string; workspaceRoot?: string; workspacePagePrefix?: string | null | Promise<string | null> }) {
+  // The page prefix read overlaps the API round trip; it is awaited only once
+  // the response is in hand, and a failed request never leaves it unobserved.
+  const pagePrefix = Promise.resolve(input.workspacePagePrefix ?? null);
+  pagePrefix.catch(() => undefined);
   let route = `/issues/${input.issueId}/workspace`;
   let method = "GET";
   let body: unknown;
@@ -119,7 +123,8 @@ export async function callTaskWorkspaceTool(input: { name: string; arguments: Re
   const result = await response.json();
   if (!response.ok) throw new Error(typeof result.error === "string" ? result.error : `Workspace tool failed (${response.status})`);
   if (page) {
-    return workspacePage(result.map((row: Record<string, unknown>) => ({ ...row, ...workspaceHref(input.workspacePagePrefix, row.id) })), page.limit);
+    const prefix = await pagePrefix;
+    return workspacePage(result.map((row: Record<string, unknown>) => ({ ...row, ...workspaceHref(prefix, row.id) })), page.limit);
   }
   if (input.name === "prepare_repository") {
     const { operationId, ...rest } = result;
@@ -129,10 +134,11 @@ export async function callTaskWorkspaceTool(input: { name: string; arguments: Re
   }
   if (input.name === "get_workspace") {
     const workspace = result.workspace;
+    const prefix = workspace ? await pagePrefix : null;
     return { issueId: result.issueId, bindingRevision: result.bindingRevision, selection: result.selection,
       pendingSelection: result.pendingSelection, cwd: input.workspaceRoot ?? null,
       workspace: workspace ? { id: workspace.id, projectId: workspace.projectId, mode: workspace.mode, status: workspace.status,
-        ...workspaceHref(input.workspacePagePrefix, workspace.id) } : null,
+        ...workspaceHref(prefix, workspace.id) } : null,
       repositories: (result.repositories ?? []).map(repositoryView),
       capabilities: result.capabilities, fileLocations: result.fileLocations };
   }

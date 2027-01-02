@@ -34,9 +34,19 @@ export function hasVerifiedMacRuntimeJobs(jobs) {
   );
 }
 
-export async function findMacRuntimeArtifact({ digest, repository, token, fetchImpl = fetch }) {
+const MIN_REUSE_TTL_MS = 60 * 60_000;
+
+function hasRemainingArtifactTtl(artifact, nowMs) {
+  if (artifact.expired) return false;
+  if (!artifact.expires_at) return true;
+  const expiresAtMs = Date.parse(artifact.expires_at);
+  return !Number.isFinite(expiresAtMs) || expiresAtMs > nowMs + MIN_REUSE_TTL_MS;
+}
+
+export async function findMacRuntimeArtifact({ digest, repository, token, fetchImpl = fetch, now = Date.now }) {
   if (!token || repository !== "paperclipai/paperclip") return null;
   const name = `macos-runner-runtime-${digest.slice(7)}`;
+  const nowMs = now();
   const get = async path => {
     const response = await fetchImpl(`https://api.github.com/repos/${repository}/${path}`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/vnd.github+json" },
@@ -46,12 +56,12 @@ export async function findMacRuntimeArtifact({ digest, repository, token, fetchI
     return response.json();
   };
   const result = await get(`actions/artifacts?name=${name}&per_page=20`);
-  for (const artifact of (result.artifacts ?? []).filter(item => item.name === name && !item.expired).slice(0, 10)) {
+  for (const artifact of (result.artifacts ?? []).filter(item => item.name === name && hasRemainingArtifactTtl(item, nowMs)).slice(0, 10)) {
     if (!Number.isSafeInteger(artifact.workflow_run?.id) || !/^sha256:[a-f0-9]{64}$/.test(artifact.digest ?? "")) continue;
     const run = await get(`actions/runs/${artifact.workflow_run.id}`);
     if (!isTrustedMacRuntimeWorkflowRun(run, repository)) continue;
     if (run.conclusion === "success") return { runId: run.id, name };
-    const jobsResult = await get(`actions/runs/${artifact.workflow_run.id}/jobs?per_page=100`);
+    const jobsResult = await get(`actions/runs/${artifact.workflow_run.id}/jobs?per_page=30`);
     if (hasVerifiedMacRuntimeJobs(jobsResult?.jobs)) return { runId: run.id, name };
   }
   return null;

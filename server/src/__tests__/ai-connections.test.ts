@@ -1,12 +1,15 @@
+import { setHostProcessRestriction } from "@paperclipai/adapter-utils/host-process-policy";
 import { completeSetupTokenAiConnection } from "../services/setup-token-ai-connection.js";
 import { connectionIntentService } from "../services/connection-intents.js";
 import { connectionIntentDeliveryService } from "../services/connection-intent-delivery.js";
 import { connectionContinuationPendingResponse, satisfiedConnectionIntentService } from "../services/satisfied-connection-intents.js";
+import { responseDrivenIssueWait } from "../services/idle-work-proof.js";
 import { materializeNativeInteractionResponses } from "../services/native-runtime/native-interaction-bridge.js";
 import { updateAgentConfigurationInTransaction } from "../services/agent-configuration-transaction.js";
-import { approvals, issueApprovals } from "@paperclipai/db";
+import { approvals, issueApprovals, issueComments } from "@paperclipai/db";
 import { issueRecoveryActionService } from "../services/issue-recovery-actions.js";
 import { localAiLoginService } from "../services/local-ai-login.js";
+import { clearMembershipReadCacheForDb } from "../services/membership-read-cache.js";
 // Background plan observations have their own provider-fixture coverage. Runtime
 // auth tests must not send the selected fixture credentials to a real provider.
 vi.mock("../services/subscription-refresh.js", () => ({ refreshSubscriptionConnection: vi.fn().mockResolvedValue(undefined) }));
@@ -21,7 +24,12 @@ import { mkdtemp, realpath, rm, access, readFile, writeFile, stat } from "node:f
 import os from "node:os";
 import path from "node:path";
 import { and, eq, sql } from "drizzle-orm";
-import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { createDb, type Db, activityLog, companies, agents, agentTaskSessions, heartbeatRuns, nativeRunFinalizations, companyMemberships, connectionGrants, toolApplications, connectionGrantDelegations, connectionGrantMembers, toolConnections, toolConnectionInstalls, toolInvocations, aiConnectionDefaults, aiProviderDefaults, adapterAuthSessions, environments, plugins, issues, issueThreadInteractions, issueRecoveryActions, connectionIntentDeliveries, agentWakeupRequests, companySecrets, companySecretVersions, secretAccessEvents, userSecretDefinitions, principalPermissionGrants } from "@paperclipai/db";
+import { taskInterruptionPresentation } from "../services/task-interruption-presentation.js";
+import { appendHeartbeatRunEvent } from "../services/heartbeat-run-events.js";
+import { currentProcessSpaceHash } from "../services/controller-process-identity.js";
+import { PROCESS_IDENTITY_RECORDED } from "../services/native-local-process-stop.js";
+import { issueService } from "../services/issues.js";
 import { startEmbeddedPostgresTestDatabase } from "@paperclipai/db/test-embedded-postgres";
 import { fetchCompanyQuotaWindows } from "../services/quota-windows.js";
 import { quotaCredentialRecoveryPath, quotaCredentialRecovery, quotaCredentialHash } from "../services/quota-credential-recovery.js";
@@ -367,6 +375,79 @@ describe("managed AI connections", () => {
       });
       expect(response.status).toBe(201);
       expect(probe).toHaveBeenCalledWith(db, companyId, "github_pat_fixture_remote", undefined, undefined, { pluginWorkerManager });
+    } finally { probe.mockRestore(); }
+  });
+
+  it("verifies a Copilot token on the computer of a company agent it is saved for", async () => {
+    // PAPERCLIP-BACKEND-CX: the probe ran with no agent, and a Paperclip Computer environment answered 500.
+    const { errorHandler } = await import("../middleware/index.js");
+    const { unprocessable } = await import("../errors.js");
+    const pluginWorkerManager = {} as PluginWorkerManager;
+    const foreignAgentId = randomUUID();
+    await db.insert(agents).values({ id: foreignAgentId, companyId: otherCompanyId, name: "Foreign Copilot agent", adapterType: "paperclip_runner" });
+    const probe = vi.spyOn(copilotProbe, "probeCopilotConnection").mockResolvedValue({
+      status: "verified", version: "1.0.88", profileDigest: "fixture-profile",
+      promptSent: false, models: [{ id: "gpt-5.6-luna", label: "GPT" }],
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "local_implicit", userId: "alice", companyIds: [companyId] };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db, { pluginWorkerManager }));
+    app.use(errorHandler);
+    const body = { provider: "github", method: "api_key", ownership: "personal", allAgents: true };
+    try {
+      const saved = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...body, name: "Copilot agent computer", apiKey: "github_pat_fixture_agent_computer", agentIds: [agentId],
+      });
+      expect(saved.status, JSON.stringify(saved.body)).toBe(201);
+      expect(probe).toHaveBeenCalledExactlyOnceWith(db, companyId, "github_pat_fixture_agent_computer", undefined, undefined, { pluginWorkerManager, targetAgentId: agentId });
+      probe.mockClear();
+      const foreign = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...body, name: "Copilot foreign agent", apiKey: "github_pat_fixture_foreign_agent", agentIds: [foreignAgentId],
+      });
+      expect(foreign.status, JSON.stringify(foreign.body)).toBe(403);
+      expect(probe).not.toHaveBeenCalled();
+      // With no agent, the probe's own refusal answers as a client error, not a 500 crash.
+      probe.mockRejectedValueOnce(unprocessable("Choose an agent.", { code: "copilot_environment_unavailable" }));
+      const unassigned = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        ...body, name: "Copilot no agent", apiKey: "github_pat_fixture_no_agent", agentIds: [],
+      });
+      expect(unassigned.status, JSON.stringify(unassigned.body)).toBe(422);
+      expect(unassigned.body.code).toBe("copilot_environment_unavailable");
+      expect(probe).toHaveBeenCalledExactlyOnceWith(db, companyId, "github_pat_fixture_no_agent", undefined, undefined, { pluginWorkerManager });
+      expect(JSON.stringify([saved.body, foreign.body, unassigned.body])).not.toContain("github_pat_fixture");
+    } finally { probe.mockRestore(); }
+  });
+
+  it("verifies a reconnected Copilot token only on an agent computer the caller can configure", async () => {
+    // Reconnect skips the create-time agent_config:update check, so the probe must not borrow an agent's computer unchecked.
+    const { errorHandler } = await import("../middleware/index.js");
+    const owner = "copilot-reconnect-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const account = await service.save(companyId, owner, { provider: "github", method: "api_key", ownership: "personal", name: "Copilot reconnect", apiKey: "github_pat_fixture_reconnect_old", agentIds: [], allAgents: false }, "github_pat_fixture_reconnect_old");
+    const pluginWorkerManager = {} as PluginWorkerManager;
+    const probe = vi.spyOn(copilotProbe, "probeCopilotConnection").mockResolvedValue({
+      status: "verified", version: "1.0.88", profileDigest: "fixture-profile",
+      promptSent: false, models: [{ id: "gpt-5.6-luna", label: "GPT" }],
+    });
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      req.actor = { type: "board", source: "session", userId: owner, companyIds: [companyId], memberships: [{ companyId, membershipRole: "member", status: "active" }] };
+      next();
+    });
+    app.use("/api", aiConnectionRoutes(db, { pluginWorkerManager }));
+    app.use(errorHandler);
+    try {
+      const response = await request(app).post(`/api/companies/${companyId}/ai-connections`).send({
+        provider: "github", method: "api_key", ownership: "personal", allAgents: false, connectionId: account.connectionId,
+        name: "Copilot reconnect", apiKey: "github_pat_fixture_reconnect_new", agentIds: [agentId],
+      });
+      expect(probe, JSON.stringify(response.body)).toHaveBeenCalledExactlyOnceWith(db, companyId, "github_pat_fixture_reconnect_new", undefined, undefined, { pluginWorkerManager });
+      expect(JSON.stringify(response.body)).not.toContain("github_pat_fixture");
     } finally { probe.mockRestore(); }
   });
 
@@ -776,6 +857,45 @@ describe("managed AI connections", () => {
       probe.mockRestore(); binary.mockRestore();
       await Promise.all(directories.map(directory => rm(directory, { recursive: true, force: true })));
     }
+  });
+
+  it("cleans up a Google Antigravity managed runtime home cleanly when acp_token.json is already missing (ENOENT) without poisoning retained cleanup", async () => {
+    const owner = "google-enoent-owner";
+    await db.insert(companyMemberships).values({ companyId, principalId: owner, principalType: "user", status: "active", membershipRole: "member" });
+    const googleCred = JSON.stringify({
+      client_id: "1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com",
+      client_secret: "fixture-client-secret",
+      refresh_token: "fixture-refresh-token",
+      token_uri: "https://oauth2.googleapis.com/token",
+      scopes: [
+        "https://www.googleapis.com/auth/cloud-platform",
+        "https://www.googleapis.com/auth/userinfo.email",
+        "https://www.googleapis.com/auth/aicode",
+      ],
+    });
+    await service.save(companyId, owner, {
+      provider: "google",
+      method: "subscription",
+      ownership: "personal",
+      name: owner,
+      loginSessionId: "fixture-google",
+      agentIds: [],
+      allAgents: true,
+    }, googleCred);
+    const [row] = await service.quotaAccounts(companyId, owner);
+    const runtime = await prepareManagedAiRuntime(db, {
+      companyId,
+      agentId,
+      responsibleUserId: owner,
+      adapterType: "paperclip_runner",
+      binding: { provider: "google", method: "subscription", mode: "responsible_user" },
+      config: { provider: "acpx", acpxAgent: "antigravity" },
+    });
+    // Simulate the temporary auth file disappearing before cleanup runs.
+    await rm(path.join(runtime.home!, "provider", "antigravity-acp", "acp_token.json"), { force: true });
+    await expect(runtime.cleanup()).resolves.toBeUndefined();
+    await expect(access(runtime.home!)).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(reconcileRetainedAiCleanup(runtime.retainedCleanupScope!)).resolves.toBeUndefined();
   });
 
   it("rejects preparation when reconnect replaces the selected credential reference", async () => {
@@ -1748,7 +1868,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     await db.update(connectionGrants).set({ status: "revoked" }).where(eq(connectionGrants.id, saved.grantId));
     await expect(service.select({ ...input, binding: selected, userId: "alice", adapterType: "codex_local", model: "openai/gpt-5.4" })).rejects.toThrow("Reconnect");
   });
-  it.each(["openrouter", "gateway"] as const)("preserves Claude custom headers for managed %s connections", async (kind) => {
+  it.each([["openrouter", false], ["gateway", false], ["openrouter", true], ["gateway", true]] as const)("preserves Claude custom headers for managed %s connections (restricted instance %s)", async (kind, restricted) => {
     const provider = kind === "openrouter" ? "openrouter" : "anthropic";
     const routing = { kind, protocol: "messages", auth: "bearer", ...(kind === "gateway" ? { baseUrl: "https://gateway.example/v1" } : {}), models: [] } as const;
     const saved = await service.save(companyId, "alice", { provider, method: "api_key", name: `Headers ${kind}`, ownership: "personal", allAgents: true, agentIds: [], routing: { ...routing, models: [] } }, "fixture-credential");
@@ -1757,13 +1877,14 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     const reference = { type: "secret_ref", secretId: randomUUID(), version: "latest" };
     const inherited = process.env.ANTHROPIC_CUSTOM_HEADERS;
     process.env.ANTHROPIC_CUSTOM_HEADERS = "X-Gateway-Route: inherited-route";
+    const restoreRestriction = setHostProcessRestriction(() => restricted);
     try {
       for (const adapterType of ["claude_local", "paperclip_runner"]) {
         for (const configured of [customHeaders, reference, undefined]) {
           const runtime = await prepareManagedAiRuntime(db, { companyId, agentId, responsibleUserId: "alice", binding: selected, adapterType,
             config: { provider: "acpx", acpxAgent: "claude", env: configured === undefined ? {} : { ANTHROPIC_CUSTOM_HEADERS: configured } } });
           try {
-            const effective = configured ?? process.env.ANTHROPIC_CUSTOM_HEADERS;
+            const effective = configured ?? (restricted ? "" : process.env.ANTHROPIC_CUSTOM_HEADERS);
             const expected = kind === "openrouter" && typeof effective === "string"
               ? openRouterClaudeHeaders(effective)
               : configured;
@@ -1772,6 +1893,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         }
       }
     } finally {
+      restoreRestriction();
       if (inherited === undefined) delete process.env.ANTHROPIC_CUSTOM_HEADERS;
       else process.env.ANTHROPIC_CUSTOM_HEADERS = inherited;
     }
@@ -1783,6 +1905,22 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(stored!.config.sourceTemplateKey).toBe("github-copilot");
     const [application] = await db.select().from(toolApplications).where(eq(toolApplications.id, stored!.applicationId));
     expect(application).toMatchObject({ applicationKey: "app-gallery:github-copilot", name: "GitHub Copilot", metadata: { sourceTemplateKey: "github-copilot" } });
+  });
+
+  it("refreshes the You.com catalog on reconnect but rejects a switch to another provider", async () => {
+    const intent = { provider: "openai", method: "api_key", name: "You.com", ownership: "personal", allAgents: true } as const;
+    const route = { kind: "youcom-inference", protocol: "chat", auth: "bearer" } as const;
+    const saved = await service.save(companyId, "alice", {
+      ...intent, agentIds: [], routing: { ...route, models: [{ id: "first" }] },
+    }, "first-key");
+    const reconnect = { ...intent, agentIds: [], connectionId: saved.connectionId };
+    const routing = { ...route, models: [{ id: "second" }] };
+    expect(await service.save(companyId, "alice", { ...reconnect, routing }, "second-key")).toEqual(saved);
+    await expect(service.save(companyId, "alice", {
+      ...reconnect, routing: { ...routing, kind: "boundless" },
+    }, "wrong-key")).rejects.toThrow("retain");
+    const [stored] = await db.select().from(toolConnections).where(eq(toolConnections.id, saved.connectionId));
+    expect(stored!.config).toMatchObject({ sourceTemplateKey: route.kind, ai: { routing } });
   });
 
   it("reconnects JSONB routing without changing its identity or access", async () => {
@@ -2203,6 +2341,186 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     expect(missingAgentPermission.message).toContain("not permitted for this agent");
     expect(readAiConnectionConfigurationFailure(missingAgentPermission)).toBeNull();
     expect(sharedBinding).toEqual({ ...binding, mode: "shared", ...shared });
+  });
+  it("falls back to an eligible personal default on credential_not_shared without relaxing install or routing gates", async () => {
+    const shared = await create("alice", "Alice-only shared", "shared");
+    const sharedBinding = { ...binding, mode: "shared" as const, ...shared };
+    const tools = toolAccessService(db);
+    await tools.replaceConnectionGrantMembers(shared.connectionId, shared.grantId, ["alice"], { actorType: "user", actorId: "alice" });
+
+    // Create an isolated user with an eligible company-wide personal default.
+    const fallbackUserId = `fallback-${randomUUID().slice(0, 8)}`;
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: fallbackUserId,
+      status: "active",
+      membershipRole: "member",
+    });
+    const userDefaultSaved = await create(fallbackUserId, "Fallback personal default", "personal");
+
+    // list() reports restrictedAudience for restricted shared grants and omits it for unrestricted grants.
+    const aliceListRestricted = await service.list(companyId, "alice");
+    expect(aliceListRestricted.find((account) => account.id === shared.connectionId)?.restrictedAudience).toEqual({ userCount: 1, teamCount: 0 });
+
+    // Without allowPersonalDefaultFallback, strict selection still rejects.
+    const strictRejection = await service.select({ ...input, userId: fallbackUserId, binding: sharedBinding }).catch((error) => error);
+    expect(readAiConnectionConfigurationFailure(strictRejection)).toBe("ai_connection_credential_not_shared");
+
+    // With allowPersonalDefaultFallback, the user's eligible personal default (installed for this agent) is used.
+    const fallback = await service.select({
+      ...input,
+      userId: fallbackUserId,
+      binding: sharedBinding,
+      allowPersonalDefaultFallback: true,
+    });
+    expect(fallback.connection.id).toBe(userDefaultSaved.connectionId);
+    expect(fallback.grant.id).toBe(userDefaultSaved.grantId);
+    expect(fallback.attribution).toMatchObject({
+      connectionId: userDefaultSaved.connectionId,
+      grantId: userDefaultSaved.grantId,
+      mode: "responsible_user",
+      responsibleUserId: fallbackUserId,
+    });
+
+    // If the user's personal default is NOT installed for an agent, fallback must not bypass agent-install gates.
+    const unpermittedAgentId = randomUUID();
+    await db.insert(agents).values({ id: unpermittedAgentId, companyId, name: "Unpermitted agent", adapterType: "claude_local" });
+    await db.delete(toolConnectionInstalls).where(eq(toolConnectionInstalls.connectionId, userDefaultSaved.connectionId));
+    const noInstallFallback = await service.select({
+      ...input,
+      agentId: unpermittedAgentId,
+      userId: fallbackUserId,
+      binding: sharedBinding,
+      allowPersonalDefaultFallback: true,
+    }).catch((error) => error);
+    expect(readAiConnectionConfigurationFailure(noInstallFallback)).toBe("ai_connection_credential_not_shared");
+
+    // Custom-routed pinned connections never fall back to a generic personal default.
+    const routed = await service.save(
+      companyId,
+      "alice",
+      {
+        provider: "openrouter",
+        method: "api_key",
+        name: "Routed Alice-only",
+        ownership: "personal",
+        apiKey: "fixture-routed",
+        allAgents: true,
+        agentIds: [],
+        routing: {
+          kind: "boundless",
+          protocol: "chat",
+          auth: "bearer",
+          models: [{ id: "openai/gpt-5.4", label: "GPT 5.4" }],
+        },
+      },
+      "fixture-routed-secret",
+    );
+    const routedBinding = { provider: "openrouter" as const, method: "api_key" as const, mode: "delegated" as const, ...routed };
+    const routedFallback = await service.select({
+      ...input,
+      userId: fallbackUserId,
+      adapterType: "codex_local",
+      model: "openai/gpt-5.4",
+      binding: routedBinding,
+      allowPersonalDefaultFallback: true,
+    }).catch((error) => error);
+    expect(readAiConnectionConfigurationFailure(routedFallback)).toBe("ai_connection_credential_not_shared");
+
+    // Unrestricted shared grant has no restrictedAudience.
+    await tools.replaceConnectionGrantMembers(shared.connectionId, shared.grantId, [], { actorType: "user", actorId: "alice" });
+    const aliceListUnrestricted = await service.list(companyId, "alice");
+    expect(aliceListUnrestricted.find((account) => account.id === shared.connectionId)?.restrictedAudience).toBeUndefined();
+  });
+  it("exposes aiAccessMismatch in setupOptions and lets complete() install the user's personal default for the agent", async () => {
+    const shared = await create("alice", "Devin-only Claude", "shared");
+    const sharedBinding = { ...binding, mode: "shared" as const, ...shared };
+    const tools = toolAccessService(db);
+    await tools.replaceConnectionGrantMembers(shared.connectionId, shared.grantId, ["alice"], { actorType: "user", actorId: "alice" });
+
+    // Create a fresh agent pinned to Alice's restricted shared grant, and a fresh user with a personal default NOT installed on this agent.
+    const bugBotId = randomUUID();
+    const issueId = randomUUID();
+    const runId = randomUUID();
+    const dottaUserId = `dotta-${randomUUID().slice(0, 8)}`;
+    await db.insert(companyMemberships).values({
+      companyId,
+      principalType: "user",
+      principalId: dottaUserId,
+      status: "active",
+      membershipRole: "member",
+    });
+    await db.insert(agents).values({
+      id: bugBotId,
+      companyId,
+      name: "Bug Bot",
+      adapterType: "claude_local",
+      runtimeConfig: { aiConnection: sharedBinding },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Access mismatch recovery",
+      status: "in_progress",
+      assigneeAgentId: bugBotId,
+    });
+    await db.insert(heartbeatRuns).values({
+      id: runId,
+      companyId,
+      agentId: bugBotId,
+      status: "running",
+      responsibleUserId: dottaUserId,
+      contextSnapshot: { issueId },
+    });
+    const dottaPersonal = await service.save(
+      companyId,
+      dottaUserId,
+      {
+        provider: "anthropic",
+        method: "api_key",
+        ownership: "personal",
+        name: "My Claude subscription",
+        apiKey: "fixture-dotta",
+        agentIds: [],
+        allAgents: false,
+      },
+      "fixture-dotta-key",
+    );
+
+    const intents = connectionIntentService(db);
+    const card = await intents.request(
+      { sub: bugBotId, company_id: companyId, run_id: runId, responsible_user_id: dottaUserId },
+      "anthropic",
+      { purpose: "ai" },
+    );
+    expect(card.state).toBe("needs_user_action");
+
+    const setup = await intents.setupOptions(card.interactionId!, { canUpdateAgentConfig: true });
+    expect(setup.existingConnections).toEqual([]);
+    expect(setup.aiAccessMismatch).toMatchObject({
+      configuredConnectionName: "Devin-only Claude",
+      canSwitchToResponsibleUserDefault: true,
+    });
+    expect(setup.aiAccessMismatch?.availableConnections.map((c) => c.id)).toContain(dottaPersonal.connectionId);
+
+    const resolved = await intents.complete(card.interactionId!, dottaPersonal.connectionId, dottaUserId);
+    expect(resolved.status).toBe("accepted");
+    expect(resolved.result).toMatchObject({ outcome: "connected", connectionId: dottaPersonal.connectionId });
+
+    // Agent's saved config remains unchanged for Alice, while Dotta's runs now resolve via personal default fallback.
+    const [savedAgent] = await db.select().from(agents).where(eq(agents.id, bugBotId));
+    expect(savedAgent.runtimeConfig.aiConnection).toEqual(sharedBinding);
+    const resolvedForDotta = await service.select({
+      companyId,
+      agentId: bugBotId,
+      userId: dottaUserId,
+      adapterType: "claude_local",
+      binding: sharedBinding,
+      allowPersonalDefaultFallback: true,
+    });
+    expect(resolvedForDotta.connection.id).toBe(dottaPersonal.connectionId);
+    expect(resolvedForDotta.attribution.mode).toBe("responsible_user");
   });
   it.each(["inactive_owner", "wrong_binding_kind", "wrong_company_membership"] as const)(
     "does not classify other credential authorization denials as sharing configuration: %s", async (cause) => {
@@ -2659,6 +2977,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
       await db.insert(connectionGrants).values(ids.map(connectionId => ({ ...grant, id: randomUUID(), connectionId })));
       selects.mockClear();
       invalidateInstanceSettingsCache();
+      clearMembershipReadCacheForDb(db);
       const large = await request(app).get(url);
       largeQueries = selects.mock.calls.length;
       expect(large.status).toBe(200);
@@ -2814,7 +3133,7 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
     app.use(express.json());
     app.use(createHttpLogger(testLogger));
     app.use((req, _res, next) => {
-      req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: "member" }] };
+      req.actor = { type: "board", source: "session", userId: String(req.headers["x-test-user"] ?? owner), companyIds: [companyId], memberships: [{ companyId, status: "active", membershipRole: req.headers["x-test-viewer"] ? "viewer" : "member" }] };
       next();
     });
     app.use("/api", aiConnectionRoutes(db, { deploymentMode: "authenticated", deploymentExposure: "public", trustedLocalStdioRuntimeHost: "" }));
@@ -2874,8 +3193,24 @@ console.log(JSON.stringify({ type: "result", subtype: "success", result: "hello"
         method: "subscription",
         name: "Hosted Google Antigravity",
         accountLabel: "hosted.user@example.test",
+        usePaidCredits: true,
       });
       expect(isAiConnectionCompatible({ provider: "google", method: "subscription" }, "antigravity_runtime")).toBe(true);
+
+      // 6b. Paid AI credits setting defaults on, can be toggled by owner, and rejects other users/viewers.
+      const otherUser = `other-${randomUUID().slice(0, 8)}`;
+      await db.insert(companyMemberships).values({ companyId, principalId: otherUser, principalType: "user", status: "active", membershipRole: "member" });
+      const settingsUrl = `/api/companies/${companyId}/ai-connections/${saved.body.connectionId}/settings`;
+      expect((await request(app).patch(settingsUrl).set("x-test-user", otherUser).send({ usePaidCredits: false })).status).toBe(403);
+      expect((await request(app).patch(settingsUrl).set("x-test-viewer", "1").send({ usePaidCredits: false })).status).toBe(403);
+      const disabled = await request(app).patch(settingsUrl).send({ usePaidCredits: false });
+      expect(disabled.status).toBe(200);
+      expect(disabled.body).toEqual({ ok: true, usePaidCredits: false });
+      expect((await service.list(companyId, owner)).find(c => c.id === saved.body.connectionId)?.usePaidCredits).toBe(false);
+      const reenabled = await request(app).patch(settingsUrl).send({ usePaidCredits: true });
+      expect(reenabled.status).toBe(200);
+      expect(reenabled.body).toEqual({ ok: true, usePaidCredits: true });
+      expect((await service.list(companyId, owner)).find(c => c.id === saved.body.connectionId)?.usePaidCredits).toBe(true);
 
       // 7. Expired attempt cannot accept a redirect URL.
       const expiredId = randomUUID();
@@ -3447,6 +3782,119 @@ describe("AI connection recovery delivery", () => {
     expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
   });
 
+  it.each(["dismissed_question", "historical_question", "suggest_routine"] as const)(
+    "ignores %s when resuming after automatic AI repair",
+    async kind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      if (kind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else if (kind === "historical_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+        await db.insert(issueComments).values({
+          companyId,
+          issueId: f.issueId,
+          authorUserId: f.userId,
+          authorType: "user",
+          body: "Go ahead.",
+          createdAt: new Date("2026-01-01T00:05:00.000Z"),
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBeNull();
+      expect(wakeup).toHaveBeenCalledWith(f.id, expect.anything());
+    },
+  );
+
+  it.each(["dismissed_question", "suggest_routine"] as const)(
+    "keeps an active question waiting when a %s is also present after automatic AI repair",
+    async inactiveKind => {
+      const f = await staleRepairFixture();
+      const createdAt = new Date("2026-01-01T00:00:00.000Z");
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId: f.issueId,
+        kind: "ask_user_questions",
+        status: "pending",
+        addresseeUserId: f.userId,
+        effectiveResolverPolicySource: "requested",
+        payload: { version: 1, questions: [] },
+        createdAt,
+      });
+      if (inactiveKind === "dismissed_question") {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          dismissedAt: new Date("2026-01-01T00:05:00.000Z"),
+          dismissedByUserId: f.userId,
+          payload: { version: 1, questions: [] },
+          createdAt,
+        });
+      } else {
+        await db.insert(issueThreadInteractions).values({
+          companyId,
+          issueId: f.issueId,
+          kind: "suggest_routine",
+          status: "pending",
+          addresseeUserId: f.userId,
+          effectiveResolverPolicySource: "requested",
+          payload: { version: 1, prompt: "Repeat this task weekly?" },
+          createdAt,
+        });
+      }
+      const wakeup = vi.fn();
+      await connectionIntentDeliveryService(db, { wakeup } as never).sweepPending();
+      expect((await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, f.interactionId)))[0].status).toBe("expired");
+      const [task] = await db.select().from(issues).where(eq(issues.id, f.issueId));
+      expect(await connectionContinuationPendingResponse(db, task, f.userId)).toBe("interaction");
+      expect(wakeup).not.toHaveBeenCalledWith(f.id, expect.anything());
+      const [passive] = await db.execute<{ waiting: boolean }>(sql`
+        SELECT (${sql.raw(responseDrivenIssueWait("i"))}) IS TRUE AS waiting
+        FROM issues i
+        WHERE i.id = ${f.issueId} AND i.company_id = ${companyId}
+      `);
+      expect(passive?.waiting).toBe(true);
+    },
+  );
+
   it.each(["ai_connection_unavailable", "secret_binding_missing"].flatMap(reason =>
     ["restored", "newer failure", "different blocker", "revoked again", "closed task"].map(scenario => [reason, scenario]),
   ))(
@@ -3498,6 +3946,566 @@ describe("AI connection recovery delivery", () => {
         expect(issue.status).toBe(scenario === "closed task" ? "done" : "blocked");
       }
     }, 30000,
+  );
+
+  it.each([
+    "adopt",
+    "automatic",
+    "escalated_hold",
+    "encrypted_receipt",
+    "saved_stopped_pid",
+    "liveness_only",
+    "live_process_pid",
+    "manual_block",
+    "assignee_block",
+    "different_blocker",
+    "uncertain_action",
+    "replay_blocked_fence",
+    "unconfirmed_tool",
+    "unknown_api_receipt",
+    "retained_workspace_files",
+    "newer_failure",
+  ] as const)(
+    "recovers runtime native provider authentication blocks and dismisses the auth interruption banner (%s)",
+    async (mode) => {
+      const userId = `runtime-auth-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: mode === "adopt" ? {} : { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Recover blocked runtime authentication failure",
+        status: "blocked",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      const encryptedReceiptMaterial =
+        mode === "encrypted_receipt"
+          ? (await localEncryptedProvider.createSecret({
+              value: JSON.stringify({ ok: true, status: 201, outcome: "applied" }),
+            })).material
+          : undefined;
+      const deadPid = 2_000_000_001;
+      const recordedPid =
+        mode === "saved_stopped_pid"
+          ? deadPid
+          : mode === "live_process_pid"
+            ? process.pid
+            : null;
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        processPid: recordedPid,
+        processGroupId: recordedPid,
+        processStartedAt: recordedPid ? runStartedAt : null,
+        processHostHash: recordedPid ? currentProcessSpaceHash() : null,
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+          ...(mode === "encrypted_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-encrypted-1",
+                    digest: "digest-1",
+                    encryptedResult: encryptedReceiptMaterial,
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "unknown_api_receipt"
+            ? {
+                apiToolReceipts: {
+                  "call-1": {
+                    state: "completed",
+                    operationId: "op-unknown-1",
+                    digest: "digest-1",
+                    result: { ok: false, status: null, error: "api_outcome_unknown", outcome: "unknown" },
+                  },
+                },
+              }
+            : {}),
+          ...(mode === "retained_workspace_files"
+            ? {
+                workspaceRestoreFailure: "restore_failed",
+                workspaceRestoreRecovery: {
+                  schema: "paperclip.workspace-restore-recovery.v1",
+                },
+              }
+            : {}),
+        },
+      });
+      await db.insert(activityLog).values({
+        companyId,
+        actorType: "system",
+        actorId: mode === "assignee_block" ? "native-status-committer" : "heartbeat",
+        action: "issue.updated",
+        entityType: "issue",
+        entityId: issueId,
+        runId: failedRunId,
+        details:
+          mode === "assignee_block"
+            ? {
+                toStatus: "blocked",
+                source: "native_status_decision",
+                reasonCode: "missing_requirements",
+              }
+            : {
+                status: "blocked",
+                _previous: { status: "in_progress" },
+              },
+      });
+      if (recordedPid) {
+        await appendHeartbeatRunEvent(db, {
+          companyId,
+          runId: failedRunId,
+          agentId: runtimeAgentId,
+          eventType: PROCESS_IDENTITY_RECORDED,
+          payload: {
+            targetKind: "local",
+            hostname: os.hostname(),
+            processPid: recordedPid,
+            processGroupId: recordedPid,
+            processStartedAt: runStartedAt.toISOString(),
+          },
+        });
+      }
+      if (mode === "unconfirmed_tool") {
+        await db.insert(toolInvocations).values({
+          companyId,
+          runId: failedRunId,
+          issueId,
+          agentId: runtimeAgentId,
+          toolName: "github.create_issue",
+          riskLevel: "write",
+          status: "pending",
+        });
+      }
+      await db.insert(nativeRunFinalizations).values({
+        runId: failedRunId,
+        companyId,
+        issueId,
+        phase: "terminal_failure",
+        recoveryState: "blocked",
+        failureCode: "native_provider_terminal_failed",
+        failureDetail: { message: "Not logged in" },
+        attempt: 1,
+        controllerGeneration: 1,
+      });
+      if (mode !== "liveness_only") {
+        const recoveryCause =
+          mode === "different_blocker"
+            ? "workspace_validation_failed"
+            : mode === "uncertain_action"
+              ? "uncertain_external_action"
+              : "native_provider_terminal_failed";
+        if (mode === "replay_blocked_fence") {
+          await db.insert(issueRecoveryActions).values({
+            companyId,
+            sourceIssueId: issueId,
+            kind: "active_run_watchdog",
+            status: "resolved",
+            outcome: "handed_back",
+            resolvedAt: new Date(runStartedAt.getTime() + 600),
+            ownerType: "board",
+            returnOwnerAgentId: runtimeAgentId,
+            cause: "native_provider_terminal_failed",
+            fingerprint: `native-auth-retained-fence:${failedRunId}`,
+            nextAction: "Reconcile action outcomes before replaying.",
+            evidence: {
+              runId: failedRunId,
+              automaticRecovery: { policy: "preserve_without_replay_v1", replay: "blocked", runId: failedRunId },
+            },
+          });
+        }
+        const createdAction = await issueRecoveryActionService(db).upsertSourceScoped({
+          companyId,
+          sourceIssueId: issueId,
+          kind: "active_run_watchdog",
+          ownerType: "board",
+          returnOwnerAgentId: runtimeAgentId,
+          cause: recoveryCause,
+          fingerprint: `native-auth:${failedRunId}`,
+          nextAction: "Sign in to Claude",
+          evidence: {
+            runId: failedRunId,
+            nativeFailureBlock: { runId: failedRunId, statusVersion: 2 },
+          },
+        });
+        if (mode === "escalated_hold") {
+          await db
+            .update(issueRecoveryActions)
+            .set({ status: "escalated" })
+            .where(eq(issueRecoveryActions.id, createdAction.id));
+        }
+      }
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+
+      const [blockedBefore] = await db.select().from(issues).where(eq(issues.id, issueId));
+      expect(await taskInterruptionPresentation(db, blockedBefore!)).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "reconnect",
+        providerFailure: expect.objectContaining({
+          provider: "anthropic",
+          category: "authentication",
+          message: "Not logged in",
+        }),
+      });
+
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: `Claude subscription ${mode}`,
+          apiKey: "fixture-oauth-token",
+          agentIds: mode === "adopt" ? [] : [runtimeAgentId],
+          allAgents: false,
+        },
+        `fixture-token-${mode}`,
+      );
+      await service.setDefault(companyId, userId, account.grantId);
+
+      if (mode === "manual_block") {
+        await issueService(db).update(issueId, { status: "in_progress", actorUserId: userId });
+        await issueService(db).update(issueId, { status: "blocked", actorUserId: userId });
+        await db.insert(activityLog).values({
+          companyId,
+          actorType: "user",
+          actorId: userId,
+          action: "issue.updated",
+          entityType: "issue",
+          entityId: issueId,
+          details: { status: "blocked", _previous: { status: "in_progress" } },
+        });
+      }
+      if (mode === "newer_failure") {
+        await db.insert(heartbeatRuns).values({
+          companyId,
+          agentId: runtimeAgentId,
+          runtimeMode: "native",
+          nativeIssueId: issueId,
+          status: "failed",
+          finishedAt: new Date(Date.now() + 1_000),
+          createdAt: new Date(Date.now() + 1_000),
+          errorCode: "workspace_unavailable",
+          contextSnapshot: {},
+        });
+      }
+
+      if (mode === "automatic") {
+        await satisfiedConnectionIntentService(db).sweepPending();
+      } else {
+        const [agentRow] = await db.select().from(agents).where(eq(agents.id, runtimeAgentId));
+        await intents.complete(card!.interactionId!, account.connectionId, userId, {
+          ...(mode === "adopt"
+            ? {
+                validatedAdoption: {
+                  agentUpdatedAt: agentRow!.updatedAt,
+                  binding: { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+                },
+              }
+            : {}),
+        });
+      }
+
+      if (mode !== "newer_failure") {
+        const [beforeDeliverIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+        const beforeDeliverInterruption = await taskInterruptionPresentation(db, beforeDeliverIssue!);
+        if (
+          mode === "retained_workspace_files"
+          || mode === "uncertain_action"
+          || mode === "different_blocker"
+          || mode === "replay_blocked_fence"
+        ) {
+          expect(beforeDeliverInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+        } else {
+          expect(beforeDeliverInterruption).toMatchObject({
+            responsibility: "system",
+            state: "resolved",
+            canRetry: false,
+            userAction: null,
+          });
+          expect(beforeDeliverInterruption?.providerFailure).toBeUndefined();
+        }
+      }
+
+      const wakeup = vi.fn(async (_agentId, opts) => {
+        await db.insert(agentWakeupRequests).values({
+          companyId,
+          agentId: runtimeAgentId,
+          source: "automation",
+          status: "queued",
+          idempotencyKey: opts.idempotencyKey,
+        });
+        return null;
+      });
+      const delivery = connectionIntentDeliveryService(db, { wakeup } as never);
+      await delivery.deliver(card!.interactionId!);
+
+      const [afterIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      if (
+        mode === "adopt"
+        || mode === "automatic"
+        || mode === "escalated_hold"
+        || mode === "encrypted_receipt"
+        || mode === "saved_stopped_pid"
+        || mode === "liveness_only"
+      ) {
+        expect(afterIssue!.status).toBe("in_progress");
+        const remainingOpen = await db
+          .select({ id: issueRecoveryActions.id })
+          .from(issueRecoveryActions)
+          .where(and(
+            eq(issueRecoveryActions.companyId, companyId),
+            eq(issueRecoveryActions.sourceIssueId, issueId),
+            sql`${issueRecoveryActions.status} in ('active', 'escalated')`,
+          ));
+        expect(remainingOpen).toHaveLength(0);
+        const [finalization] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, failedRunId));
+        expect(finalization?.failureDetail).toMatchObject({ replacementDenied: "ai_connection_restored" });
+        expect(wakeup).toHaveBeenCalledTimes(1);
+        expect(wakeup).toHaveBeenCalledWith(
+          runtimeAgentId,
+          expect.objectContaining({
+            contextSnapshot: expect.objectContaining({
+              issueId,
+              interactionId: card!.interactionId,
+              forceFreshSession: true,
+            }),
+          }),
+        );
+      } else {
+        expect(afterIssue!.status).toBe("blocked");
+        expect(wakeup).not.toHaveBeenCalled();
+        if (mode !== "newer_failure") {
+          const afterInterruption = await taskInterruptionPresentation(db, afterIssue!);
+          expect(afterInterruption).toMatchObject({
+            responsibility: "system",
+            state: "failed",
+            userAction: null,
+          });
+          expect(afterInterruption?.providerFailure).toBeUndefined();
+        }
+        if (mode === "replay_blocked_fence") {
+          const [fencedAction] = await db
+            .select()
+            .from(issueRecoveryActions)
+            .where(and(
+              eq(issueRecoveryActions.companyId, companyId),
+              eq(issueRecoveryActions.sourceIssueId, issueId),
+              eq(issueRecoveryActions.fingerprint, `native-auth-retained-fence:${failedRunId}`),
+            ));
+          expect(fencedAction?.evidence).toMatchObject({
+            automaticRecovery: { replay: "blocked" },
+          });
+        }
+      }
+    },
+    30000,
+  );
+
+  it(
+    "keeps an unanswered question waiting for the user when an accepted AI connection card clears an old resolved restore hold",
+    async () => {
+      const userId = `runtime-auth-question-${randomUUID()}`;
+      const runtimeAgentId = randomUUID();
+      const issueId = randomUUID();
+      const priorRunId = randomUUID();
+      const failedRunId = randomUUID();
+      const runStartedAt = new Date(Date.now() - 2_000);
+      await db.insert(companyMemberships).values({
+        companyId,
+        principalType: "user",
+        principalId: userId,
+        status: "active",
+        membershipRole: "member",
+      });
+      await db.insert(agents).values({
+        id: runtimeAgentId,
+        companyId,
+        name: "Native Claude Question Agent",
+        status: "active",
+        adapterType: "paperclip_runner",
+        adapterConfig: { provider: "acpx", acpxAgent: "claude", model: "claude-sonnet-4-6" },
+        runtimeConfig: { aiConnection: { provider: "anthropic", method: "subscription", mode: "responsible_user" } },
+      });
+      await db.insert(issues).values({
+        id: issueId,
+        companyId,
+        title: "Preserve unanswered question after AI sign-in",
+        status: "in_progress",
+        statusVersion: 2,
+        assigneeAgentId: runtimeAgentId,
+        responsibleUserId: userId,
+      });
+      await db.insert(issueRecoveryActions).values({
+        companyId,
+        sourceIssueId: issueId,
+        kind: "active_run_watchdog",
+        status: "resolved",
+        outcome: "handed_back",
+        resolvedAt: new Date(runStartedAt.getTime() - 1_000),
+        ownerType: "board",
+        returnOwnerAgentId: runtimeAgentId,
+        cause: "workspace_restore_failed",
+        fingerprint: `resolved-restore-hold:${priorRunId}`,
+        nextAction: "Workspace files were already recovered.",
+        evidence: {
+          runId: priorRunId,
+          workspaceRestoreRecovery: {
+            schema: "paperclip.workspace-restore-recovery.v1",
+            status: "recovered",
+            recoveredAt: new Date(runStartedAt.getTime() - 1_000).toISOString(),
+          },
+        },
+      });
+      await db.insert(heartbeatRuns).values({
+        id: failedRunId,
+        companyId,
+        agentId: runtimeAgentId,
+        runtimeMode: "native",
+        nativeIssueId: issueId,
+        nativePhase: "terminal_failure",
+        status: "failed",
+        createdAt: runStartedAt,
+        startedAt: runStartedAt,
+        finishedAt: new Date(runStartedAt.getTime() + 500),
+        livenessState: "blocked",
+        errorCode: "native_provider_terminal_failed",
+        error: "Not logged in · Please run /login",
+        responsibleUserId: userId,
+        contextSnapshot: {},
+        resultJson: {
+          providerFailure: {
+            schema: "paperclip.provider-failure.v1",
+            provider: "anthropic",
+            phase: "turn",
+            category: "authentication",
+            retryability: "requires_action",
+            message: "Not logged in",
+          },
+        },
+      });
+      const [questionRow] = await db
+        .insert(issueThreadInteractions)
+        .values({
+          companyId,
+          issueId,
+          kind: "ask_user_questions",
+          status: "pending",
+          continuationPolicy: "wake_assignee",
+          payload: {
+            version: 1,
+            supersedeOnUserComment: false,
+            questions: [
+              {
+                id: "scope",
+                prompt: "Choose the scope",
+                selectionMode: "single",
+                required: true,
+                options: [
+                  { id: "small", label: "Small" },
+                  { id: "full", label: "Full" },
+                ],
+              },
+            ],
+          },
+        })
+        .returning();
+
+      const intents = connectionIntentService(db);
+      const card = await intents.requestForRunAuthFailure(failedRunId);
+      expect(card?.interactionId).toBeTruthy();
+      const account = await service.save(
+        companyId,
+        userId,
+        {
+          provider: "anthropic",
+          method: "subscription",
+          ownership: "personal",
+          name: "Claude subscription question gate",
+          apiKey: "fixture-oauth-token",
+          agentIds: [runtimeAgentId],
+          allAgents: false,
+        },
+        "fixture-token-question",
+      );
+      await intents.complete(card!.interactionId!, account.connectionId, userId);
+
+      const [currentIssue] = await db.select().from(issues).where(eq(issues.id, issueId));
+      const withPendingQuestion = await taskInterruptionPresentation(db, currentIssue!);
+      expect(withPendingQuestion).toMatchObject({
+        responsibility: "user",
+        state: "waiting_for_user",
+        userAction: "question",
+      });
+      expect(withPendingQuestion?.providerFailure).toBeUndefined();
+
+      await db
+        .update(issueThreadInteractions)
+        .set({ status: "accepted" })
+        .where(eq(issueThreadInteractions.id, questionRow!.id));
+      const afterQuestionAnswered = await taskInterruptionPresentation(db, currentIssue!);
+      expect(afterQuestionAnswered).toMatchObject({
+        responsibility: "system",
+        state: "resolved",
+        canRetry: false,
+        userAction: null,
+      });
+      expect(afterQuestionAnswered?.providerFailure).toBeUndefined();
+    },
+    30000,
   );
 });
 

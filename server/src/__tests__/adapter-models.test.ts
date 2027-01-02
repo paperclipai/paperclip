@@ -79,7 +79,11 @@ describe("adapter model listing", () => {
     expect(models).toContainEqual({ id: "claude-haiku-5-5", label: "Claude Haiku 5.5" });
     const haikuIndex = models.findIndex((model) => model.id === "claude-haiku-5-5");
     const olderHaikuIndex = models.findIndex((model) => model.id === "claude-haiku-4-5");
-    expect(haikuIndex).toBeGreaterThan(models.findIndex((model) => model.id === "claude-sonnet-5-5"));
+    expect(models).toContainEqual({ id: "claude-opus-5-6", label: "Claude Opus 5.6" });
+    expect(models).toContainEqual({ id: "claude-sonnet-5-6", label: "Claude Sonnet 5.6" });
+    // The newest release of each family comes first, so Haiku 5.5 follows Sonnet 5.6 and precedes the older 5.5 releases.
+    expect(haikuIndex).toBeGreaterThan(models.findIndex((model) => model.id === "claude-sonnet-5-6"));
+    expect(haikuIndex).toBeLessThan(models.findIndex((model) => model.id === "claude-sonnet-5-5"));
     expect(olderHaikuIndex).toBeGreaterThan(haikuIndex);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
@@ -150,6 +154,8 @@ describe("adapter model listing", () => {
 
   it.each([
     ["claude-fable-5-2", "Claude Fable 5.2"],
+    ["claude-opus-5-6", "Claude Opus 5.6"],
+    ["claude-sonnet-5-6", "Claude Sonnet 5.6"],
     ["claude-fable-5-1", "Claude Fable 5.1"],
     ["claude-opus-5-5", "Claude Opus 5.5"],
     ["claude-sonnet-5-5", "Claude Sonnet 5.5"],
@@ -180,6 +186,7 @@ describe("adapter model listing", () => {
     // Fable 5.2 leads here too; Anthropic documents only its global inference profile ID.
     expect(models[0]?.id).toBe("global.anthropic.claude-fable-5-2");
     expect(models.map((model) => model.id)).toEqual(expect.arrayContaining([
+      "global.anthropic.claude-opus-5-6", "global.anthropic.claude-sonnet-5-6",
       "us.anthropic.claude-opus-5-5", "us.anthropic.claude-opus-5", "us.anthropic.claude-sonnet-5-5",
       "us.anthropic.claude-haiku-5-5", "us.anthropic.claude-sonnet-5", "us.anthropic.claude-fable-5-1",
       "us.anthropic.claude-opus-4-7", "us.anthropic.claude-sonnet-4-6",
@@ -187,6 +194,7 @@ describe("adapter model listing", () => {
     ]));
     expect(models).toContainEqual({ id: "us.anthropic.claude-haiku-5-5", label: "Bedrock Haiku 5.5" });
     expect(models.some((model) => model.id === "claude-sonnet-5-5")).toBe(false);
+    expect(models.some((model) => model.id === "claude-opus-5-6" || model.id === "claude-sonnet-5-6")).toBe(false);
     expect(models.some((model) => model.id === "claude-haiku-5-5")).toBe(false);
     expect(models.map((model) => model.id)).not.toEqual(expect.arrayContaining(["us.anthropic.claude-opus-4-8-v1"]));
     expect(models.some((model) => model.id === "claude-fable-5-1" || model.id === "claude-fable-5-2")).toBe(false);
@@ -328,6 +336,49 @@ describe("adapter model listing", () => {
     expect(first.some((model) => model.id === "auto")).toBe(true);
     expect(first.some((model) => model.id === "gpt-5.3-codex-high")).toBe(true);
     expect(first.some((model) => model.id === "composer-1")).toBe(true);
+  });
+
+  it("caches fallback cursor models when discovery fails so repeated requests do not re-run the CLI", async () => {
+    const runner = vi.fn(async () => ({
+      status: null,
+      stdout: "",
+      stderr: "",
+      hasError: true,
+    }));
+    setCursorModelsRunnerForTests(runner);
+
+    const first = await listAdapterModels("cursor");
+    const second = await listAdapterModels("cursor");
+
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(cursorFallbackModels);
+    expect(second).toEqual(cursorFallbackModels);
+  });
+
+  it("deduplicates concurrent async cursor model discovery calls", async () => {
+    let resolveRunner!: (value: { status: number | null; stdout: string; stderr: string; hasError: boolean }) => void;
+    const runner = vi.fn(
+      () =>
+        new Promise<{ status: number | null; stdout: string; stderr: string; hasError: boolean }>((resolve) => {
+          resolveRunner = resolve;
+        }),
+    );
+    setCursorModelsRunnerForTests(runner);
+
+    const firstPromise = listAdapterModels("cursor");
+    const secondPromise = listAdapterModels("cursor");
+    resolveRunner({
+      status: 0,
+      stdout: "Available models: auto, composer-2.5",
+      stderr: "",
+      hasError: false,
+    });
+
+    const [first, second] = await Promise.all([firstPromise, secondPromise]);
+
+    expect(runner).toHaveBeenCalledTimes(1);
+    expect(first).toEqual(second);
+    expect(first.some((model) => model.id === "composer-2.5")).toBe(true);
   });
 
   describe("PAPERCLIP_ADAPTER_MODELS declared models", () => {

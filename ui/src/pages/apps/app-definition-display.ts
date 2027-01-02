@@ -1,4 +1,10 @@
-import { aiConnectionSourceSlug, type AppDefinition, type ToolApplication, type ToolConnection } from "@paperclipai/shared";
+import {
+  aiConnectionSourceSlug,
+  type AppDefinition,
+  type ToolApplication,
+  type ToolConnection,
+  type ToolConnectionPermissionsView,
+} from "@paperclipai/shared";
 import { aiConnectionRouterSlug, aiConnectionRouterPluginKey } from "@paperclipai/shared";
 
 export { aiConnectionSourceSlug };
@@ -50,11 +56,19 @@ export function appApplicationSourceSlug(application: ToolApplication | null | u
   return key;
 }
 
-export function appConnectionSourceSlug(connection: ToolConnection | null | undefined): string | null {
+export function appConnectionSourceSlug(
+  connection: ToolConnection | ToolConnectionPermissionsView | null | undefined,
+): string | null {
   if (!connection) return null;
-  const aiSource = aiConnectionSourceSlug(connection);
+  const configRecord: Record<string, unknown> | undefined = connection.config
+    ? { ...connection.config }
+    : undefined;
+  const aiSource = aiConnectionSourceSlug({
+    connectionPurpose: connection.connectionPurpose,
+    config: configRecord,
+  });
   if (aiSource) return aiSource;
-  const router = aiConnectionRouterPluginKey(connection);
+  const router = aiConnectionRouterPluginKey({ config: configRecord });
   if (router) return aiConnectionRouterSlug(router);
   const source = connection.config?.sourceTemplateKey ?? connection.transportConfig?.sourceTemplateKey;
   return typeof source === "string" && source.trim() ? source.trim() : null;

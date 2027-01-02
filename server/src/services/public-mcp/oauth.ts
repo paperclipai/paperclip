@@ -1,9 +1,13 @@
+import { isCloudSupportSession, SUPPORT_SESSION_CREDENTIALS_MESSAGE } from "../cloud-support-session.js";
 import { consumeMcpDeviceMintContext,assertCurrentMcpDeviceMint,type McpDeviceMintContext } from "./device-mint-authority.js";
-import { requiresMcpDeviceBroker } from "./device-cutover.js";
+import { assertDotDeviceProfileAck,requiresMcpDeviceBroker } from "./device-cutover.js";
+import { resolveMcpBrokerInstanceId } from "../mcp-broker-plugin.js";
 import { prepareMcpClientMutation, recordMcpClientChange } from "./client-mirror-mutations.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../delivery-work-notifications.js";
-import { authorizeExternalBotOperator, externalBotEnabled } from "../external-bot-authority.js";
+import { authorizeExternalBotBinding, authorizeExternalBotOperator, externalBotEnabled, externalBotEnabledIn, requireGrokRefreshScope } from "../external-bot-authority.js";
 import { updateAgentConfigurationInTransaction } from "../agent-configuration-transaction.js";
+import { canActorReadPrivateAgent } from "../agent-privacy.js";
+import { authorizationService, type AuthorizationActor } from "../authorization.js";
 import { instanceSettingsService } from "../instance-settings.js";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { canConfigureAgentConnection } from "../../modules/agent-lifecycle/index.js";
@@ -11,13 +15,16 @@ import { and, eq, gt, inArray, isNull, lt, lte, notExists, sql } from "drizzle-o
 import { z } from "zod";
 import type { Request } from "express";
 import {
-  type Db, activityLog, agents, authUsers, companies, companyLogos, dotAgentBindings, museAgentBindings, mcpOauthClients, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions,
+  type Db, activityLog, agents, authUsers, companies, companyLogos, companyMemberships, dotAgentBindings, museAgentBindings, mcpOauthClients, mcpOauthGrants, mcpOauthRequests, mcpOauthTokens, mcpOauthDeviceRequests, mcpOauthMetadataAdmissions,
 } from "@paperclipai/db";
-import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
+import { DOT_RUNNER_MCP_PATH, DOT_RUNNER_MCP_SCOPES, PUBLIC_MCP_PATH, PUBLIC_MCP_SCOPES, MUSE_RESOURCE_PATH, MUSE_OAUTH_PATH, MUSE_OAUTH_SCOPES, type InstanceExperimentalSettings, type McpConnectionRequest, type McpDotPairingPreview } from "@paperclipai/shared";
 import { HttpError } from "../../errors.js";
-import { withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
+import { connectionActivity, withExternalAdmissionGuard } from "../../modules/external-agents/index.js";
+import type { MuseAuthorizationCodes } from "../muse-oauth.js";
 import { assertMuseCurrentAuthority, revokeMuseOAuthGrant } from "../muse-identity.js";
 import { boardAuthService } from "../board-auth.js";
+import { isDatabaseTransaction } from "../membership-read-cache.js";
+import { retryIdempotentDatabaseOperation } from "../../database-retry.js";
 import { logActivity } from "../activity-log.js";
 import { createClientMetadataResolver, mcpRedirectMatches, validMcpRedirect as validRedirect, type MetadataFetch } from "./client-metadata.js";
 import { beginMuseCodeExchange, decideMuseCodeExchange, observeMuseCodeBinding, publishMuseCodeActivities, recordMuseCodeRejection, recordMuseCodeSuccess, type MuseCodeExchangeCheck, type MuseCodeExchangeObservation } from "./muse-oauth-diagnostics.js";
@@ -25,6 +32,14 @@ import { beginMuseCodeExchange, decideMuseCodeExchange, observeMuseCodeBinding, 
 const minute = 60_000;
 const accessLifetime = 15 * minute;
 const refreshLifetime = 30 * 24 * 60 * minute;
+const duetCallback = "https://claude.ai/api/mcp/auth_callback";
+const duetOrigin = new URL(duetCallback).origin;
+export function supportsDuetResource(resource: string) {
+  const url = new URL(resource);
+  // URL normalizes an explicit HTTPS port 443 to the empty string.
+  return url.protocol === "https:" && !url.port;
+}
+const duetPermissions = "This Claude connector can act as the named agent across conversations that have access to it. It can look up permitted tasks, documents, people and projects, create or assign tasks, add comments and edit tasks. Managed work requires a current assignment. It has no board account or other-company access. Connecting does not verify background delivery. Claude controls its own tools and does not report spending.";
 export const hashMcpSecret = (value: string) => createHash("sha256").update(value).digest("hex");
 const secret = (prefix: string) => prefix + randomBytes(32).toString("base64url");
 
@@ -91,10 +106,12 @@ const authorizeSchema = z.object({
 }).strip();
 
 export type McpOAuthMode = "personal" | "openai_dot_agent" | "muse_agent";
-export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: { metadataFetch?: MetadataFetch; mode?: McpOAuthMode } = {}) {
+export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: { metadataFetch?: MetadataFetch; mode?: McpOAuthMode; museCodes?: MuseAuthorizationCodes } = {}) {
   const mode = options.mode ?? (new URL(config.resource).pathname === DOT_RUNNER_MCP_PATH ? "openai_dot_agent" : "personal");
   const museAgentConnection = mode === "muse_agent", dotAgentConnection = mode === "openai_dot_agent";
   const agentConnection = museAgentConnection || dotAgentConnection;
+  const museCodes = museAgentConnection ? options.museCodes : undefined;
+  const scopedHash = (value: string) => museCodes ? museCodes.lookup(value, hashMcpSecret(value)) : hashMcpSecret(value);
   if (museAgentConnection && config.resource !== config.origin + MUSE_RESOURCE_PATH) throw new McpOAuthError("invalid_target", "Muse has one fixed agent resource.");
   const scopesSupported = museAgentConnection ? MUSE_OAUTH_SCOPES : dotAgentConnection ? DOT_RUNNER_MCP_SCOPES : PUBLIC_MCP_SCOPES;
   const requiredScope = agentConnection ? "paperclip:agent" : "paperclip:read";
@@ -109,11 +126,12 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   const authorizationOrigin = () => config.authorizationOrigin ?? config.origin;
   const resolveMetadata = createClientMetadataResolver(options.metadataFetch);
   const settings = instanceSettingsService(db);
+  const runnerEnabled = (flags: InstanceExperimentalSettings) => flags.enableOpenAiDot || flags.enableGrokBot || flags.enableClaudeDuet;
   const isEnabled = async (queryDb: Db = db) => {
     // Personal assistant connections are always on; only agent connections keep experimental gates.
     if (!agentConnection) return true;
     const experimental = await (queryDb === db ? settings : instanceSettingsService(queryDb)).getExperimental();
-    return museAgentConnection ? experimental.enableMuse && experimental.enableNativeRunner : experimental.enableOpenAiDot || (experimental.enableGrokBot && experimental.enableNativeRunner);
+    return museAgentConnection ? experimental.enableMuse : runnerEnabled(experimental);
   };
   async function assertEnabled(queryDb: Db = db) {
     if (!await isEnabled(queryDb)) throw new PublicMcpDisabledError();
@@ -132,29 +150,74 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     await dotRunnerBroker(db).revoke(grant.companyId, grant.agentId, grant.userId, grant.id);
   }
 
-  async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db): Promise<Request["actor"]> {
+  async function actorForGrant(grant: typeof mcpOauthGrants.$inferSelect, queryDb: Db = db, runnerSettings?: InstanceExperimentalSettings): Promise<Request["actor"]> {
     if (grant.revokedAt || grant.resource !== config.resource) throw invalidGrant();
+    if (dotAgentConnection) {
+      if (grant.purpose !== "agent" || !grant.scopes.includes("paperclip:agent")) throw invalidGrant();
+      const agentId = grant.agentId;
+      const readConnection = () => queryDb.select({
+        membershipRole: companyMemberships.membershipRole,
+        company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status },
+        agent: { id: agents.id, status: agents.status },
+        agentProvider: sql<string | null>`${agents.adapterConfig}->>'provider'`,
+        bindingProvider: dotAgentBindings.providerKind,
+        bindingAgentId: dotAgentBindings.agentId,
+      }).from(companyMemberships)
+        .innerJoin(authUsers, eq(authUsers.id, companyMemberships.principalId))
+        .innerJoin(companies, eq(companies.id, companyMemberships.companyId))
+        .leftJoin(agents, agentId ? and(eq(agents.id, agentId), eq(agents.companyId, companyMemberships.companyId)) : sql`false`)
+        .leftJoin(dotAgentBindings, and(eq(dotAgentBindings.grantId, grant.id),
+          eq(dotAgentBindings.companyId, grant.companyId), isNull(dotAgentBindings.revokedAt)))
+        .where(and(
+          eq(companyMemberships.companyId, grant.companyId),
+          eq(companyMemberships.principalType, "user"),
+          eq(companyMemberships.principalId, grant.userId),
+          eq(companyMemberships.status, "active"),
+        ));
+      const [connection] = await (isDatabaseTransaction(queryDb)
+        ? readConnection()
+        : retryIdempotentDatabaseOperation(readConnection));
+      if (!connection || connection.company.status === "archived" || connection.membershipRole === "viewer") throw invalidGrant();
+      const provider = connection.bindingProvider;
+      if (provider !== null && !externalBotEnabledIn(runnerSettings ?? await settings.getExperimentalReadOnly(queryDb), provider)) throw invalidGrant();
+      if (!agentId) {
+        if (provider === "claude_duet") throw invalidGrant();
+        return { type: "none", source: "mcp_oauth", companyId: grant.companyId };
+      }
+      if (connection.bindingAgentId !== agentId || provider !== connection.agentProvider) throw invalidGrant();
+      // Paused Dot connections retain only the broker's fence inbox and ack
+      // authority. Each task/tool method independently rejects paused agents.
+      if (!connection.agent || ["terminated", "pending_approval"].includes(connection.agent.status)) throw invalidGrant();
+      const actor: Request["actor"] = { type: "agent", source: "mcp_oauth", agentId: connection.agent.id, companyId: grant.companyId };
+      if (provider === "claude_duet") {
+        // The shared issuer can still be active after Duet is disabled. Check
+        // the original operator and binding at exchange, refresh and discovery.
+        try {
+          await authorizeExternalBotBinding(queryDb, { grant, actor, company: connection.company },
+            { provider: "claude_duet", requireReady: false, allowPaused: true });
+        } catch (error) {
+          if (error instanceof McpOAuthError) throw invalidGrant();
+          throw error;
+        }
+      }
+      return actor;
+    }
     const access = await boardAuthService(queryDb).resolveBoardAccess(grant.userId);
     const membership = access.memberships.find((m) => m.companyId === grant.companyId && m.status === "active");
     const [company] = await queryDb.select({ status: companies.status }).from(companies).where(eq(companies.id, grant.companyId));
     if (!access.user || !membership || !company || company.status === "archived") throw invalidGrant();
-    if (agentConnection) {
+    if (museAgentConnection) {
       if (grant.purpose !== "agent" || !grant.scopes.includes("paperclip:agent")) throw invalidGrant();
-      if (membership.membershipRole === "viewer") throw invalidGrant();
-      if (!grant.agentId) { if(museAgentConnection)throw invalidGrant(); return { type: "none", source: "mcp_oauth", companyId: grant.companyId }; }
+      if (membership.membershipRole === "viewer" || !grant.agentId) throw invalidGrant();
       const [agent] = await queryDb.select().from(agents).where(and(eq(agents.id, grant.agentId), eq(agents.companyId, grant.companyId)));
-      // Paused Dot connections retain only the broker's fence inbox and ack
-      // authority. Each task/tool method independently rejects paused agents.
       if (!agent || ["terminated", "pending_approval"].includes(agent.status)) throw invalidGrant();
-      if (museAgentConnection) {
-        if(!grant.scopes.includes("offline_access"))throw invalidGrant();
-        const [binding] = await queryDb.select().from(museAgentBindings).where(and(
-          eq(museAgentBindings.grantId, grant.id), eq(museAgentBindings.companyId, grant.companyId),
-          eq(museAgentBindings.agentId, agent.id), eq(museAgentBindings.operatorId, grant.userId), isNull(museAgentBindings.revokedAt),
-        ));
-        if (!binding || !binding.workerActivityAt || binding.workerActivityAt.getTime() + refreshLifetime <= Date.now()) throw invalidGrant();
-        await assertMuseCurrentAuthority(queryDb, binding, true, true);
-      }
+      if (!grant.scopes.includes("offline_access")) throw invalidGrant();
+      const [binding] = await queryDb.select().from(museAgentBindings).where(and(
+        eq(museAgentBindings.grantId, grant.id), eq(museAgentBindings.companyId, grant.companyId),
+        eq(museAgentBindings.agentId, agent.id), eq(museAgentBindings.operatorId, grant.userId), isNull(museAgentBindings.revokedAt),
+      ));
+      if (!binding || !binding.workerActivityAt || binding.workerActivityAt.getTime() + refreshLifetime <= Date.now()) throw invalidGrant();
+      await assertMuseCurrentAuthority(queryDb, binding, true, true);
       return { type: "agent", source: "mcp_oauth", agentId: agent.id, companyId: grant.companyId };
     }
     if (grant.purpose !== "personal") throw invalidGrant();
@@ -273,6 +336,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   }
 
   async function approveGrant(tx: Db, actor: Request["actor"], request: { requestedCompanyId: string | null; clientId: string; resource: string; scopes: string[] }, input: { companyId?: string; allowWrites: boolean; allowConfiguration?: boolean }) {
+    if (isCloudSupportSession(actor)) throw new McpOAuthError("access_denied", SUPPORT_SESSION_CREDENTIALS_MESSAGE, 403);
     if (actor.type !== "board" || !actor.userId || !["session", "cloud_tenant"].includes(actor.source ?? "")) throw new McpOAuthError("access_denied", "Sign in to approve an assistant connection.", 401);
     const access = await boardAuthService(tx).resolveBoardAccess(actor.userId);
     const membership = access.memberships.find(m => m.companyId === input.companyId && m.status === "active");
@@ -333,9 +397,28 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     )).for("update");
     if (!binding || !await externalBotEnabled(queryDb, binding.providerKind) || binding.status !== "pairing" || binding.grantId || !binding.pairingExpiresAt || binding.pairingExpiresAt <= new Date()) throw invalidGrant();
     if (request.requestedCompanyId && request.requestedCompanyId !== binding.companyId) throw invalidGrant();
+    if (binding.providerKind === "claude_duet") {
+      // A dynamic client's name is untrusted. Constrain the actual authorization
+      // response and, for metadata clients, the origin of the metadata as well.
+      if (!supportsDuetResource(request.resource) || request.redirectUri !== duetCallback || (request.clientId.startsWith("https://")
+          && new URL(request.clientId).origin !== duetOrigin)) throw invalidGrant();
+    } else if (new URL(request.redirectUri).origin === duetOrigin) throw invalidGrant();
     const [agent] = await queryDb.select().from(agents).where(and(eq(agents.id, binding.agentId), eq(agents.companyId, binding.companyId))).for("update");
     if (!agent || agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== binding.providerKind || !canConfigureAgentConnection(agent)) throw invalidGrant();
-    if (binding.providerKind === "grok_bot") await authorizeExternalBotOperator(queryDb, binding.companyId, binding.operatorId);
+    if (binding.providerKind === "grok_bot" || binding.providerKind === "claude_duet") {
+      const membership = await authorizeExternalBotOperator(queryDb, binding.companyId, binding.operatorId);
+      if (binding.providerKind === "claude_duet") {
+        // The operator may have lost access since issuing the code or previewing consent.
+        const actor: AuthorizationActor = { type: "board", source: "session", userId: binding.operatorId,
+          companyIds: [binding.companyId], memberships: [membership], isInstanceAdmin: false };
+        if (!await canActorReadPrivateAgent(queryDb, actor, agent)) throw invalidGrant();
+        const authorization = authorizationService(queryDb);
+        const resource = { type: "agent" as const, companyId: binding.companyId, agentId: agent.id };
+        for (const action of ["agent:read", "agent_config:update"] as const) {
+          if (!(await authorization.decide({ actor, action, resource })).allowed) throw invalidGrant();
+        }
+      }
+    }
     return { request, binding, agent };
   }
 
@@ -368,12 +451,16 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if(!binding){decideMuseCodeExchange(observation,["binding_unavailable"]);throw invalidGrant();}
       try { await assertMuseCurrentAuthority(tx,binding,true,true); }
       catch(error){if(error instanceof HttpError&&error.status===403){decideMuseCodeExchange(observation,["current_authority_unavailable"]);throw invalidGrant();}throw error;}
+      if (kind === "code" && museCodes && !await museCodes.canExchange(tx as unknown as Db, config.origin, binding, hash)) {
+        decideMuseCodeExchange(observation, ["current_authority_unavailable"]);
+        throw invalidGrant();
+      }
       return operation(tx as unknown as Db,source.grantId!);
     }));
   }
 
   async function exchangeAuthorizationCode(input:Record<string,unknown>,clientId:string,observation?:MuseCodeExchangeObservation) {
-    const codeHash=typeof input.code==="string"?hashMcpSecret(input.code):null;
+    const codeHash=typeof input.code==="string"?scopedHash(input.code):null;
     try {
       if(typeof input.code!=="string"||typeof input.code_verifier!=="string"||!/^[A-Za-z0-9._~-]{43,128}$/.test(input.code_verifier)) {
         decideMuseCodeExchange(observation,["verifier_format"]);
@@ -417,15 +504,22 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
   }
 
   async function authenticateToken(token: string, museStopControl = false): Promise<McpPrincipal & { accessTokenId: string }> {
-      if(!museAgentConnection||!museStopControl)await assertEnabled();
+      const runnerSettings = dotAgentConnection ? await settings.getExperimentalReadOnly() : undefined;
+      if (runnerSettings) {
+        if (!runnerEnabled(runnerSettings)) throw new PublicMcpDisabledError();
+      } else if (!museAgentConnection || !museStopControl) await assertEnabled();
       const [row] = await db.select({ token: mcpOauthTokens, grant: mcpOauthGrants, company: { id: companies.id, name: companies.name, issuePrefix: companies.issuePrefix, status: companies.status } })
         .from(mcpOauthTokens).innerJoin(mcpOauthGrants, eq(mcpOauthTokens.grantId, mcpOauthGrants.id))
         .innerJoin(companies, eq(companies.id, mcpOauthGrants.companyId))
         .where(and(eq(mcpOauthTokens.tokenHash, hashMcpSecret(token)), eq(mcpOauthTokens.kind, "access"),
           gt(mcpOauthTokens.expiresAt, new Date()), isNull(mcpOauthGrants.revokedAt)));
       if (!row) throw new McpOAuthError("invalid_token", "Connect Paperclip again.", 401);
-      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant), accessTokenId: row.token.id }; }
-      catch (error) { if (museAgentConnection && !(error instanceof McpOAuthError) && !(error instanceof HttpError && [401,403,404,410].includes(error.status))) throw error; throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401); }
+      try { return { grant: row.grant, company: row.company, actor: await actorForGrant(row.grant, db, runnerSettings), accessTokenId: row.token.id }; }
+      catch (error) {
+        if (agentConnection && !(error instanceof McpOAuthError)
+          && !(error instanceof HttpError && [401, 403, 404, 410].includes(error.status))) throw error;
+        throw new McpOAuthError("invalid_token", "Paperclip access is no longer available.", 401);
+      }
   }
 
   const authenticateAccess=(token:string)=>authenticateToken(token);
@@ -457,7 +551,17 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       const sourceHash = hashMcpSecret(config.resource + ":" + source);
       await db.transaction(async tx => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
-        if(mintAuthority)assertCurrentMcpDeviceMint(mintAuthority,config.resource);
+        if(mintAuthority){
+          const currentInstanceId = mintAuthority.instanceId ? await resolveMcpBrokerInstanceId(tx as unknown as Db) : undefined;
+          assertCurrentMcpDeviceMint(mintAuthority,config.resource,currentInstanceId!==undefined?{instanceId:currentInstanceId}:undefined);
+          if(dotAgentConnection){
+            try{await assertDotDeviceProfileAck(tx,config.resource,mintAuthority.instanceId);}
+            catch(error){
+              if(error instanceof HttpError&&error.status===503)throw new McpOAuthError("temporarily_unavailable","The hosted Dot connection is being reconciled.",503);
+              throw error;
+            }
+          }
+        }
         if(await requiresMcpDeviceBroker(tx as unknown as Db,config.resource)&&!mintAuthority)throw new McpOAuthError("invalid_request","Use the canonical Paperclip device authorization endpoint.");
         await prepareMcpClientMutation(tx as unknown as Db);
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721043)`);
@@ -466,6 +570,10 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         const [count] = await tx.select({ total: sql<number>`count(*)::int`, source: sql<number>`(count(*) FILTER (WHERE ${mcpOauthDeviceRequests.sourceHash} = ${sourceHash}))::int` }).from(mcpOauthDeviceRequests);
         if (!count || count.total >= 1000 || count.source >= 10) throw new McpOAuthError("temporarily_unavailable", "Too many device connection attempts. Try again later.", 429);
         await retainMetadataClient(tx as unknown as Db, client, source);
+        if(mintAuthority){
+          const currentInstanceId = mintAuthority.instanceId ? await resolveMcpBrokerInstanceId(tx as unknown as Db) : undefined;
+          assertCurrentMcpDeviceMint(mintAuthority,config.resource,currentInstanceId!==undefined?{instanceId:currentInstanceId}:undefined);
+        }
         await tx.insert(mcpOauthDeviceRequests).values({ clientId: client.id, ingressOwner:mintAuthority?"cloud":"tenant",deviceCodeHash: hashMcpSecret(deviceCode), userCodeHash: deviceHash(userCode),
           resource: config.resource, scopes, requestedCompanyId: p.data.company_id ?? null, sourceHash, expiresAt: new Date(now.getTime() + 10 * minute) });
       });
@@ -527,23 +635,29 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!client || !client.grantTypes.includes("authorization_code") || !mcpRedirectMatches(client.redirectUris, p.redirect_uri, client.native)) {
         throw new McpOAuthError("invalid_request", "Unknown client or redirect URI.");
       }
+      if (dotAgentConnection && p.redirect_uri === duetCallback && !client.grantTypes.includes("refresh_token")) {
+        throw new McpOAuthError("invalid_request", "Claude Duet requires a connector that supports refresh tokens.");
+      }
       const id = secret("pcmcp_request_");
       if (museAgentConnection) {
         if (!p.pairing_ticket) throw new McpOAuthError("invalid_request", "A one-use Muse pairing ticket is required.");
-        const [candidate] = await db.select().from(museAgentBindings).where(eq(museAgentBindings.ticketHash, hashMcpSecret(p.pairing_ticket)));
+        const [candidate] = await db.select().from(museAgentBindings).where(eq(museAgentBindings.ticketHash, scopedHash(p.pairing_ticket)));
         if (!candidate) throw invalidGrant();
         return db.transaction(tx => withExternalAdmissionGuard(tx, candidate.companyId, candidate.agentId, async () => {
           const [binding] = await tx.select().from(museAgentBindings).where(and(eq(museAgentBindings.id, candidate.id),
-            eq(museAgentBindings.ticketHash, hashMcpSecret(p.pairing_ticket!)), eq(museAgentBindings.status, "pairing"),
+            eq(museAgentBindings.ticketHash, scopedHash(p.pairing_ticket!)), eq(museAgentBindings.status, "pairing"),
             isNull(museAgentBindings.grantId), isNull(museAgentBindings.revokedAt), gt(museAgentBindings.ticketExpiresAt, new Date()))).for("update");
           if (!binding || (p.company_id && p.company_id !== binding.companyId)) throw invalidGrant();
           await assertMuseCurrentAuthority(tx, binding, true);
-          const now = new Date(), code = secret("pcmcp_code_");
+          const nonce = secret("pcmcp_code_");
+          const code = museCodes ? await museCodes.authorize(tx as unknown as Db, config.origin, binding, p.pairing_ticket!, nonce) : nonce;
+          if (!code) throw invalidGrant();
+          const now = new Date();
           const [grant] = await tx.insert(mcpOauthGrants).values({ companyId: binding.companyId, agentId: binding.agentId,
             userId: binding.operatorId, clientId: client.id, resource: config.resource, scopes, purpose: "agent" }).returning();
           await tx.insert(mcpOauthRequests).values({ id, clientId: client.id, redirectUri: p.redirect_uri, resource: config.resource,
             scopes, requestedCompanyId: binding.companyId, state: p.state ?? null, challenge: p.code_challenge,
-            grantId: grant.id, codeHash: hashMcpSecret(code), decidedAt: now, expiresAt: new Date(now.getTime() + minute) });
+            grantId: grant.id, codeHash: scopedHash(code), decidedAt: now, expiresAt: new Date(now.getTime() + minute) });
           await notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, "*");
           await tx.update(museAgentBindings).set({ grantId: grant.id, status: "connected", pairedAt: now, workerActivityAt: now,
             ticketHash: null, ticketExpiresAt: null, clientVersion: null, revision: binding.revision + 1, updatedAt: now }).where(eq(museAgentBindings.id, binding.id));
@@ -555,20 +669,29 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           redirect.searchParams.set("code", code); return redirect.toString();
         }));
       }
+      const sourceHash = hashMcpSecret(config.resource + ":" + source);
       await db.transaction(async (tx) => {
         await tx.execute(sql`SELECT pg_advisory_xact_lock(736721042)`);
         const now = new Date();
         await tx.delete(mcpOauthRequests).where(lt(mcpOauthRequests.expiresAt, now));
-        const [counts] = await tx.select({ total: sql<number>`count(*)::int`,
+        const [storedClient] = await tx.select({ registrationSourceHash: mcpOauthClients.registrationSourceHash })
+          .from(mcpOauthClients).where(eq(mcpOauthClients.id, client.id));
+        const registrantSourceHash = storedClient?.registrationSourceHash ?? (client.id.startsWith("https://") ? sourceHash : null);
+        const [counts] = await tx.select({
+          total: sql<number>`count(*)::int`,
           client: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.clientId} = ${client.id}))::int`,
-        }).from(mcpOauthRequests).where(isNull(mcpOauthRequests.decidedAt));
-        if (!counts || counts.total >= 1000 || counts.client >= 10) {
+          caller: sql<number>`(count(*) FILTER (WHERE ${mcpOauthRequests.sourceHash} = ${sourceHash}))::int`,
+          ...(registrantSourceHash ? { registrant: sql<number>`(count(*) FILTER (WHERE ${mcpOauthClients.registrationSourceHash} = ${registrantSourceHash}))::int` } : {}),
+        }).from(mcpOauthRequests)
+          .leftJoin(mcpOauthClients, eq(mcpOauthClients.id, mcpOauthRequests.clientId))
+          .where(isNull(mcpOauthRequests.decidedAt));
+        if (!counts || counts.total >= 1000 || counts.client >= 10 || counts.caller >= 10 || (registrantSourceHash !== null && (counts.registrant ?? 0) >= 10)) {
           throw new McpOAuthError("temporarily_unavailable", "Too many pending connection requests. Retry later.", 429);
         }
         await retainMetadataClient(tx as unknown as Db, client, source);
         await tx.insert(mcpOauthRequests).values({
           id, clientId: client.id, redirectUri: p.redirect_uri, resource: p.resource, scopes,
-          requestedCompanyId: p.company_id ?? null,
+          requestedCompanyId: p.company_id ?? null, sourceHash,
           state: p.state ?? null, challenge: p.code_challenge, expiresAt: new Date(now.getTime() + 10 * minute),
         });
       });
@@ -613,6 +736,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         if (row.requestedCompanyId && input.companyId !== row.requestedCompanyId) {
           throw new McpOAuthError("access_denied", "This request is for a different organization. Start a new connection to change organizations.", 403);
         }
+        if (dotAgentConnection && redirect.origin === duetOrigin) {
+          throw new McpOAuthError("access_denied", "Enter the one-use Claude Duet pairing code to approve this agent.", 403);
+        }
         const grant = await approveGrant(tx as unknown as Db, actor, row, input);
         const code = secret("pcmcp_code_");
         await tx.update(mcpOauthRequests).set({
@@ -632,10 +758,15 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         if (!access.user || !membership || membership.membershipRole === "viewer" || !company || company.status === "archived") throw invalidGrant();
         return { providerKind: binding.providerKind, authorizingPerson: access.user.name,
           company: { id: company.id, name: company.name }, agent: { id: agent.id, name: agent.name },
-          permissions: binding.providerKind === "grok_bot" ? "Work as this agent: find and create permitted tasks, claim admitted work sessions, report progress, ask questions, save documents and deliverables, and submit completion for normal review. Execution requires a current task-bound session. No board account or other-company access. Grok plugins are account-wide; linking this Bot does not isolate credentials from other Bots on your Grok account. Grok retains its own connected apps. Usage and spending are not reported." : "Start and accept work as this agent, coordinate permitted tasks and people, read assigned skills, and use assigned app tools. Reading assigned task attachment contents sends those contents to OpenAI and requires the agent’s separate attachment setting. Workspace files and sandboxed commands require the agent’s separate workspace setting. No board account or other-company access.",
+          permissions: binding.providerKind === "claude_duet" ? duetPermissions
+            : binding.providerKind === "grok_bot" ? "Work as this agent. While idle, it can look up permitted tasks, documents, agents and projects, create and assign tasks, comment and edit tasks directly. Managed work, progress, deliverables and completion require a current task-bound session. No board account or other-company access. Grok plugins are account-wide; linking this Bot does not isolate credentials from other Bots on your Grok account. Grok retains its own connected apps. Usage and spending are not reported." : "Start and accept work as this agent, coordinate permitted tasks and people, read assigned skills, and use assigned app tools. Reading assigned task attachment contents sends those contents to OpenAI and requires the agent’s separate attachment setting. Workspace files and sandboxed commands require the agent’s separate workspace setting. No board account or other-company access.",
           accessDuration: request.scopes.includes("offline_access")
             ? "Ongoing until revoked. This connection does not expire from inactivity."
-            : `${accessLifetime / minute} minutes. This client did not ask for ongoing access, so Paperclip cannot renew it. Reconnect it from the Dot setup prompt.`,
+            : binding.providerKind === "claude_duet"
+            ? "This connection cannot renew access. Reconnect Claude with the offline_access scope."
+            : binding.providerKind === "grok_bot"
+              ? `${accessLifetime / minute} minutes. This connection cannot renew access. Reconnect the Grok Bot plugin with ongoing access.`
+              : `${accessLifetime / minute} minutes. This client did not ask for ongoing access, so Paperclip cannot renew it. Reconnect it from the Dot setup prompt.`,
           pairingExpiresAt: binding.pairingExpiresAt!.toISOString() };
       });
     },
@@ -647,17 +778,21 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       if (!/^[A-Za-z0-9_-]{32}$/.test(pairingCode)) throw invalidGrant();
       return db.transaction(async tx => {
         const { request, binding, agent } = await dotPairingContext(tx as unknown as Db, id, pairingCode);
+        if (binding.providerKind === "grok_bot") requireGrokRefreshScope(request.scopes);
+        if (binding.providerKind === "claude_duet" && !request.scopes.includes("offline_access")) {
+          throw new McpOAuthError("invalid_scope", "Reconnect Claude with ongoing agent access.");
+        }
         const grant = await approveGrant(tx as unknown as Db,
           { type: "board", source: "session", userId: binding.operatorId }, request,
           { companyId: binding.companyId, allowWrites: false, allowConfiguration: false });
         await tx.update(mcpOauthGrants).set({ agentId: binding.agentId }).where(eq(mcpOauthGrants.id, grant.id));
         await tx.update(dotAgentBindings).set({ grantId: grant.id, status: "connected", pairingCodeHash: null,
           pairingExpiresAt: null, updatedAt: new Date() }).where(eq(dotAgentBindings.id, binding.id));
-        await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, { adapterConfig: { ...agent.adapterConfig, [binding.providerKind === "grok_bot" ? "externalBindingId" : "dotBindingId"]: binding.id } },
-          { recordRevision: { createdByUserId: binding.operatorId, source: "dot-pairing" } });
+        await updateAgentConfigurationInTransaction(tx as unknown as Db, agent.id, { adapterConfig: { ...agent.adapterConfig, [binding.providerKind === "openai_dot" ? "dotBindingId" : "externalBindingId"]: binding.id } },
+          { recordRevision: { createdByUserId: binding.operatorId, source: binding.providerKind === "claude_duet" ? "duet-pairing" : "dot-pairing" } });
         await logActivity(tx as unknown as Db, { companyId: binding.companyId, actorType: "user", actorId: binding.operatorId,
-          action: "dot.paired", entityType: "agent", entityId: binding.agentId,
-          details: { bindingId: binding.id, generation: binding.generation, via: "oauth_pairing_code" } });
+          entityType: "agent", entityId: binding.agentId, ...connectionActivity(binding.providerKind, "paired",
+            { bindingId: binding.id, generation: binding.generation, via: "oauth_pairing_code" }) });
         const code = secret("pcmcp_code_");
         await tx.update(mcpOauthRequests).set({ grantId: grant.id, codeHash: hashMcpSecret(code), decidedAt: new Date(),
           expiresAt: new Date(Date.now() + minute) }).where(eq(mcpOauthRequests.id, id));
@@ -679,7 +814,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
           if(!clientId)failedChecks.push("client_mismatch");
           if(input.resource!==config.resource)failedChecks.push("resource_mismatch");
           decideMuseCodeExchange(observation,failedChecks);
-          await recordMuseCodeRejection(db,config.resource,hashMcpSecret(input.code),observation);
+          await recordMuseCodeRejection(db,config.resource,scopedHash(input.code),observation);
         }
         throw new McpOAuthError("invalid_target", "Client and matching resource are required.");
       }
@@ -779,6 +914,9 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       });
       await fenceAgentGrant(grant);
       if(grant)await logActivity(db,{companyId:grant.companyId,actorType:"user",actorId:userId,action:"mcp.connection_revoked",entityType:"mcp_connection",entityId:grant.id,details:{clientId:grant.clientId}});
+    },
+    resolveBrokerInstanceId(): Promise<string | null> {
+      return resolveMcpBrokerInstanceId(db);
     },
   };
 }

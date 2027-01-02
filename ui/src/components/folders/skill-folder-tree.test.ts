@@ -111,7 +111,7 @@ describe("skillFolderDisplayPath", () => {
 describe("skillFolderPathDisplayFallback", () => {
   it("humanizes cold detail paths before folder metadata loads", () => {
     expect(skillFolderPathDisplayFallback("engineering/code-review")).toBe("Organization / Engineering / Code Review");
-    expect(skillFolderPathDisplayFallback("my/local-board/drafts")).toBe("My Skills / Local Board / Drafts");
+    expect(skillFolderPathDisplayFallback("my/local-board/drafts")).toBe("My Skills / Local user / Drafts");
     expect(skillFolderPathDisplayFallback("bundled/review-pr")).toBe("Bundled / Review Pr");
     expect(skillFolderPathDisplayFallback(null)).toBeNull();
   });

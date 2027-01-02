@@ -1,14 +1,16 @@
 import { AgentIdentity } from "@/components/AgentIdentity";
 import { memo, useMemo } from "react";
 import { Link } from "@/lib/router";
-import { useQueries, useQuery } from "@tanstack/react-query";
-import type { Issue } from "@paperclipai/shared";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { ISSUE_SUMMARIES_MAX_IDS, type Issue, type IssueSummary } from "@paperclipai/shared";
 import { heartbeatsApi, type LiveRunForIssue } from "../api/heartbeats";
 import type { TranscriptEntry } from "../adapters";
 import { issuesApi } from "../api/issues";
+import { collectCachedIssuesById } from "../lib/cached-issues";
 import { queryKeys } from "../lib/queryKeys";
 import { cn, relativeTime } from "../lib/utils";
 import { Clock3 } from "lucide-react";
+import { Skeleton } from "@/components/ui/skeleton";
 import { StatusGlyph } from "./StatusGlyph";
 import { RunChatSurface } from "./RunChatSurface";
 import { useLiveRunTranscripts } from "./transcript/useLiveRunTranscripts";
@@ -21,6 +23,9 @@ const DASHBOARD_LOG_READ_LIMIT_BYTES = 64_000;
 const DASHBOARD_MAX_CHUNKS_PER_RUN = 40;
 const EMPTY_TRANSCRIPT: TranscriptEntry[] = [];
 const EMPTY_RUNS: LiveRunForIssue[] = [];
+const EMPTY_ISSUE_SUMMARIES: IssueSummary[] = [];
+
+export type RunCardIssue = Pick<Issue, "id" | "identifier" | "title" | "status" | "externalConversationState">;
 
 const runStatusLabels: Record<string, string> = {
   running: "Running",
@@ -31,6 +36,27 @@ const runStatusLabels: Record<string, string> = {
   cancelled: "Cancelled",
   interrupted: "Interrupted",
 };
+
+export { collectCachedIssuesById };
+
+async function fetchIssueSummariesInChunks(
+  companyId: string,
+  sortedIds: readonly string[],
+  signal?: AbortSignal,
+): Promise<IssueSummary[]> {
+  if (sortedIds.length === 0) return [];
+  if (sortedIds.length <= ISSUE_SUMMARIES_MAX_IDS) {
+    return issuesApi.summaries(companyId, sortedIds, { signal });
+  }
+  const chunks: string[][] = [];
+  for (let index = 0; index < sortedIds.length; index += ISSUE_SUMMARIES_MAX_IDS) {
+    chunks.push(sortedIds.slice(index, index + ISSUE_SUMMARIES_MAX_IDS));
+  }
+  const pages = await Promise.all(
+    chunks.map((chunk) => issuesApi.summaries(companyId, chunk, { signal })),
+  );
+  return pages.flat();
+}
 
 interface ActiveAgentsPanelProps {
   companyId: string;
@@ -61,27 +87,39 @@ export function ActiveAgentsPanel({
   showTranscripts = false,
   dedupeLinkedTasks = false,
 }: ActiveAgentsPanelProps) {
+  const queryClient = useQueryClient();
   const effectiveFetchLimit = fetchLimit;
-  const liveRunsQueryKey = [...queryKeys.liveRuns(companyId), queryScope, { minRunCount, fetchLimit: effectiveFetchLimit, dedupeLinkedTasks }] as const;
+  const active = Boolean(companyId);
+  const liveRunsQueryKey = [
+    ...queryKeys.liveRuns(companyId),
+    queryScope,
+    { minRunCount, fetchLimit: effectiveFetchLimit, dedupeLinkedTasks },
+  ] as const;
   const sharedLiveRuns = useSharedPollingQuery({
-    companyId,
+    companyId: active ? companyId : null,
     resourceKey: `live-runs:${queryScope}:${minRunCount}:${effectiveFetchLimit ?? "default"}:${dedupeLinkedTasks}`,
     queryKey: liveRunsQueryKey,
-    enabled: !!companyId,
+    enabled: active,
     leaderOnly: true,
   });
-  const { data: liveRuns, dataUpdatedAt: liveRunsUpdatedAt } = useQuery({
+  const {
+    data: liveRuns,
+    dataUpdatedAt: liveRunsUpdatedAt,
+    isLoading: isLiveRunsLoading,
+  } = useQuery({
     queryKey: liveRunsQueryKey,
-    queryFn: () => heartbeatsApi.liveRunsForCompany(companyId, {
-      minCount: minRunCount,
-      limit: effectiveFetchLimit,
-      distinctTasks: dedupeLinkedTasks,
-    }),
-    enabled: sharedLiveRuns.enabled,
+    queryFn: () =>
+      heartbeatsApi.liveRunsForCompany(companyId, {
+        minCount: minRunCount,
+        limit: effectiveFetchLimit,
+        distinctTasks: dedupeLinkedTasks,
+      }),
+    enabled: active && sharedLiveRuns.enabled,
+    staleTime: 5_000,
   });
   usePublishSharedQueryData(sharedLiveRuns, liveRuns, liveRunsUpdatedAt);
 
-  const runs = liveRuns ?? [];
+  const runs = liveRuns ?? EMPTY_RUNS;
   const cardRuns = useMemo(() => {
     if (!dedupeLinkedTasks) return runs;
 
@@ -97,27 +135,54 @@ export function ActiveAgentsPanel({
   }, [dedupeLinkedTasks, runs]);
   const visibleRuns = useMemo(() => cardRuns.slice(0, cardLimit), [cardLimit, cardRuns]);
   const hiddenRunCount = Math.max(0, cardRuns.length - visibleRuns.length);
-  const visibleIssueIds = useMemo(
-    () => [...new Set(visibleRuns.map((run) => run.issueId).filter((issueId): issueId is string => Boolean(issueId)))],
-    [visibleRuns],
+  const visibleIssueIdsKey = useMemo(() => {
+    const ids = new Set<string>();
+    for (const run of visibleRuns) {
+      if (run.issueId) ids.add(run.issueId);
+    }
+    return [...ids].sort().join(",");
+  }, [visibleRuns]);
+  const sortedVisibleIssueIds = useMemo(
+    () => (visibleIssueIdsKey ? visibleIssueIdsKey.split(",") : []),
+    [visibleIssueIdsKey],
   );
 
-  const issueQueries = useQueries({
-    queries: visibleIssueIds.map((issueId) => ({
-      queryKey: queryKeys.issues.detail(issueId),
-      queryFn: () => issuesApi.get(issueId),
-      staleTime: 30_000,
-    })),
+  // Observe auth.session passively so standalone tests/stories without an auth
+  // provider still run while authenticated views scope cache keys by userId.
+  const { data: session } = useQuery<{ user?: { id?: string | null } } | null>({
+    queryKey: queryKeys.auth.session,
+    queryFn: async () => null,
+    enabled: false,
   });
+  const sessionState = queryClient.getQueryState(queryKeys.auth.session);
+  const sessionInitialFetchInFlight =
+    sessionState?.status === "pending" && sessionState.fetchStatus === "fetching";
+  const accountUserId = session?.user?.id ?? null;
+
+  const issueSummariesQuery = useQuery({
+    queryKey: queryKeys.issues.summaryBatch(companyId, accountUserId, sortedVisibleIssueIds),
+    queryFn: ({ signal }) => fetchIssueSummariesInChunks(companyId, sortedVisibleIssueIds, signal),
+    enabled: active && !sessionInitialFetchInFlight && sortedVisibleIssueIds.length > 0,
+    staleTime: 30_000,
+  });
+  const freshSummaries = issueSummariesQuery.data ?? EMPTY_ISSUE_SUMMARIES;
+  const hasAuthoritativeSummaries =
+    issueSummariesQuery.isSuccess && !issueSummariesQuery.isPlaceholderData;
+  const issueSummariesSettled = issueSummariesQuery.isError || hasAuthoritativeSummaries;
 
   const issueById = useMemo(() => {
-    const map = new Map<string, Issue>();
-    for (const query of issueQueries) {
-      const issue = query.data;
-      if (issue) map.set(issue.id, issue);
+    if (hasAuthoritativeSummaries) {
+      const freshById = new Map<string, RunCardIssue>();
+      for (const summary of freshSummaries) {
+        freshById.set(summary.id, summary);
+      }
+      return freshById;
     }
-    return map;
-  }, [issueQueries]);
+    if (issueSummariesSettled) {
+      return new Map<string, RunCardIssue>();
+    }
+    return collectCachedIssuesById(queryClient, companyId, sortedVisibleIssueIds);
+  }, [companyId, freshSummaries, hasAuthoritativeSummaries, issueSummariesSettled, queryClient, sortedVisibleIssueIds]);
 
   const { transcriptByRun, hasOutputForRun } = useLiveRunTranscripts({
     runs: showTranscripts ? visibleRuns : EMPTY_RUNS,
@@ -133,25 +198,65 @@ export function ActiveAgentsPanel({
       <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-muted-foreground">
         {title}
       </h3>
-      {runs.length === 0 ? (
-        <div className="rounded-xl border border-border p-4">
+      {liveRuns === undefined && isLiveRunsLoading ? (
+        <>
+          <div
+            data-testid="active-agents-loading-skeleton"
+            className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}
+          >
+            {Array.from({ length: Math.min(cardLimit, MIN_DASHBOARD_RUNS) }).map((_, index) => (
+              <div
+                key={index}
+                className={cn(
+                  "dashboard-agent-card min-w-0 flex-col overflow-hidden rounded-xl border border-border bg-background/70",
+                  index === 0 ? "flex" : index === 1 ? "hidden sm:flex" : "hidden xl:flex",
+                  showTranscripts && "h-(--sz-320px)",
+                  cardClassName,
+                )}
+              >
+                <div className="flex shrink-0 flex-col gap-3 p-3">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <Skeleton className="h-5 w-5 shrink-0 rounded-full" />
+                    <Skeleton className="h-4 w-24" />
+                  </div>
+                  <div className="rounded-lg border border-border/60 bg-background/60 px-2.5 py-2">
+                    <Skeleton className="h-5 w-full" />
+                  </div>
+                  <div className="flex justify-end">
+                    <Skeleton className="h-4 w-24" />
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+          {showMoreLink && (
+            <div className="mt-3 flex justify-end" aria-hidden="true">
+              <Skeleton className="h-4 w-20" />
+            </div>
+          )}
+        </>
+      ) : runs.length === 0 ? (
+        <div className="flex min-h-36 items-center rounded-xl border border-border p-4">
           <p className="text-sm text-muted-foreground">{emptyMessage}</p>
         </div>
       ) : (
         <div className={cn("grid grid-cols-1 items-start gap-2 sm:grid-cols-2 sm:gap-4 xl:grid-cols-4", gridClassName)}>
-          {visibleRuns.map((run) => (
-            <AgentRunCard
-              key={run.id}
-              companyId={companyId}
-              run={run}
-              issue={run.issueId ? issueById.get(run.issueId) : undefined}
-              transcript={transcriptByRun.get(run.id) ?? EMPTY_TRANSCRIPT}
-              hasOutput={hasOutputForRun(run.id)}
-              showTranscript={showTranscripts}
-              issueLoadFailed={issueQueries.some((query, index) => visibleIssueIds[index] === run.issueId && query.isError)}
-              className={cardClassName}
-            />
-          ))}
+          {visibleRuns.map((run) => {
+            const issue = run.issueId ? issueById.get(run.issueId) : undefined;
+            return (
+              <AgentRunCard
+                key={run.id}
+                companyId={companyId}
+                run={run}
+                issue={issue}
+                transcript={transcriptByRun.get(run.id) ?? EMPTY_TRANSCRIPT}
+                hasOutput={hasOutputForRun(run.id)}
+                showTranscript={showTranscripts}
+                issueLoadFailed={Boolean(run.issueId && !issue && issueSummariesSettled)}
+                className={cardClassName}
+              />
+            );
+          })}
         </div>
       )}
       {showMoreLink && runs.length > 0 && (

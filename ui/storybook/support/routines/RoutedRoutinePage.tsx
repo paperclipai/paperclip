@@ -7,6 +7,7 @@ import { PluginLauncherProvider } from "@/plugins/launchers";
 import { createIssue, storybookIssues } from "../../fixtures/paperclipData";
 import { composerSkills } from "../composerSkills";
 import type { FixtureRoute } from "../capability-gaps/api";
+import { STORYBOOK_ROUTINE_MODELS } from "./RoutinePagePreview";
 import {
   DEMO_WEBHOOK_KEY,
   ROUTINE_ID,
@@ -67,6 +68,11 @@ export function routedRoutineFixtureRoutes(scenario: RoutineScenarioKey): Fixtur
 
   return [
     { path: api(`/routines/${ROUTINE_ID}`), method: "GET", read: () => current() },
+    {
+      path: new RegExp(`^/api/companies/${COMPANY_ID}/adapters/[^/]+/models`),
+      method: "GET",
+      read: () => STORYBOOK_ROUTINE_MODELS,
+    },
     {
       path: api(`/routines/${ROUTINE_ID}`),
       method: "PATCH",

@@ -4,11 +4,11 @@ navigation: {"section":"Tasks and conversations","sectionOrder":20,"order":40}
 
 # Agent conversations and project handoff
 
-A person can hold a persistent conversation with an agent, return to its history, and hand useful work into a project or task. The gated conference-room chat is a separate conversation surface.
+A person can hold a persistent conversation with an agent, return to its history, and hand useful work into a project or task. The chat stays free while the work runs in tasks: it reports what finished, failed or needs the person.
 
 Feature ID: `agent-chat`.
 
-Implementation: [agent chat](../../ui/src/pages/AgentChat.tsx), [chat landing](../../ui/src/pages/AgentChats.tsx), [conference room](../../ui/src/pages/BoardChat.tsx).
+Implementation: [agent chat](../../ui/src/pages/AgentChat.tsx), [chat landing](../../ui/src/pages/AgentChats.tsx).
 
 Agent access: [companion](../agent-access-map/agent-chat.md).
 
@@ -17,7 +17,6 @@ Agent access: [companion](../agent-access-map/agent-chat.md).
 - `discovery`: `agent-chat/discovery` — find an agent and reopen an accessible recent conversation.
 - `history`: `agent-chat/history` — send messages, inspect replies/files, and return to the same conversation.
 - `handoff`: `agent-chat/handoff` — create or identify a project/task from chat and follow the resulting work.
-- `conference-room`: `agent-chat/conference-room` — use the separately gated board chat without assuming parity with agent chat.
 
 ## How to get to it (user POV)
 
@@ -41,9 +40,11 @@ Coordinator answer receipts from this conversation jump to the answer bubble wit
 
 Ask for project work in Agent Chat and follow its created project/task links. New tasks and accepted task suggestions default to the agent in that conversation. An explicitly requested agent or person takes precedence; no best-fit agent routing is inferred. Ordinary task creation outside chat keeps its existing assignment behavior.
 
-### `conference-room`
+### Replies, reactions and updates
 
-Open `/board-chat` only when its conference-room gate is enabled.
+Hover a saved message, or focus it, to reply to it or react to it. A reply quotes the message it answers and jumps to it on click. The chat's Tasks panel groups its tasks by what they need, and its updates menu sets whether the chat reports every result or only what needs the person. The agent can save the same setting when the person says it in a message.
+
+Old `/board-chat` links open Chat.
 
 ## Driving it with Playwright and the Paperclip CLI
 
@@ -109,32 +110,11 @@ Approval of artifact quality alone must not publish it or complete the task.
 
 Coordinator task clarification: create a task with only a description. When material context is missing, native task guidance asks one focused canonical question inside that task. Its actionable form is also projected into Inbox and the originating standing chat; direct user-created tasks appear in the assigned agent’s standing chat. Answer on either surface and verify the pending card/count clear and a compact recorded answer replaces it in chat. This projection is event-refreshed and does not wake another agent merely to repeat the question. Current direct-task questions survive a chat reset; their answered receipts start at the current chat boundary. The task brief remains editable context, not another stored question. Model choice and actual resumed execution still require live verification.
 
-### `conference-room`
-
-Automated: [board chat gate](../../server/src/__tests__/board-chat-route-feature-flag.test.ts) proves route gating, not a live conversation.
-
-Preconditions for this entry point: `local_trusted` mode and an installed,
-authenticated `claude` CLI, in addition to the Conference Room flag. These are
-separate from Agent Chat's configured-agent prerequisites.
-
-Manual: Check disabled access first, enable in the disposable instance, then send and reload a conversation. Inspect the actual responding agent and persisted history; report this result separately from Agent Chat.
-
 ## Gotchas
 
 - Idle chat is not failed execution.
 - See [steering](./steering.md) for in-flight messages and [questions](./questions-and-approvals.md) for interactions.
 - An API tool test does not prove that every harness will choose the same handoff tool.
-
-### Storybook verification
-
-#### `conference-room`
-
-Capability ID: `agent-chat/conference-room`.
-
-Scope: ui
-Storybook: Conference-room flag disabled, empty/history/reply, busy and explicit failure states.
-Production: Exercise separate BoardChat route gate, local-trusted deployment and authenticated Claude CLI; send/reload real conversation with responding agent attribution.
-Sources: Source: [BoardChat.tsx](../../ui/src/pages/BoardChat.tsx), [board-chat.ts](../../server/src/routes/board-chat.ts). Tests: [board-chat-route-feature-flag.test.ts](../../server/src/__tests__/board-chat-route-feature-flag.test.ts)
 
 ### Explicit output quality review (Coordinator functional slice)
 

@@ -5,7 +5,7 @@ import type {
 } from "./ai-connections.js";
 import type { DecisionUsage, DecisionHistoryEntry } from "./decision-models.js";
 
-export const FAST_RESPONSE_DEADLINE_MS = 3_000;
+export const FAST_RESPONSE_DEADLINE_MS = 5_000;
 export const FAST_RESPONSE_MAX_BYTES = 4_096;
 export const FAST_RESPONSE_MAX_CHARACTERS = 320;
 export const FAST_RESPONSE_DEFAULT_MODEL = "openai/gpt-oss-120b";
@@ -21,7 +21,7 @@ export const updateFastResponseSchema = z
   .refine(
     (v) =>
       Boolean(v.connectionId) === Boolean(v.grantId) &&
-      (!v.enabled || Boolean(v.connectionId && v.model)),
+      (!v.enabled || Boolean(v.connectionId && v.model) || (!v.connectionId && !v.grantId && !v.model)),
     {
       message: "Choose a connection and model before enabling fast responses",
     },
@@ -31,6 +31,7 @@ export interface FastResponseSettings extends UpdateFastResponse {
   companyId: string;
   provider: AiProvider | null;
   usingCloudTrialDefault?: boolean;
+  usingPluginDefault?: boolean;
   managedByCloud?: boolean;
 }
 export interface FastResponseSettingsResponse {

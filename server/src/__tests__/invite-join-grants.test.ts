@@ -79,6 +79,7 @@ describe("human invite roles", () => {
       { permissionKey: "tools:manage_runtime", scope: null },
       { permissionKey: "tools:use", scope: null },
       { permissionKey: "tools:admin", scope: null },
+      { permissionKey: "teams:create", scope: null },
       { permissionKey: "commentary:view", scope: null },
     ]);
   });
@@ -96,6 +97,7 @@ describe("human invite roles", () => {
       { permissionKey: "tools:manage_runtime", scope: null },
       { permissionKey: "tools:use", scope: null },
       { permissionKey: "tools:admin", scope: null },
+      { permissionKey: "teams:create", scope: null },
       { permissionKey: "commentary:view", scope: null },
     ]);
   });
@@ -115,6 +117,7 @@ describe("human invite roles", () => {
       { permissionKey: "tools:admin", scope: null },
       { permissionKey: "tools:view_audit", scope: null },
       { permissionKey: "audit:view_agent_actions", scope: null },
+      { permissionKey: "teams:create", scope: null },
       { permissionKey: "commentary:view", scope: null },
     ]);
   });

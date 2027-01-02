@@ -1,8 +1,10 @@
+import { markApiFetchNetworkFailure } from "@/lib/api-fetch-network-failure";
 import { intentionalAbortReason } from "@/lib/intentional-abort";
 import { getPageVisibility, getVisibilityHeaderValue } from "@/lib/page-visibility";
 import { tenantSessionRecovery } from "@/lib/tenant-session-recovery";
 import { ApiError, apiErrorFromResponse } from "./api-error";
-import { errorCopy } from "./errors";
+import { errorCopy, isTransientError } from "./errors";
+import { DEVICE_STORAGE_KEYS } from "@/lib/device-storage";
 export { ApiError, apiErrorFromResponse, type ApiErrorOptions } from "./api-error";
 import { readApiJson } from "./response";
 
@@ -20,7 +22,7 @@ const BASE = "/api";
 // Every same-origin API request made through `apiFetch` (the client, health,
 // session) fails with the chosen shape. Remove the key to end the outage.
 
-export const OUTAGE_SIMULATOR_STORAGE_KEY = "paperclipSimulateOutage";
+export const OUTAGE_SIMULATOR_STORAGE_KEY = DEVICE_STORAGE_KEYS.outageSimulator;
 
 export type SimulatedOutage =
   | { kind: "network"; durationMs: number | null }
@@ -96,7 +98,12 @@ export async function apiFetch(input: string, init?: RequestInit): Promise<Respo
     if (outage.kind === "network") throw new TypeError("Failed to fetch");
     return simulatedOutageResponse(outage);
   }
-  return fetch(input, init);
+  try {
+    return await fetch(input, init);
+  } catch (err) {
+    if (isTransientError(err)) markApiFetchNetworkFailure(err);
+    throw err;
+  }
 }
 
 export interface RequestOptions {
@@ -111,7 +118,13 @@ export interface RequestOptions {
   /** The `fetch` cache mode. Use `"no-store"` for a response that must never
    *  come from the browser's HTTP cache. */
   cache?: RequestCache;
+  isLeavingPage?: boolean;
 }
+
+const MAX_KEEPALIVE_BYTES = 60_000;
+
+const keepalive = (body: string, options?: RequestOptions): RequestInit =>
+  options?.isLeavingPage && new TextEncoder().encode(body).length <= MAX_KEEPALIVE_BYTES ? { keepalive: true } : {};
 
 function abortError(): DOMException {
   return new DOMException("The operation was aborted.", "AbortError");
@@ -290,8 +303,10 @@ export const api = {
       // the boundary. Extra headers (e.g. an async opt-in) may still ride along.
       ...(options?.headers ? { headers: options.headers } : {}),
     }),
-  put: <T>(path: string, body: unknown, options?: RequestOptions) =>
-    request<T>(path, { method: "PUT", body: JSON.stringify(body), signal: options?.signal }),
+  put: <T>(path: string, data: unknown, options?: RequestOptions) => {
+    const body = JSON.stringify(data);
+    return request<T>(path, { method: "PUT", body, signal: options?.signal, ...keepalive(body, options) });
+  },
   /** Raw binary upload (e.g. one chunked import-transfer part); the body travels as-is. */
   putRaw: <T>(path: string, body: Blob, options?: RequestOptions) =>
     request<T>(path, {

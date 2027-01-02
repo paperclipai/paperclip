@@ -49,6 +49,8 @@ export interface Responsibility {
   companyId: string;
   /** Auth user id of the person who owns it. Always a person. */
   ownerUserId: string;
+  /** Optional owning team for team-scoped visibility and delegation. */
+  ownerTeamId?: string | null;
   /** The area it is filed under, or null. */
   areaId: string | null;
   title: string;

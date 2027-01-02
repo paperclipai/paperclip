@@ -85,6 +85,7 @@ vi.mock("@/plugins/slots", () => ({
   usePluginSlots: mockUsePluginSlots,
 }));
 vi.mock("@/plugins/launchers", () => ({ PluginLauncherOutlet: () => null }));
+vi.mock("./project-detail/ProjectPageHeader", () => ({ useProjectPageHeader: vi.fn() }));
 vi.mock("../components/ProjectProperties", () => ({
   ProjectProperties: ({ onFieldUpdate, onDelete }: { onFieldUpdate: (field: string, data: Record<string, unknown>) => void; onDelete: (deleteFiles: boolean) => void }) => <div data-testid="project-properties"><input aria-label="Unsaved project field" /><button onClick={() => onFieldUpdate("visibility", { visibility: "open" })}>Open project through autosave</button><button onClick={() => onDelete(false)}>Delete project</button></div>,
 }));

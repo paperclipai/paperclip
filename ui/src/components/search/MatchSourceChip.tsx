@@ -1,8 +1,15 @@
+import { brandChipBadge } from "@/lib/status-colors";
+import { uiRefresh } from "@/lib/ui-refresh";
 import { cn } from "@/lib/utils";
 
 export type MatchSourceChipKind = "title" | "identifier" | "comment" | "document";
 
-const chipStyles: Record<MatchSourceChipKind, string> = {
+const chipStyles: Record<MatchSourceChipKind, string> = uiRefresh ? {
+  title: brandChipBadge.blue,
+  identifier: brandChipBadge.gray,
+  comment: brandChipBadge.green,
+  document: brandChipBadge.violet,
+} : {
   title:
     "bg-(--chip-match-title-bg) text-(--chip-match-title-fg) border-(--chip-match-title-border)",
   identifier:
@@ -42,7 +49,7 @@ export function MatchSourceChip({ kind, count, label, className }: MatchSourceCh
       data-kind={kind}
     >
       {text}
-      {showCount ? <span className="opacity-80">×{count}</span> : null}
+      {showCount ? <span className={uiRefresh ? undefined : "opacity-80"}>×{count}</span> : null}
     </span>
   );
 }

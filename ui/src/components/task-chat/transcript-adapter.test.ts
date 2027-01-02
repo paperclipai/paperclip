@@ -20,8 +20,10 @@ import {
   paperclipRunnerHistoryItems,
   paperclipRunnerTimelineItems,
   prependIssueBrief,
+  settledCompactionMarkers,
   settledRunChildren,
   splitTranscriptAtAnchors,
+  steeredTimelineMs,
   toolDisplayName,
   transcriptToTaskChatItems,
   runtimeRequestSegmentContext,
@@ -51,6 +53,7 @@ describe("runtime requests across steering sections", () => {
     const tail = reconcileSegmentRuntimeRequests(transcriptToTaskChatItems([newer], options), [newer], context, true);
     expect(tail.map(item => item.id)).toEqual(["run-steering:runtime-request:older-permission", "run-steering:runtime-request:newer-permission"]);
     expect(latestPendingRuntimeRequest(tail)?.requestId).toBe("newer-permission");
+    expect(tail.map(item => "carried" in item && item.carried === true)).toEqual([true, false]);
   });
 
   it.each(["pending", "resolved", "cancelled"] as const)("keeps one %s permission under whole-run authority", status => {
@@ -286,6 +289,17 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     expect(
       omitProgressRepeatedByResponseAcrossSegments([[work, answer]], "Two items need you: COM-2 and COM-1.\n\nAnswered above."),
     ).toEqual([[work]]);
+    expect(
+      omitProgressRepeatedByResponseAcrossSegments(
+        [[progress("start", "Bravo begins")], [progress("one", "Bravo step 1\n\n5 × 9 = 45."), progress("two", "Bravo step 2")]],
+        "Bravo begins\n\nBravo step 1\n5 × 9 = 45.\nBravo step 2\n\nBoth commands finished.",
+      ),
+    ).toEqual([[], []]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[progress("one", "First line\n\nSecond line")]], "First line\nSecond line")).toEqual([[]]);
+    const code = [[progress("code", "if ready:\n    start()\nstop()")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(code, "if ready:\n    start()\n    stop()\n\nI fixed the nesting.")).toBe(code);
+    const start = [[progress("start", "Bravo")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(start, "Bravo begins\nBravo ends")).toBe(start);
     // A long unrelated history is not hidden.
     const history = [Array.from({ length: 500 }, (_, index) => progress(`p${index}`, `Step ${index} of a long run.`))];
     expect(omitProgressRepeatedByResponseAcrossSegments(history, "Short reply.")).toBe(history);
@@ -293,6 +307,19 @@ describe("omitProgressRepeatedByResponseAcrossSegments", () => {
     expect(
       omitProgressRepeatedByResponseAcrossSegments(segments, "Something else.\n\nTwo items need you: COM-2 and COM-1."),
     ).toBe(segments);
+  });
+
+  it("lets the response own its progress messages when another message came between them", () => {
+    const answer = progress("a", "The build passed.");
+    const aside = progress("b", "Filing the report.");
+    const coda = progress("c", "Nothing else is open.");
+    const reply = "The build passed.\n\nNothing else is open.";
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside, coda]], reply)).toEqual([[aside]]);
+    expect(omitProgressRepeatedByResponseAcrossSegments([[answer, aside]], reply)).toEqual([[aside]]);
+    const partial = [[progress("x", "Something else."), aside, coda]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(partial, reply)).toBe(partial);
+    const steered = [[answer], [aside, progress("d", "Still working.")]];
+    expect(omitProgressRepeatedByResponseAcrossSegments(steered, reply)).toBe(steered);
   });
 
   it("preserves segment identity when there is no durable-response match", () => {
@@ -344,6 +371,40 @@ describe("splitTranscriptAtAnchors", () => {
         ),
       ),
     ).toEqual([["before"], ["first boundary", "between"], ["second boundary"]]);
+  });
+});
+
+describe("steeredTimelineMs", () => {
+  const at = (second: number) => `2026-08-25T18:00:0${second}.000Z`;
+  const split = (entries: TranscriptEntry[], running: boolean) => splitTranscriptAtAnchors(entries, Date.parse(at(0)),
+    [Date.parse(at(4))], steeredTimelineMs(entries, running)).map(segment => segment.entries.map(entry => entry.kind));
+  const call = { kind: "tool_call", ts: at(2), name: "Bash", input: { command: "sleep 25" }, toolUseId: "tool-1" } as TranscriptEntry;
+  const result = (second: number) => ({ kind: "tool_result", ts: at(second), toolUseId: "tool-1", content: "done", isError: false }) as TranscriptEntry;
+  const partial = { ...result(3), delta: true } as TranscriptEntry;
+
+  it("keeps a running tool in the live work after a steered message", () => {
+    expect(split([call, partial], true)).toEqual([[], ["tool_call", "tool_result"]]);
+    expect(split([call, partial, result(6)], true)).toEqual([[], ["tool_call", "tool_result", "tool_result"]]);
+    expect(split([call, result(6)], false)).toEqual([[], ["tool_call", "tool_result"]]);
+  });
+
+  it("moves an edit's patch with its tool", () => {
+    const patch = { kind: "diff", ts: at(2), changeType: "add", text: "+line", toolUseId: "tool-1" } as TranscriptEntry;
+    expect(split([call, patch], true)).toEqual([[], ["tool_call", "diff"]]);
+    expect(split([call, patch, result(6)], false)).toEqual([[], ["tool_call", "diff", "tool_result"]]);
+    expect(split([call, patch, result(3)], true)).toEqual([["tool_call", "diff", "tool_result"], []]);
+  });
+
+  it("keeps a message whole where the agent began to write it", () => {
+    const text = (second: number, itemId: string) => ({ kind: "assistant", ts: at(second), text: `${itemId}${second}`, delta: true, channel: "unknown", itemId }) as TranscriptEntry;
+    expect(split([text(2, "story"), text(6, "story"), text(7, "reply")], true)).toEqual([["assistant", "assistant"], ["assistant"]]);
+    const saved = { kind: "assistant", ts: at(6), startedTs: at(2), text: "story", channel: "progress", itemId: "story" } as TranscriptEntry;
+    expect(split([saved, text(7, "reply")], false)).toEqual([["assistant"], ["assistant"]]);
+  });
+
+  it("leaves a finished or cut off tool where it ran", () => {
+    expect(split([call, result(3)], true)).toEqual([["tool_call", "tool_result"], []]);
+    expect(split([call], false)).toEqual([["tool_call"], []]);
   });
 });
 
@@ -3308,5 +3369,101 @@ describe("edit diff review fixes", () => {
     if (card?.kind !== "protocol" || card.surface !== "workspace_change") throw new Error("expected changes");
     expect(card.files.map((file) => file.path)).toEqual(["big.js"]);
     expect(card.files[0]).toMatchObject({ additions: 900, deletions: 40, diffTruncated: true });
+  });
+});
+
+describe("consecutive context compaction dividers", () => {
+  const compactionEntry = (
+    id: string,
+    ts: string,
+    tokens: { preTokens?: number | null; postTokens?: number | null } = {},
+  ): TranscriptEntry => ({
+    kind: "provider_activity",
+    ts,
+    family: "context",
+    eventType: "context.compacted",
+    status: "completed",
+    title: "Context compacted",
+    summary: "Context compacted",
+    payload: {
+      schema: "paperclip.context.compacted.v1",
+      compactionId: id,
+      reason: "provider",
+      preTokens: tokens.preTokens ?? null,
+      postTokens: tokens.postTokens ?? null,
+      sameSession: true,
+    },
+  });
+
+  it("collapses consecutive compaction dividers in a live turn into one counted divider", () => {
+    const parsed = transcriptToTaskChatItems(
+      [
+        compactionEntry("c1", "2026-04-12T14:28:00.000Z", { preTokens: 96_000, postTokens: 57_000 }),
+        compactionEntry("c2", "2026-04-12T14:30:00.000Z", { preTokens: 98_500, postTokens: 59_600 }),
+        compactionEntry("c3", "2026-04-12T14:33:00.000Z", { preTokens: 99_000, postTokens: 60_600 }),
+        { kind: "tool_call", ts: "2026-04-12T14:34:00.000Z", name: "Bash", toolUseId: "t1", input: { command: "ls" } },
+        { kind: "tool_result", ts: "2026-04-12T14:34:01.000Z", toolUseId: "t1", content: "ok", isError: false },
+        compactionEntry("c4", "2026-04-12T14:36:00.000Z", { preTokens: 100_000, postTokens: 61_000 }),
+      ],
+      { runId: "run-compact", running: true },
+    );
+    const rows = buildTurnTimelineRows(parsed, true);
+    const markers = rows.filter((row) => row.kind === "marker" && row.variant === "context_compacted");
+    expect(markers).toHaveLength(2);
+    expect(markers[0]).toMatchObject({
+      label: "Context compacted (3×)",
+      detail: "99k → 61k tokens",
+      createdAtIso: "2026-04-12T14:33:00.000Z",
+    });
+    expect(markers[1]).toMatchObject({
+      label: "Context compacted",
+      detail: "100k → 61k tokens",
+      createdAtIso: "2026-04-12T14:36:00.000Z",
+    });
+  });
+
+  it("collapses adjacent settled compaction dividers in assembleThreadItems while preserving boundaries across steering messages", () => {
+    const markers = settledCompactionMarkers(
+      [
+        compactionEntry("c1", "2026-04-12T14:28:00.000Z", { preTokens: 96_000, postTokens: 57_000 }),
+        compactionEntry("c2", "2026-04-12T14:30:00.000Z", { preTokens: 98_000, postTokens: 58_000 }),
+        compactionEntry("c3", "2026-04-12T14:35:00.000Z", { preTokens: 99_000, postTokens: 60_000 }),
+      ],
+      "run-settled",
+    );
+    expect(markers).toHaveLength(3);
+    const backbone: ThreadBackboneEntry[] = [
+      { id: markers[0]!.id, ms: Date.parse(markers[0]!.createdAtIso!), item: markers[0]! },
+      { id: markers[1]!.id, ms: Date.parse(markers[1]!.createdAtIso!), item: markers[1]! },
+      {
+        id: "steer-1",
+        ms: Date.parse("2026-04-12T14:32:00.000Z"),
+        item: {
+          id: "steer-1",
+          kind: "message",
+          author: "human",
+          text: "Try another angle",
+          createdAtIso: "2026-04-12T14:32:00.000Z",
+        },
+      },
+      { id: markers[2]!.id, ms: Date.parse(markers[2]!.createdAtIso!), item: markers[2]! },
+    ];
+    const assembled = assembleThreadItems(backbone, new Map(), []);
+    expect(assembled).toHaveLength(3);
+    expect(assembled[0]).toMatchObject({
+      kind: "marker",
+      variant: "context_compacted",
+      label: "Context compacted (2×)",
+      detail: "98k → 58k tokens",
+      createdAtIso: "2026-04-12T14:30:00.000Z",
+    });
+    expect(assembled[1]).toMatchObject({ kind: "message", id: "steer-1" });
+    expect(assembled[2]).toMatchObject({
+      kind: "marker",
+      variant: "context_compacted",
+      label: "Context compacted",
+      detail: "99k → 60k tokens",
+      createdAtIso: "2026-04-12T14:35:00.000Z",
+    });
   });
 });

@@ -4,69 +4,52 @@ import {
   type InstanceExperimentalSettings,
   type NativeConnectorYieldOverride,
 } from "@paperclipai/shared";
-import { logger } from "../middleware/logger.js";
-import { isCloudManagedInstance, type CloudInstanceEnv } from "./cloud-instance.js";
+import {
+  deriveLegacyCloudHostHealthContracts,
+  getCloudStackContext,
+  type CloudInstanceEnv,
+} from "./cloud-instance.js";
+import {
+  NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY,
+  resolveHostHealthContracts,
+} from "./host-health-config.js";
 
-export const NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY = "PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES";
-const CONNECTOR_SLUG_PATTERN = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
-const MAX_OVERRIDE_ENTRIES = 128;
-const MAX_OVERRIDE_BYTES = 16_384;
-
-let overridesCache:
-  | { raw: string | undefined; overrides: Record<string, NativeConnectorYieldOverride> | undefined }
-  | undefined;
+export { NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY };
 
 /**
- * Parses deployment-owned per-connector overrides for Cloud aggregator yielding.
+ * Resolves deployment-owned per-connector overrides for aggregator yielding from
+ * `PAPERCLIP_HOST_HEALTH_CONFIG.connectorPolicy.yieldOverrides` layered over
+ * `PAPERCLIP_NATIVE_CONNECTOR_YIELD_OVERRIDES`.
  * Unset leaves connector defaults intact; invalid values log a warning (omitting
  * the raw value) and fall back to defaults.
  */
 export function getNativeConnectorYieldOverrides(
   env: CloudInstanceEnv = process.env,
 ): Record<string, NativeConnectorYieldOverride> | undefined {
-  const raw = env[NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY];
-  if (overridesCache && overridesCache.raw === raw) return overridesCache.overrides;
-  let overrides: Record<string, NativeConnectorYieldOverride> | undefined;
-  if (raw !== undefined && raw.trim() !== "") {
-    let parsed: unknown;
-    try {
-      parsed = raw.length <= MAX_OVERRIDE_BYTES ? JSON.parse(raw) : null;
-    } catch {
-      parsed = null;
-    }
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-      logger.warn(`${NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY} is invalid; using connector defaults`);
-    } else {
-      const entries = Object.entries(parsed as Record<string, unknown>);
-      if (
-        entries.length > MAX_OVERRIDE_ENTRIES
-        || entries.some(([slug, policy]) =>
-          !CONNECTOR_SLUG_PATTERN.test(slug) || (policy !== "native" && policy !== "yield"))
-      ) {
-        logger.warn(`${NATIVE_CONNECTOR_YIELD_OVERRIDES_ENV_KEY} is invalid; using connector defaults`);
-      } else {
-        overrides = Object.fromEntries(entries) as Record<string, NativeConnectorYieldOverride>;
-      }
-    }
-  }
-  overridesCache = { raw, overrides };
-  return overrides;
+  const context = getCloudStackContext(env);
+  return resolveHostHealthContracts(env, {
+    legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
+  }).connectorPolicy?.yieldOverrides;
 }
 
 /**
  * Decides, per discovery request, whether a native connector should yield new
- * setup to MCP aggregators: on Paperclip Cloud, respecting deployment overrides
- * first, then connector `preferNativeSetup` metadata, and otherwise yielding
- * when every setup path needs a customer-created OAuth app. This is the same
- * rule the Connectors catalog uses; it is synchronous and never contacts the
- * Cloud broker.
+ * setup to MCP aggregators using the exact same resolved `connectorPolicy` that
+ * `GET /api/health` advertises to the Connectors catalog: respecting
+ * `yieldCustomerOAuthToAggregators`, then deployment overrides, then connector
+ * `preferNativeSetup` metadata, and otherwise yielding when every setup path
+ * needs a customer-created OAuth app. Synchronous and never contacts the broker.
  */
 export function createNativeConnectorYield(
   settings: Partial<InstanceExperimentalSettings>,
   env: CloudInstanceEnv = process.env,
 ) {
-  const cloudManaged = isCloudManagedInstance(env);
-  const overrides = cloudManaged ? getNativeConnectorYieldOverrides(env) : undefined;
+  const context = getCloudStackContext(env);
+  const { connectorPolicy } = resolveHostHealthContracts(env, {
+    legacyFallback: context ? deriveLegacyCloudHostHealthContracts(context) : undefined,
+  });
+  const yieldEnabled = connectorPolicy?.yieldCustomerOAuthToAggregators === true;
+  const overrides = yieldEnabled ? connectorPolicy?.yieldOverrides : undefined;
   return (app: AppDefinition): boolean =>
-    cloudManaged && nativeConnectorYieldsToAggregators(app, settings, { overrides });
+    yieldEnabled && nativeConnectorYieldsToAggregators(app, settings, { overrides });
 }

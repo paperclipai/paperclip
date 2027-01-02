@@ -41,9 +41,8 @@ function retentionReads(insideTransaction: () => boolean) {
     const statement = new PgDialect().sqlToQuery(query);
     expect(insideTransaction()).toBe(true);
     expect(statement.params).toContain("company-1");
-    expect(statement.params).toContain("issue-1");
-    if (statement.sql.includes("origin_kind")) return [{ id: "issue-1", originKind: null, originId: null }];
-    if (statement.sql.includes("with recursive affected")) return [{ issueId: "issue-1" }];
+    expect(statement.params).toContainEqual(["issue-1"]);
+    if (statement.sql.includes("affected(id) as")) return [{ issueId: "issue-1", isSeed: true, originKind: null, originId: null }];
     throw new Error(`Unexpected work-product fixture query: ${statement.sql}`);
   });
 }
@@ -137,6 +136,29 @@ describe("workProductService", () => {
     });
     expect(refreshed.metadata).toMatchObject({ state: "merged" });
     expect(product.metadata).toEqual(metadata);
+  });
+
+  it("skips GitHub refresh when a pull-request work product is already merged", async () => {
+    const product = createWorkProductRow({
+      companyId: "company-1",
+      url: "https://github.com/paperclipai/paperclip/pull/42",
+      metadata: {
+        repo: "paperclipai/paperclip",
+        number: 42,
+        state: "merged",
+        draft: false,
+      },
+    }) as any;
+    const resolve = vi.fn(async () => ({
+      state: "merged" as const,
+      workProductState: "merged" as const,
+      headRef: null,
+      headSha: null,
+    }));
+
+    const [refreshed] = await refreshPullRequestWorkProductMetadata([product], resolve);
+    expect(resolve).not.toHaveBeenCalled();
+    expect(refreshed).toBe(product);
   });
 
   it("retains the saved PR when the provider cannot access it", async () => {

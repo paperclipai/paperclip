@@ -19,12 +19,14 @@ import { useFlyoutAppearance } from "@/components/ui/flyout-appearance";
 import { ANALYTICS_MASK_CLASS, redactReplaySecrets, workContentClassForCompany } from "@/lib/analytics/privacy";
 import { useOptionalCompany } from "@/context/CompanyContext";
 import { markdownToPlainText } from "@/lib/markdown-plain-text";
+import { PanelRight } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { TASK_PANEL_PEEK_SHORTCUT, takeTaskPanelPeekClick, useTaskPanelPeek } from "@/context/TaskPanelPeekContext";
 
 /* ------------------------------------------------------------------ */
 /*  Single-flight quicklook store                                      */
 /*                                                                     */
 /*  Every issue link renders its own Radix Popover. In a dense list    */
-/*  (e.g. the Conference Room agent feed) independent per-card open     */
 /*  state lets popovers overlap, linger, and stack — two flyouts at    */
 /*  once, sometimes showing the wrong card. This module-level store    */
 /*  enforces exactly one open quicklook across the whole tree: opening  */
@@ -112,10 +114,17 @@ export type IssueQuicklookIssue = Pick<Issue, "id" | "title" | "updatedAt"> & {
 };
 
 const SUMMARY_SOURCE_LIMIT = 2_048;
+const RECORD_ID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+const RECORD_ID_IN_PARENTHESES = new RegExp(`\\s*\\((?:[\\w-]+:?\\s+){0,3}${RECORD_ID}\\)`, "gi");
+const BARE_RECORD_ID = new RegExp(`(?:\\s*[:#])?\\s*(?<![\\w/=-])${RECORD_ID}(?![\\w/-])`, "gi");
+
+function withoutRecordIds(text: string) {
+  return text.replace(RECORD_ID_IN_PARENTHESES, "").replace(BARE_RECORD_ID, "").trim();
+}
 
 function summarizeIssueDescription(description: string | null | undefined) {
   if (!description) return null;
-  const plain = markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT));
+  const plain = withoutRecordIds(markdownToPlainText(description.slice(0, SUMMARY_SOURCE_LIMIT)));
 
   if (!plain) return null;
   const sourceCut = description.length > SUMMARY_SOURCE_LIMIT;
@@ -175,11 +184,17 @@ export function IssueQuicklookCard({
   linkTo,
   linkState,
   compact = false,
+  sidePanelAction,
+  titleOpensInSidePanel = false,
+  onTitleClick,
 }: {
   issue: IssueQuicklookIssue;
   linkTo: RouterDom.To;
   linkState?: unknown;
   compact?: boolean;
+  sidePanelAction?: { shown: boolean; onSelect: () => void };
+  titleOpensInSidePanel?: boolean;
+  onTitleClick?: React.MouseEventHandler<HTMLAnchorElement>;
 }) {
   const appearance = useFlyoutAppearance();
   const selectedCompanyId = useOptionalCompany()?.selectedCompanyId;
@@ -216,9 +231,14 @@ export function IssueQuicklookCard({
 
       <RouterDom.Link
         data-slot="task-preview-title"
+        data-side-panel-click={titleOpensInSidePanel ? "" : undefined}
         to={linkTo}
         state={linkState ?? withIssueDetailHeaderSeed(null, issue)}
-        className="block text-sm font-medium leading-snug hover:underline line-clamp-2"
+        onClick={onTitleClick}
+        className={cn(
+          "block text-sm font-medium leading-snug hover:underline line-clamp-2",
+          workContentClassForCompany(issue.companyId, selectedCompanyId),
+        )}
       >
         {issue.title}
       </RouterDom.Link>
@@ -235,11 +255,33 @@ export function IssueQuicklookCard({
           {description}
         </p>
       ) : null}
+
+      {sidePanelAction ? (
+        <div data-slot="task-preview-actions" className="flex items-center justify-between gap-3 border-t border-border pt-2">
+          <Button type="button" size="xs" variant="outline" onClick={sidePanelAction.onSelect}>
+            <PanelRight aria-hidden />
+            {sidePanelAction.shown ? "Show in side panel" : "Open in side panel"}
+          </Button>
+          <kbd className="font-sans text-xs text-muted-foreground">{TASK_PANEL_PEEK_SHORTCUT}</kbd>
+        </div>
+      ) : null}
     </div>
   );
 }
 
 export { ISSUE_HISTORY_HOVER_PREFETCH_DELAY_MS };
+
+function extractLinkHash(to: RouterDom.To): string | null {
+  if (typeof to === "string") {
+    const hashIndex = to.indexOf("#");
+    if (hashIndex < 0) return null;
+    const hash = to.slice(hashIndex).trim();
+    return hash.length > 1 ? hash : null;
+  }
+  const raw = typeof to.hash === "string" ? to.hash.trim() : "";
+  if (!raw || raw === "#") return null;
+  return raw.startsWith("#") ? raw : `#${raw}`;
+}
 
 export const IssueLinkQuicklook = React.forwardRef<
   HTMLAnchorElement,
@@ -385,6 +427,16 @@ export const IssueLinkQuicklook = React.forwardRef<
   });
 
   const detailPath = createIssueDetailPath(issuePathId);
+  const peek = useTaskPanelPeek();
+  const peekRef = data?.identifier ?? issuePrefetch?.identifier ?? issuePathId;
+  const peekTitle = data?.title ?? issuePrefetch?.title ?? null;
+  const peekHash = extractLinkHash(to);
+  const peekTarget = { taskRef: peekRef, title: peekTitle, ...(peekHash ? { hash: peekHash } : {}) };
+  const peekable = Boolean(peek)
+    && !peek!.currentTaskRefs.includes(issuePathId)
+    && !peek!.currentTaskRefs.includes(peekRef)
+    && !(data && peek!.currentTaskRefs.includes(data.id));
+  const autoOpensInSidePanel = peekable && Boolean(peek?.opensOnClick) && props.target !== "_blank";
   const prefetchHandlers = useIssueNavigationPrefetch(issuePathId, issuePrefetch);
   const link = (
     <RouterDom.Link
@@ -392,6 +444,7 @@ export const IssueLinkQuicklook = React.forwardRef<
       to={to}
       state={prefetchedState}
       className={className}
+      data-side-panel-click={autoOpensInSidePanel ? "" : undefined}
       onMouseEnter={(event) => {
         prefetchHandlers.onMouseEnter(event);
         onMouseEnter?.(event);
@@ -425,6 +478,13 @@ export const IssueLinkQuicklook = React.forwardRef<
       }}
       onClick={(event) => {
         close();
+        if (
+          peekable
+          && props.target !== "_blank"
+          && takeTaskPanelPeekClick(event, peek, peekTarget)
+        ) {
+          return;
+        }
         onClick?.(event);
       }}
       {...props}
@@ -467,7 +527,25 @@ export const IssueLinkQuicklook = React.forwardRef<
         onCloseAutoFocus={(event) => event.preventDefault()}
       >
         {data ? (
-          <IssueQuicklookCard issue={data} linkTo={detailPath} linkState={prefetchedState} compact />
+          <IssueQuicklookCard
+            issue={data}
+            linkTo={detailPath}
+            linkState={prefetchedState}
+            compact
+            titleOpensInSidePanel={peekable && Boolean(peek?.opensOnClick)}
+            onTitleClick={peek && peekable ? (event) => {
+              if (takeTaskPanelPeekClick(event, peek, peekTarget)) {
+                close();
+              }
+            } : undefined}
+            sidePanelAction={peek && peekable && !peek.opensOnClick ? {
+              shown: peek.isOpen(peekRef),
+              onSelect: () => {
+                close();
+                peek.open(peekTarget);
+              },
+            } : undefined}
+          />
         ) : (
           <div className="space-y-2">
             <div className="h-4 w-24 rounded bg-accent/50" />

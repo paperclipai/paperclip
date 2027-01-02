@@ -132,7 +132,7 @@ export function deadlineOwnerWorkReplacement(proof: IdleDeadlineProof | undefine
     const coverage = owner.coverage;
     if (!coverage) continue;
     switch (coverage.kind) {
-      case "status_cards": if (reason === "status_cards") return sql`SELECT 1 WHERE false`; break;
+      case "coordination_deadlines": if (reason === "coordination_deadlines") return sql`SELECT 1 WHERE false`; break;
       case "external_objects": if (reason === "external_objects") return sql`SELECT 1 WHERE false`; break;
       case "skill_sources": if (reason === "project_skill_sources" || reason === "company_skill_sources") return sql`SELECT 1 WHERE false`; break;
       case "watchdogs": if (reason === "issue_watchdogs") return sql`SELECT 1 WHERE false`; break;

@@ -1,6 +1,6 @@
 import { and, asc, eq, exists, inArray, sql } from "drizzle-orm";
 import { environmentLeases, nativeRunFinalizations, nativeRunnerCheckpoints, type Db } from "@paperclipai/db";
-import { inspectDurablePrpCheckpointHeader, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
+import { inspectDurablePrpCheckpointHeader, nativeRunnerCheckpointError, type DurablePrpCheckpoint } from "../../vendor/paperclip-runner/index.js";
 import { nativeSha256 } from "./canonical.js";
 
 type Transaction = Parameters<Parameters<Db["transaction"]>[0]>[0];
@@ -27,9 +27,9 @@ export async function assertNativeSourceCheckpointConsumer(tx: Transaction, owne
   companyId: string; runId: string; authorityRunId: string; bootId: string; generation: number;
 }, checkpoint?: DurablePrpCheckpoint) {
   const rows = await readNativeSourceConsumers(tx, owner.companyId, owner.runId);
-  if (rows.some(row => row.retired)) throw new Error("native_runner_checkpoint_retired");
+  if (rows.some(row => row.retired)) throw nativeRunnerCheckpointError("native_runner_checkpoint_retired");
   if (!rows.length) return;
-  const deny = (): never => { throw new Error("native_runner_checkpoint_owner_lost"); };
+  const deny = (): never => { throw nativeRunnerCheckpointError("native_runner_checkpoint_owner_lost"); };
   if (owner.runId === owner.authorityRunId || rows.length !== 1 || !checkpoint) return deny();
   const source = rows[0]!;
   const header = checkpoint.records.get("header");

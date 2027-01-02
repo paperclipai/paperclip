@@ -1,8 +1,10 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { uiRefresh, uiStyle } from "@/lib/ui-refresh";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CircleHelp,
   Loader2,
   Search,
 } from "lucide-react";
@@ -12,22 +14,25 @@ import type {
 } from "@paperclipai/adapter-utils";
 import type { MentionOption } from "@/components/MarkdownEditor";
 import { DecisionCardFooter } from "@/components/DecisionCardFooter";
-import { NeedsYouPanel } from "@/components/coordinator/NeedsYouCardKit";
 import { MarkdownBody } from "@/components/MarkdownBody";
+import { ImageGalleryModal, type GalleryMediaItem } from "@/components/ImageGalleryModal";
+import { IssueGalleryContext } from "@/context/IssueGalleryContext";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
-import {
-  clearDraft,
-  loadStructuredDraft,
-  saveStructuredDraft,
-} from "@/lib/composer-draft";
+import { InteractionSuccessIcon } from "@/components/InteractionSuccessBurst";
+import { armInteractionCelebration, clearInteractionCelebration, useCelebrationTrigger } from "@/lib/interaction-celebration";
+import { retireQuestionDraft, useQuestionDraft, type QuestionDraft, type QuestionView } from "@/lib/question-draft";
 import { cn } from "@/lib/utils";
 import {
   TaskChatComposerTakeoverControls,
   useTaskChatComposerTakeoverActions,
 } from "./TaskChatComposerTakeoverContext";
+import { questionImages } from "./question-images";
+import { hasTextConstraints } from "@/lib/question-card";
 import { TaskChatRichInput } from "./TaskChatRichInput";
 import { matchSafeQuestionValidationPattern } from "./question-validation-pattern";
+
+export { QuestionResponseSummary } from "./QuestionAnswerValue";
 
 type Question = PaperclipQuestionSet["questions"][number];
 type Answer = PaperclipQuestionResponse["answers"][string];
@@ -45,6 +50,7 @@ type FormError = { message: string; fromMissingAnswer?: boolean };
 
 export interface QuestionFormProps {
   footerSlot?: ReactNode;
+  headerTitle?: string;
   id: string;
   presentation?: "default" | "decision";
   /** A decision card's ask already is this (single) question's prompt. */
@@ -52,7 +58,10 @@ export interface QuestionFormProps {
   questionSet: PaperclipQuestionSet;
   initialResponse?: PaperclipQuestionResponse | null;
   implicitCustomAnswer?: boolean;
+  inlineTextOption?: { questionId: string; optionId: string; followUp: Question };
   draftKey?: string;
+  draftView?: QuestionView;
+  serverChecksPatterns?: boolean;
   disabled?: boolean;
   imageUploadHandler?: (file: File) => Promise<string>;
   mentions?: MentionOption[];
@@ -63,6 +72,12 @@ export interface QuestionFormProps {
    * takeover, which returns the plain composer without touching the request.
    */
   onCancel?: () => void | Promise<void>;
+}
+
+function activeAnswer(answer: Answer, customActive: boolean | undefined): Answer {
+  if (customActive || answer.customText === undefined) return answer;
+  const { customText: _hidden, ...active } = answer;
+  return active;
 }
 
 function answerHasValue(answer: Answer | undefined): boolean {
@@ -76,6 +91,7 @@ function answerHasValue(answer: Answer | undefined): boolean {
 function answerError(
   question: Question,
   answer: Answer | undefined,
+  serverChecksPatterns = false,
 ): string | null {
   if (question.required && !answerHasValue(answer))
     return "This question is required.";
@@ -96,7 +112,7 @@ function answerError(
     return `Enter no more than ${validation.maxLength} characters.`;
   if (validation?.pattern) {
     const result = matchSafeQuestionValidationPattern(validation.pattern, value);
-    if (result === "unsupported")
+    if (result === "unsupported" && !serverChecksPatterns)
       return "This question has an unsupported validation pattern.";
     if (result === "no_match") return "Use the requested format.";
   }
@@ -119,6 +135,14 @@ function answerError(
   return null;
 }
 
+function isInteractiveOptionChild(target: EventTarget | null, container: HTMLElement): boolean {
+  if (!(target instanceof Element)) return false;
+  const interactive = target.closest(
+    "a, button, [data-markdown-image], input, textarea, [contenteditable='true']",
+  );
+  return Boolean(interactive && interactive !== container && container.contains(interactive));
+}
+
 function SelectOption({
   id,
   label,
@@ -128,6 +152,7 @@ function SelectOption({
   multiple,
   disabled,
   onClick,
+  onImageClick,
 }: {
   id: string;
   label: string;
@@ -137,104 +162,127 @@ function SelectOption({
   multiple: boolean;
   disabled: boolean;
   onClick: () => void;
+  onImageClick?: (src: string, image: HTMLImageElement) => void;
 }) {
   return (
-    <button
-      type="button"
+    <div
       id={id}
       role={multiple ? "checkbox" : "radio"}
       aria-checked={selected}
-      disabled={disabled}
+      aria-disabled={disabled ? "true" : undefined}
+      tabIndex={disabled ? -1 : 0}
       className={cn(
-        "tc-question-option flex w-full items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-not-allowed disabled:opacity-60",
+        "tc-question-option flex w-full cursor-pointer items-start gap-2 rounded-md px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring aria-disabled:cursor-not-allowed aria-disabled:opacity-60",
         selected
-          ? "bg-foreground/5"
+          ? uiStyle("bg-foreground/5", "bg-selected")
           : recommended
             ? "bg-muted/50"
-            : "hover:bg-muted/40",
+            : uiStyle("hover:bg-muted/40", "hover:bg-muted-highlight"),
       )}
       data-selected={selected ? "true" : "false"}
       data-recommended={recommended ? "true" : "false"}
-      onClick={onClick}
+      onClick={(event) => {
+        if (disabled) return;
+        if (isInteractiveOptionChild(event.target, event.currentTarget)) return;
+        onClick();
+      }}
+      onKeyDown={(event) => {
+        if (disabled) return;
+        if (event.key !== "Enter" && event.key !== " ") return;
+        if (isInteractiveOptionChild(event.target, event.currentTarget)) return;
+        event.preventDefault();
+        onClick();
+      }}
     >
       <span
         aria-hidden
-        className={cn(
-          "mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center border",
-          multiple ? "rounded-sm" : "rounded-full",
-          selected
-            ? "border-primary bg-primary text-primary-foreground"
-            : "border-muted-foreground/50",
-        )}
+        className="flex h-5 shrink-0 items-center"
       >
-        {selected ? (
-          multiple ? (
-            <Check className="h-3 w-3" />
-          ) : (
-            <span className="h-1.5 w-1.5 rounded-full bg-current" />
-          )
-        ) : null}
+        <span
+          className={cn(
+            "tc-option-indicator flex h-4 w-4 items-center justify-center border",
+            multiple ? "rounded-sm" : "rounded-full",
+            selected
+              ? uiStyle("border-primary bg-primary text-primary-foreground", "border-interactive bg-interactive text-background")
+              : uiStyle("border-muted-foreground/50", "border-input"),
+          )}
+          data-selected={selected ? "true" : "false"}
+        >
+          {selected ? (
+            multiple ? (
+              <Check className="h-3 w-3" />
+            ) : (
+              <span className="h-1.5 w-1.5 rounded-full bg-current" />
+            )
+          ) : null}
+        </span>
       </span>
       <span className="min-w-0 flex-1">
-        <span className="flex flex-wrap items-center gap-1.5 text-sm font-medium leading-5 text-foreground">
-          <span>{label}</span>
+        <span className="block text-sm font-medium leading-5 text-foreground">
+          <MarkdownBody
+            mediaMode="render"
+            linkIssueReferences={true}
+            onImageClick={onImageClick}
+            className="tc-question-markdown-inline"
+          >
+            {label}
+          </MarkdownBody>
           {recommended ? (
-            <span className="rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) font-medium text-muted-foreground">
+            <span className="ml-1.5 inline-flex shrink-0 align-middle rounded-sm bg-background/70 px-1.5 py-0.5 text-(length:--text-micro) leading-3 font-medium text-muted-foreground">
               Recommended
             </span>
           ) : null}
         </span>
         {description ? (
-          <span className="block text-xs leading-4 text-muted-foreground">
-            {description}
-          </span>
+          <div className="mt-0.5 text-xs leading-4 text-muted-foreground">
+            <MarkdownBody
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={onImageClick}
+              className="tc-question-markdown"
+            >
+              {description}
+            </MarkdownBody>
+          </div>
         ) : null}
       </span>
-    </button>
+    </div>
   );
 }
 
-export function QuestionResponseSummary({
-  questionSet,
-  response,
-}: {
-  questionSet: PaperclipQuestionSet;
-  response: PaperclipQuestionResponse;
-}) {
-  return (
-    <dl className="grid grid-cols-1 gap-2 text-sm wrap-anywhere">
-      {questionSet.questions.map((question) => {
-        const answer = response.answers[question.id];
-        const selectedLabels = (answer?.selectedOptionIds ?? []).map(
-          (optionId) =>
-            question.options?.find((option) => option.id === optionId)?.label ??
-            optionId,
-        );
-        const values = [
-          ...selectedLabels,
-          answer?.text,
-          answer?.customText,
-        ].filter((value): value is string => Boolean(value));
-        return (
-          <div key={question.id}>
-            <dt>
-              {question.header ? (
-                <span className="block text-xs font-medium text-muted-foreground">
-                  {question.header}
-                </span>
-              ) : null}
-              <span className="block text-sm text-foreground">
-                {question.prompt}
-              </span>
-            </dt>
-            <dd className="mt-0.5 text-foreground">
-              {values.length > 0 ? values.join(", ") : "No answer"}
-            </dd>
-          </div>
-        );
-      })}
-    </dl>
-  );
+function restoreQuestionDraft(
+  draft: QuestionDraft,
+  questionSet: PaperclipQuestionSet,
+  inlineOption?: QuestionFormProps["inlineTextOption"],
+): QuestionDraft {
+  let next = draft;
+  for (const question of questionSet.questions) {
+    if (question.answerMode !== "text") continue;
+    const answer = next.answers[question.id];
+    if (answer && answer.text === undefined && answer.customText !== undefined && next.customActive[question.id] !== false) {
+      const { customText, ...rest } = answer;
+      next = {
+        ...next,
+        answers: {
+          ...next.answers,
+          [question.id]: { ...rest, text: customText },
+        },
+        customActive: { ...next.customActive, [question.id]: false },
+      };
+    }
+  }
+  if (!inlineOption) return next;
+  const { questionId, optionId, followUp } = inlineOption;
+  if (next.answers[followUp.id] || !next.customActive[questionId]) return next;
+  return {
+    ...next,
+    answers: {
+      ...next.answers,
+      [questionId]: { selectedOptionIds: [optionId] },
+      [followUp.id]: { text: next.answers[questionId]?.customText ?? "" },
+    },
+    customActive: { ...next.customActive, [questionId]: false },
+  };
 }
 
 export function QuestionForm(props: QuestionFormProps) {
@@ -245,61 +293,74 @@ export function QuestionForm(props: QuestionFormProps) {
 
 function QuestionFormForRequest({
   footerSlot,
+  headerTitle,
   id,
   presentation = "default",
   promptStated = false,
   questionSet,
   initialResponse,
   implicitCustomAnswer = false,
+  inlineTextOption,
   draftKey,
+  draftView,
+  serverChecksPatterns = false,
   disabled = false,
   imageUploadHandler,
   mentions,
   onSubmit,
   onCancel,
 }: QuestionFormProps) {
+  const imageKey = draftKey ?? id;
+  const images = useMemo(() => questionImages(imageKey), [imageKey]);
   const takeoverActions = useTaskChatComposerTakeoverActions();
   // A provider default is an editable draft only. An existing response or
   // saved draft, including an explicitly cleared value, always wins. State
   // initialization runs once so request refreshes cannot replace user edits.
-  const startingAnswers = initialResponse?.answers ?? Object.fromEntries(
-    questionSet.questions
-      .filter((question) => question.answerMode === "text" && question.initialText !== undefined)
-      .map((question) => [question.id, { text: question.initialText! }]),
+  const sharedDraft = useQuestionDraft(
+    draftKey, draftView, questionSet.questions.length, () => ({
+      page: 0,
+      answers: initialResponse?.answers ?? Object.fromEntries(questionSet.questions
+        .filter(question => question.answerMode === "text" && question.initialText !== undefined)
+        .map(question => [question.id, { text: question.initialText! }])),
+      customActive: Object.fromEntries(Object.entries(initialResponse?.answers ?? {})
+        .filter(([, answer]) => answer.customText !== undefined)
+        .map(([id]) => [id, true])),
+    }),
   );
-  const initialDraft = draftKey
-    ? loadStructuredDraft<{
-        page: number;
-        answers: Record<string, Answer>;
-        customActive: Record<string, boolean>;
-      }>(draftKey, {
-        page: 0,
-        answers: structuredClone(startingAnswers),
-        customActive: Object.fromEntries(
-          Object.entries(initialResponse?.answers ?? {})
-            .filter(([, answer]) => Boolean(answer.customText))
-            .map(([questionId]) => [questionId, true]),
-        ),
-      })
-    : null;
-  const [page, setPage] = useState(initialDraft?.page ?? 0);
-  const [answers, setAnswers] = useState<Record<string, Answer>>(
-    () =>
-      initialDraft?.answers ?? structuredClone(startingAnswers),
-  );
-  const [customActive, setCustomActive] = useState<Record<string, boolean>>(
-    () =>
-      initialDraft?.customActive ??
-      Object.fromEntries(
-        Object.entries(initialResponse?.answers ?? {})
-          .filter(([, answer]) => Boolean(answer.customText))
-          .map(([questionId]) => [questionId, true]),
-      ),
-  );
+  const { page, answers, customActive } = restoreQuestionDraft(sharedDraft.draft, questionSet, inlineTextOption);
+  function latestDraft() {
+    return restoreQuestionDraft(sharedDraft.latestDraft(), questionSet, inlineTextOption);
+  }
+  function update(change: (draft: QuestionDraft) => QuestionDraft, isAnswerEdit = true) {
+    return sharedDraft.update(current => change(restoreQuestionDraft(current, questionSet, inlineTextOption)), isAnswerEdit);
+  }
+
+  const [pageDirection, setPageDirection] = useState<"next" | "prev" | null>(null);
+  function setPage(nextPage: number) {
+    setPageDirection(nextPage > page ? "next" : nextPage < page ? "prev" : null);
+    update(current => ({ ...current, page: nextPage }), false);
+  }
   const [working, setWorking] = useState<"submit" | "cancel" | null>(null);
+  const { celebrating, triggerCelebration } = useCelebrationTrigger();
   const [inputUploading, setInputUploading] = useState(false);
   const [error, setError] = useState<FormError | null>(null);
   const [attemptedQuestions, setAttemptedQuestions] = useState<Record<string, boolean>>({});
+  const openGallery = useContext(IssueGalleryContext);
+  const [lightboxImage, setLightboxImage] = useState<GalleryMediaItem | null>(null);
+  const lightboxTriggerRef = useRef<HTMLImageElement | null>(null);
+  const handleImageClick = useCallback(
+    (src: string, element: HTMLImageElement) => {
+      if (openGallery?.(src)) return;
+      lightboxTriggerRef.current = element;
+      setLightboxImage({
+        id: src,
+        contentPath: src,
+        contentType: "image/*",
+        originalFilename: element.alt || "Image",
+      });
+    },
+    [openGallery],
+  );
   const promptRef = useRef<HTMLDivElement>(null);
   const previousPage = useRef(page);
 
@@ -312,26 +373,16 @@ function QuestionFormForRequest({
 
   const [filters, setFilters] = useState<Record<string, string>>({});
 
-  useEffect(() => {
-    setPage((current) =>
-      Math.min(current, Math.max(questionSet.questions.length - 1, 0)),
-    );
-  }, [questionSet.questions.length]);
-  useEffect(() => {
-    if (draftKey)
-      saveStructuredDraft(draftKey, { page, answers, customActive });
-  }, [answers, customActive, draftKey, page]);
-
   const question = questionSet.questions[page];
   const validationErrors = useMemo(
     () =>
       Object.fromEntries(
         questionSet.questions.map((candidate) => [
           candidate.id,
-          answerError(candidate, answers[candidate.id]),
+          answerError(candidate, activeAnswer(answers[candidate.id] ?? {}, customActive[candidate.id]), serverChecksPatterns),
         ]),
       ),
-    [answers, questionSet.questions],
+    [answers, customActive, questionSet.questions, serverChecksPatterns],
   );
   if (!question)
     return (
@@ -344,7 +395,7 @@ function QuestionFormForRequest({
   const multiple = question.answerMode === "multi_select";
   const allowsCustom =
     question.answerMode !== "text" &&
-    (question.customAnswer?.enabled === true || implicitCustomAnswer);
+    (question.customAnswer?.enabled ?? implicitCustomAnswer);
   const isCustomActive = customActive[question.id] === true;
   const optionFilter = filters[question.id]?.trim().toLowerCase() ?? "";
   const visibleOptions = (question.options ?? []).filter(
@@ -354,9 +405,17 @@ function QuestionFormForRequest({
       option.description?.toLowerCase().includes(optionFilter),
   );
 
-  function updateAnswer(next: Answer) {
-    setAnswers((current) => ({ ...current, [question.id]: next }));
-    if (answerError(question, next) == null) {
+  function updateAnswer(next: Answer, active = isCustomActive, keepInlineText = true) {
+    update(current => ({
+      ...current,
+      answers: {
+        ...current.answers,
+        ...(keepInlineText || !inlineTextOption ? {} : { [inlineTextOption.followUp.id]: { text: "" } }),
+        [question.id]: next,
+      },
+      customActive: { ...current.customActive, [question.id]: active },
+    }));
+    if (answerError(question, activeAnswer(next, active), serverChecksPatterns) == null) {
       setError((current) => current?.fromMissingAnswer ? null : current);
     }
   }
@@ -371,11 +430,9 @@ function QuestionFormForRequest({
     const nextAnswer = {
       ...answer,
       selectedOptionIds: optionIds,
-      ...(!multiple ? { customText: undefined } : {}),
     };
-    setAnswers({ ...answers, [question.id]: nextAnswer });
+    updateAnswer(nextAnswer, multiple && isCustomActive, !inlineTextOption || optionIds.includes(inlineTextOption.optionId));
     if (!multiple) {
-      setCustomActive((current) => ({ ...current, [question.id]: false }));
       // Picking an option answers the question; it does not navigate. Moving on
       // stays an explicit act — Next, the pagination arrows, or Submit — so a
       // misclick never costs the reader the page they were still reading.
@@ -390,21 +447,20 @@ function QuestionFormForRequest({
   function toggleCustom() {
     if (disabled || working || inputUploading) return;
     const active = !multiple || !isCustomActive;
-    setCustomActive((current) => ({ ...current, [question.id]: active }));
     updateAnswer({
       ...answer,
       ...(!multiple && active ? { selectedOptionIds: [] } : {}),
-      ...(active
-        ? { customText: answer.customText ?? "" }
-        : { customText: undefined }),
-    });
+      ...(active ? { customText: answer.customText ?? "" } : {}),
+    }, active, false);
   }
 
-  async function submit(responseAnswers: Record<string, Answer> = answers) {
+  async function submit(draft = latestDraft()) {
     if (disabled || working || inputUploading) return;
+    const responseAnswers = Object.fromEntries(Object.entries(draft.answers)
+      .map(([id, answer]) => [id, activeAnswer(answer, draft.customActive[id])]));
     const invalidIndex = questionSet.questions.findIndex(
       (candidate) =>
-        answerError(candidate, responseAnswers[candidate.id]) != null,
+        answerError(candidate, responseAnswers[candidate.id], serverChecksPatterns) != null,
     );
     if (invalidIndex >= 0) {
       setAttemptedQuestions((current) => ({ ...current, [questionSet.questions[invalidIndex]!.id]: true }));
@@ -420,17 +476,29 @@ function QuestionFormForRequest({
     }
     setWorking("submit");
     setError(null);
+    armInteractionCelebration(id);
     try {
-      await onSubmit({
-        schema: "paperclip.question_response.v1",
-        answers: structuredClone(responseAnswers),
-      });
-      if (draftKey) clearDraft(draftKey);
+      await images.send(async () => {
+        const prepared = structuredClone(responseAnswers);
+        for (const answer of Object.values(prepared)) {
+          if (answer.text) answer.text = await images.prepare(answer.text, imageUploadHandler);
+          if (answer.customText) answer.customText = await images.prepare(answer.customText, imageUploadHandler);
+        }
+        return { schema: "paperclip.question_response.v1" as const, answers: prepared };
+      }, onSubmit);
+      retireQuestionDraft(draftKey);
+      triggerCelebration(id);
+      await images.clear();
     } catch (cause) {
+      clearInteractionCelebration(id);
       if (cause instanceof DOMException && cause.name === "AbortError") return;
+      const rejectedIndex = questionSet.questions.findIndex((candidate) =>
+        cause instanceof Error && cause.message.startsWith(`Question ${candidate.id} does not match the required format`));
+      if (rejectedIndex >= 0) setPage(rejectedIndex);
       setError({
-        message:
-          cause instanceof Error
+        message: rejectedIndex >= 0
+          ? "Use the requested format."
+          : cause instanceof Error
             ? cause.message
             : "The answers could not be submitted.",
       });
@@ -445,7 +513,8 @@ function QuestionFormForRequest({
     setError(null);
     try {
       await onCancel();
-      if (draftKey) clearDraft(draftKey);
+      retireQuestionDraft(draftKey);
+      await images.clear();
     } catch (cause) {
       setError({
         message:
@@ -458,7 +527,10 @@ function QuestionFormForRequest({
     }
   }
 
-  const currentError = validationErrors[question.id];
+  const inlineField = inlineTextOption?.questionId === question.id && selected.includes(inlineTextOption.optionId)
+    ? inlineTextOption.followUp : undefined;
+  const currentError = inlineField && !answers[inlineField.id]?.text?.trim()
+    ? inlineField.prompt : validationErrors[question.id];
   const errorMessage = error?.message ?? null;
   const isLastPage = page === questionSet.questions.length - 1;
   const busy = disabled || working != null || inputUploading;
@@ -471,11 +543,16 @@ function QuestionFormForRequest({
   /** Leaves the current question unanswered and moves on (or sends). */
   function skipQuestion() {
     if (busy) return;
-    const { [question.id]: _skipped, ...rest } = answers;
-    setAnswers(rest);
-    setCustomActive((current) => ({ ...current, [question.id]: false }));
-    if (isLastPage) void submit(rest);
-    else setPage(page + 1);
+    if (!isLastPage) setPageDirection("next");
+    const next = update(current => {
+      const { [question.id]: _skipped, ...remaining } = current.answers;
+      return {
+        page: isLastPage ? page : page + 1,
+        answers: remaining,
+        customActive: { ...current.customActive, [question.id]: false },
+      };
+    });
+    if (isLastPage) void submit(next);
   }
   const pagination =
     questionSet.questions.length > 1 ? (
@@ -488,12 +565,12 @@ function QuestionFormForRequest({
           size="icon-xs"
           variant="ghost"
           aria-label="Previous question"
-          disabled={disabled || working != null || page === 0}
-          onClick={() => setPage((current) => current - 1)}
+          disabled={busy || page === 0}
+          onClick={() => setPage(page - 1)}
         >
           <ChevronLeft aria-hidden />
         </Button>
-        <span className="min-w-10 text-center tabular-nums">
+        <span key={page} className="tc-question-page-counter min-w-10 text-center tabular-nums">
           {page + 1} of {questionSet.questions.length}
         </span>
         <Button
@@ -503,8 +580,8 @@ function QuestionFormForRequest({
           aria-label="Next question"
           // The arrows browse; they do not validate. A send that finds an
           // earlier answer missing returns to that question (see submit).
-          disabled={disabled || working != null || isLastPage}
-          onClick={() => setPage((current) => current + 1)}
+          disabled={busy || isLastPage}
+          onClick={() => setPage(page + 1)}
         >
           <ChevronRight aria-hidden />
         </Button>
@@ -518,16 +595,15 @@ function QuestionFormForRequest({
       return;
     }
     if (!isLastPage) {
-      setPage((current) =>
-        Math.min(current + 1, questionSet.questions.length - 1),
-      );
+      setPage(page + 1);
       return;
     }
     void submit();
   }
-  // A Needs You decision card puts the question in its inset panel under the
-  // card's ask, numbered when there are several (PAP-775).
+  // A Needs You decision card renders the question directly under the card's
+  // ask, numbered when there are several, without a nested inset container.
   const decision = presentation === "decision";
+  const inlineHeader = Boolean(headerTitle && !takeoverActions);
   const body = <>
       {questionSet.description ? (
         <div
@@ -536,7 +612,14 @@ function QuestionFormForRequest({
           tabIndex={0}
           className={cn("max-h-96 overflow-auto text-muted-foreground", decision ? "text-xs" : "mb-3 text-sm")}
         >
-          <MarkdownBody mediaMode="reference" linkIssueReferences={false}>{questionSet.description}</MarkdownBody>
+          <MarkdownBody
+            mediaMode="render"
+            linkIssueReferences={true}
+            onImageClick={handleImageClick}
+            className="tc-question-markdown"
+          >
+            {questionSet.description}
+          </MarkdownBody>
         </div>
       ) : null}
       {question.answerMode === "text" && !decision ? (
@@ -544,7 +627,7 @@ function QuestionFormForRequest({
           {question.answerMode === "text" ? <span>Write an answer</span> : null}
         </div>
       ) : null}
-      {pagination ? (
+      {pagination && !inlineHeader ? (
         takeoverActions ? (
           <TaskChatComposerTakeoverControls>
             {pagination}
@@ -561,32 +644,50 @@ function QuestionFormForRequest({
             {question.header}
           </p>
         ) : null}
-        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only")}>
+        <div ref={promptRef} tabIndex={-1} className={cn("leading-5", decision ? "text-(length:--text-compact)" : "text-sm", decision && promptStated && "sr-only", uiRefresh && decision && !promptStated && "flex flex-wrap items-baseline justify-between gap-x-2")}>
           <div id={`${id}-${question.id}-prompt`} className="flex items-start gap-1 font-medium text-foreground">
-            {decision && questionSet.questions.length > 1 ? <span>{page + 1}.</span> : null}
-            <MarkdownBody mediaMode="reference" linkIssueReferences={false} className={cn("min-w-0", decision && "text-(length:--text-compact)")}>{question.prompt}</MarkdownBody>
+            {decision && questionSet.questions.length > 1 ? <span className="shrink-0 tabular-nums">{page + 1}.</span> : null}
+            <MarkdownBody
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={handleImageClick}
+              className={cn("tc-question-markdown min-w-0", decision && "text-(length:--text-compact)")}
+            >
+              {question.prompt}
+            </MarkdownBody>
           </div>
-          {decision ? <span aria-hidden className="text-muted-foreground"> · {question.required ? "Required" : "Optional"}</span> : null}
+          {decision ? <span aria-hidden className={cn("text-muted-foreground", uiRefresh && "text-xs")}>
+            {uiRefresh ? null : " · "}{question.required ? "Required" : "Optional"}
+          </span> : null}
         </div>
         {question.helpText ? (
-          <p className="mt-1 text-xs leading-4 text-muted-foreground">
-            {question.helpText}
-          </p>
+          <div className="mt-1 text-xs leading-4 text-muted-foreground">
+            <MarkdownBody
+              mediaMode="render"
+              linkIssueReferences={true}
+              onImageClick={handleImageClick}
+              className="tc-question-markdown"
+            >
+              {question.helpText}
+            </MarkdownBody>
+          </div>
         ) : null}
       </div>
       {question.answerMode === "text" ? (
         <div className={decision ? undefined : "mt-3"}>
           <TaskChatRichInput
             questionAnswer
+            plainText={hasTextConstraints(question)}
             ariaLabelledBy={`${id}-${question.id}-prompt`}
             testId="question-text-answer-composer"
             value={answer.text ?? ""}
             disabled={disabled || working != null}
             onChange={(value) => updateAnswer({ text: value })}
             placeholder={decision ? "Add context for the agent…" : "Write your answer"}
-            imageUploadHandler={imageUploadHandler}
+            imageUploadHandler={imageUploadHandler && images.stage}
+            imagePreviewHandler={images.preview}
             mentions={mentions}
-            autoFocus={!decision}
+            autoFocus={!decision && Boolean(takeoverActions)}
             onUploadingChange={setInputUploading}
             onSubmit={() => {
               progressOrSubmit();
@@ -631,8 +732,28 @@ function QuestionFormForRequest({
               multiple={multiple}
               disabled={disabled || working != null}
               onClick={() => toggleOption(option.id)}
+              onImageClick={handleImageClick}
             />
           ))}
+          {inlineField ? (
+            <TaskChatRichInput
+              questionAnswer
+              plainText={hasTextConstraints(inlineField)}
+              ariaLabelledBy={`${id}-${question.id}-${inlineTextOption!.optionId}`}
+              testId="question-option-answer-composer"
+              value={answers[inlineField.id]?.text ?? ""}
+              placeholder={inlineField.prompt}
+              disabled={busy}
+              onChange={text => update(current => ({ ...current, answers: { ...current.answers, [inlineField.id]: { text } } }))}
+              autoFocus
+              imageUploadHandler={imageUploadHandler && images.stage}
+              imagePreviewHandler={images.preview}
+              mentions={mentions}
+              onUploadingChange={setInputUploading}
+              onSubmit={progressOrSubmit}
+              attachAriaLabel={`Attach image to answer for ${inlineField.prompt}`}
+            />
+          ) : null}
           {allowsCustom ? (
             <div className="space-y-1.5">
               <SelectOption
@@ -646,6 +767,7 @@ function QuestionFormForRequest({
               {isCustomActive ? (
                 <TaskChatRichInput
                   questionAnswer
+                  plainText={hasTextConstraints(question)}
                   ariaLabelledBy={`${id}-${question.id}-prompt`}
                   testId="question-other-answer-composer"
                   value={answer.customText ?? ""}
@@ -657,7 +779,8 @@ function QuestionFormForRequest({
                     updateAnswer({ ...answer, customText: value })
                   }
                   autoFocus
-                  imageUploadHandler={imageUploadHandler}
+                  imageUploadHandler={imageUploadHandler && images.stage}
+                  imagePreviewHandler={images.preview}
                   mentions={mentions}
                   onUploadingChange={setInputUploading}
                   onSubmit={() => {
@@ -675,30 +798,54 @@ function QuestionFormForRequest({
       ) : null}
   </>;
   return (
-    <div
-      key={question.id}
-      className="tc-question-page min-w-0 wrap-anywhere"
-      onKeyDown={(event) => {
-        if (
-          disabled ||
-          working ||
-          event.repeat ||
-          question.answerMode === "text" ||
-          event.metaKey ||
-          event.ctrlKey ||
-          event.altKey
-        )
-          return;
-        const target = event.target as HTMLElement;
-        if (target.matches("input, textarea, [contenteditable='true']")) return;
-        const optionIndex = Number.parseInt(event.key, 10) - 1;
-        const option = visibleOptions[optionIndex];
-        if (!option || optionIndex < 0 || optionIndex > 8) return;
-        event.preventDefault();
-        toggleOption(option.id);
-      }}
-    >
-      {decision ? <NeedsYouPanel>{body}</NeedsYouPanel> : body}
+    <>
+      {inlineHeader ? (
+        <div
+          className="mb-3 flex min-w-0 items-center gap-2"
+          data-testid="question-card-header"
+        >
+          <div className="flex min-w-0 flex-1 items-center gap-2">
+            <CircleHelp
+              aria-hidden
+              className="tc-question-icon h-4 w-4 shrink-0 text-muted-foreground"
+            />
+            <strong className="min-w-0 truncate text-sm font-medium text-foreground">
+              {headerTitle}
+            </strong>
+          </div>
+          {pagination ? (
+            <div className="ml-auto flex shrink-0 items-center text-sm text-muted-foreground">
+              {pagination}
+            </div>
+          ) : null}
+        </div>
+      ) : null}
+      <div
+        key={question.id}
+        data-direction={pageDirection ?? undefined}
+        data-celebrating={celebrating ? "true" : undefined}
+        className="tc-question-page relative min-w-0 wrap-anywhere"
+        onKeyDown={(event) => {
+          if (
+            disabled ||
+            working ||
+            event.repeat ||
+            question.answerMode === "text" ||
+            event.metaKey ||
+            event.ctrlKey ||
+            event.altKey
+          )
+            return;
+          const target = event.target as HTMLElement;
+          if (target.matches("input, textarea, [contenteditable='true']")) return;
+          const optionIndex = Number.parseInt(event.key, 10) - 1;
+          const option = visibleOptions[optionIndex];
+          if (!option || optionIndex < 0 || optionIndex > 8) return;
+          event.preventDefault();
+          toggleOption(option.id);
+        }}
+      >
+        {decision ? <div className="flex min-w-0 flex-col gap-2">{body}</div> : body}
       <div aria-live="assertive">
         {errorMessage ? (
           <div className="mt-2 rounded-sm border border-destructive/60 bg-destructive/10 px-2.5 py-2 text-sm text-destructive">
@@ -706,7 +853,7 @@ function QuestionFormForRequest({
           </div>
         ) : null}
       </div>
-      <DecisionCardFooter leading={footerSlot} className="mt-3">
+      <DecisionCardFooter leading={footerSlot} className={footerSlot ? "mt-4" : "mt-3"}>
         <div className={cn(!footerSlot && "mt-3", "flex flex-wrap items-center justify-end gap-2")}>
           {cancelAction ? (
             <Button
@@ -737,16 +884,36 @@ function QuestionFormForRequest({
             type="button"
             size="sm"
             data-wrap-label
+            data-celebrating={celebrating ? "true" : undefined}
+            className={cn(celebrating && "interaction-celebrate-button")}
             disabled={busy}
             onClick={progressOrSubmit}
           >
             {working === "submit" ? (
               <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+            ) : celebrating ? (
+              <InteractionSuccessIcon
+                celebrating
+                variant="inline"
+                celebratingClassName="h-4 w-4 shrink-0 text-current"
+              />
             ) : null}
             {isLastPage ? (questionSet.submitLabel ?? "Submit answers") : "Next"}
           </Button>
         </div>
       </DecisionCardFooter>
-    </div>
+      {lightboxImage ? (
+        <ImageGalleryModal
+          items={[lightboxImage]}
+          initialIndex={0}
+          open
+          returnFocusRef={lightboxTriggerRef}
+          onOpenChange={(open) => {
+            if (!open) setLightboxImage(null);
+          }}
+        />
+      ) : null}
+      </div>
+    </>
   );
 }

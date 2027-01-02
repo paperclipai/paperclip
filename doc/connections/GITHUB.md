@@ -217,13 +217,28 @@ OAuth. Production must advertise the `github.code` profile (see Cloud's
 preserves the sign-in intent and offers a retry instead of silently switching
 to a personal access token. A successful retry preserves the chosen audience.
 
+## GitHub toolsets
+
+New and existing hosted GitHub connections start with **Basic**, which requests
+GitHub's default tools plus Actions (`default,actions`). On an existing connection,
+open **Permissions → Manage toolsets** and choose **Custom** to add selected
+toolsets or **All toolsets** to request every GitHub toolset.
+
+**Save and discover** uses the current GitHub sign-in. Newly discovered actions
+stay Off until you review and grant access. Existing action choices are preserved.
+The GitHub App installation or credential still determines which repositories and
+operations GitHub permits.
+
+For repository advisory reads, add **Security advisories**, then configure
+**List repository security advisories** for the intended agent and repository.
+Use **Test** with that agent and repository to check the grant. Private
+advisory reads on the built-in connection use repository scope. For GitHub
+Apps, the action uses an installation token restricted to that repository
+and **Repository security advisories: Read**.
+
 ## GitHub Actions tools
 
-Managed and PAT connections request `X-MCP-Toolsets: default,actions` for MCP
-discovery and invocation. GitHub's default catalog excludes Actions; granting
-Actions permissions alone does not expose workflow tools. Existing connections
-can use **Refresh actions** after upgrading to discover the added tools.
-The normal catalog, access, approval, and quarantine rules still apply.
+Basic includes GitHub Actions tools as well as GitHub's default catalog.
 
 To dispatch an existing workflow, use `actions_run_trigger` with
 `method: "run_workflow"`, the repository owner and name, `workflow_id`, `ref`,
@@ -330,13 +345,17 @@ catalog on the task's next run. Both conversation mappings remain available for
 authorized follow-up replies.
 
 The main PR conversation shares one App-owned comment across pushes, mentions,
-and repeat reviews. A new request updates that comment to **Review queued…**;
-agent progress and the final assessment update the same comment. Its identity
-survives restarts and reconnects. Existing request comments can be adopted without
-creating another main comment. Issue conversations and inline-review threads
-retain one editable response per request. Description mentions and automatic
-tasks also receive an acknowledgement. No new eyes
-reaction is added; cleanup still handles receipts created by older versions.
+and repeat reviews. Paperclip does not post a placeholder **Working on this…**
+or **Review queued…** comment when work starts: automatic PR reviews report
+live progress on the GitHub check run (using `in_progress` immediately on
+admission, with an optional per-bot check name defaulting to **Paperclip
+Review**), and comment mentions are acknowledged with an `eyes` reaction that
+is removed once the bot responds. The first comment is posted when the agent
+publishes its assessment or reply (or a terminal status notice if execution
+stops without publishing), and repeat reviews update that same main PR comment.
+Its identity survives restarts and reconnects. Existing request comments can be
+adopted without creating another main comment. Issue conversations and
+inline-review threads retain one editable response per request.
 
 The agent's `update_comment` tool edits the current request's working comment.
 It takes a body and a stable idempotency key, with no caller-selected comment ID

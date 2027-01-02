@@ -187,7 +187,7 @@ describe("InviteLandingPage", () => {
     let policy = availableHarnesses;
     getInviteMock.mockResolvedValue({ id: "invite-1", companyId: "company-1", companyName: "Example",
       inviteType: "company_join", allowedJoinTypes: "agent" });
-    const health = { status: "ok", deploymentMode: "authenticated", cloud: { managed: true, availableHarnesses: policy } };
+    const health = { status: "ok", deploymentMode: "authenticated", availableHarnesses: policy };
     healthGetMock.mockResolvedValue(health);
     acceptInviteMock.mockResolvedValue({ id: "request-1", requestType: "agent", status: "pending_approval" });
     const root = createRoot(container);
@@ -204,7 +204,7 @@ describe("InviteLandingPage", () => {
       });
       if (nextHarnesses !== undefined) {
         policy = nextHarnesses;
-        const updatedHealth = { ...health, cloud: { managed: true, availableHarnesses: policy } };
+        const updatedHealth = { ...health, availableHarnesses: policy };
         healthGetMock.mockResolvedValue(updatedHealth);
         await act(async () => { queryClient.setQueryData(queryKeys.health, updatedHealth); });
         await flushReact();
@@ -593,9 +593,9 @@ describe("InviteLandingPage", () => {
 
     expect(acceptInviteMock).toHaveBeenCalledWith("pcp_invite_test", { requestType: "human" });
     expect(container.textContent).toContain("Request to join Acme Robotics");
-    expect(container.textContent).toContain("An organization admin must approve your request to join.");
+    expect(container.textContent).toContain("Your request is awaiting approval.");
     expect(container.textContent).toContain(
-      "Ask them to visit Settings → Members to approve your request.",
+      "Ask someone with permission to approve join requests to visit Settings → Members to approve your request.",
     );
     expect(container.querySelector('img[alt="Acme Robotics logo"]')).not.toBeNull();
     expect(container.textContent).not.toContain("http://localhost/company/settings/members");

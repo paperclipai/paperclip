@@ -38,7 +38,7 @@ describe("workspace restore merge with excluded git entries", () => {
         Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" }),
       );
       try {
-        await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target })).resolves.toBeUndefined();
+        await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target })).resolves.toBeUndefined();
       } finally { readdirSpy.mockRestore(); }
       expect(await readFile(path.join(target, "independent"), "utf8")).toBe("applied");
       expect(await readFile(path.join(target, "repo"), "utf8")).toBe("replacement");
@@ -59,7 +59,7 @@ describe("workspace restore merge with excluded git entries", () => {
         Object.assign(new Error("EACCES: permission denied"), { code: "EACCES" }),
       );
       try {
-        await expect(mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target }))
+        await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target }))
           .rejects.toMatchObject({ code: "EACCES" });
       } finally { readdirSpy.mockRestore(); }
     } finally { await disposeDirectorySnapshot(baseline); await rm(rootDir, { recursive: true, force: true }); }
@@ -95,7 +95,7 @@ describe("workspace restore merge with excluded git entries", () => {
       await mkdir(source);
       await writeFile(path.join(source, "repo"), "replacement");
       await writeFile(path.join(source, "independent"), "applied");
-      await mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target });
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target });
       expect((await lstat(path.join(target, "repo"))).isDirectory()).toBe(true);
       expect(await readFile(path.join(target, "repo", ".git", "config"), "utf8")).toContain("repositoryformatversion");
       expect(await readFile(path.join(target, "independent"), "utf8")).toBe("applied");
@@ -111,7 +111,7 @@ describe("workspace restore merge with excluded git entries", () => {
     try {
       await mkdir(source);
       await symlink(root, path.join(source, "repo"));
-      await mergeDirectoryWithBaseline({ baseline, sourceDir: source, targetDir: target });
+      await mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target });
       expect((await lstat(path.join(target, "repo"))).isDirectory()).toBe(true);
       expect(await readFile(path.join(target, "repo", ".git", "config"), "utf8")).toContain("repositoryformatversion");
     } finally { await disposeDirectorySnapshot(baseline); await rm(root, { recursive: true, force: true }); }

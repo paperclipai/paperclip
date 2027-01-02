@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "slug": "e2b",
+  "name": "E2B",
+  "description": "List, inspect, launch, extend, and terminate E2B cloud sandboxes and templates via the E2B REST API.",
+  "categories": [
+    "developer"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/e2b.png"
+  },
+  "urlPatterns": [
+    "https://e2b.dev/*",
+    "https://api.e2b.dev/*"
+  ],
+  "docsUrl": "https://e2b.dev/docs",
+  "agentInstructions": {
+    "id": "e2b-default-v1",
+    "version": 1,
+    "summary": "Guide agents on listing E2B sandboxes/templates, managing sandbox lifecycles, and handling retries safely.",
+    "text": "Use E2B to inspect, launch, extend, and clean up isolated cloud sandboxes and team templates.\n\n- Start with `e2b_list_sandboxes` and `e2b_list_templates` to inspect active sandboxes and available templates before launching new ones.\n- Reuse exact `sandboxId` and `templateId` values verbatim as returned by E2B tools.\n- Always terminate temporary sandboxes with `e2b_kill_sandbox` once finished so idle sandboxes do not consume quota.\n- If `e2b_create_sandbox`, `e2b_set_sandbox_timeout`, or `e2b_kill_sandbox` fails or times out, call `e2b_list_sandboxes` or `e2b_get_sandbox` before retrying to avoid leaking duplicate sandboxes."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Use an API key",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect E2B using a vaulted team API key from the E2B Dashboard.",
+      "defaults": {
+        "serverUrl": "https://api.e2b.dev"
+      },
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "E2B API key",
+          "type": "password",
+          "secret": true,
+          "required": true,
+          "placeholder": "e2b_...",
+          "helperMd": "Create or copy an API key from your E2B Dashboard. Paperclip stores it in the vault and sends it in the X-API-Key header."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "X-API-Key",
+        "prefix": ""
+      },
+      "guidanceMd": "In the [E2B Dashboard](https://e2b.dev/dashboard?tab=keys), open **API Keys**, create a key for Paperclip, and paste it below.",
+      "riskTier": "S4",
+      "consoleLinks": {
+        "keys": "https://e2b.dev/dashboard?tab=keys",
+        "docs": "https://e2b.dev/docs"
+      }
+    }
+  ]
+}

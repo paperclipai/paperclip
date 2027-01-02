@@ -200,6 +200,7 @@ function issueUpdateWithReceipt(issue: ReturnType<typeof makeIssue>, patch: Reco
     actorAgentId: _actorAgentId,
     actorRunId: _actorRunId,
     actorRunStopId: _actorRunStopId,
+    actorAuthSource: _actorAuthSource,
     actorUserId: _actorUserId,
     workspaceSelectionActor: _workspaceSelectionActor,
     blockedByIssueIds: _blockedByIssueIds,

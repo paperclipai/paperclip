@@ -398,7 +398,7 @@ describeEmbeddedPostgres("issue list routes updatedSince filter", () => {
     expect(limitedTiming).toMatch(/paperclip_issues;dur=\d+\.\d/);
     expect(limitedTiming).toMatch(/issues_filter;dur=\d+\.\d/);
     const filterReadIdx = executedQueries.findIndex(
-      (q) => q.sql.includes("ARRAY[") && q.sql.includes('from "issues"'),
+      (q) => (q.sql.includes("ARRAY[") || q.sql.includes("privacy_ancestors")) && q.sql.includes('from "issues"'),
     );
     const interruptionIdx = executedQueries.findIndex((q) =>
       q.sql.includes("requested_interruption_issues"),

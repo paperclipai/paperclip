@@ -19,8 +19,14 @@ import { documents } from "./documents.js";
 import { issues } from "./issues.js";
 import { labels } from "./labels.js";
 import { projects } from "./projects.js";
+import { teams } from "./teams.js";
 import { workflows } from "./workflows.js";
-import type { CaseWorkflowTransition } from "@paperclipai/shared";
+
+export interface CaseWorkflowTransition {
+  from: { workflowId: string | null; name: string | null; phase: string | null };
+  to: { workflowId: string | null; name: string | null; phase: string };
+  documentRevisionId: string | null;
+}
 
 export const cases = pgTable(
   "cases",
@@ -28,6 +34,8 @@ export const cases = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
     projectId: uuid("project_id").references(() => projects.id, { onDelete: "set null" }),
+    ownerTeamId: uuid("owner_team_id").references(() => teams.id, { onDelete: "set null" }),
+    visibility: text("visibility").notNull().default("open"),
     workIssueId: uuid("work_issue_id").references(() => issues.id, { onDelete: "restrict" }),
     phase: text("phase"),
     workflowId: uuid("workflow_id").references(() => workflows.id, { onDelete: "restrict" }),
@@ -55,6 +63,10 @@ export const cases = pgTable(
     companyStatusIdx: index("cases_company_status_idx").on(table.companyId, table.status),
     companyTypeIdx: index("cases_company_type_idx").on(table.companyId, table.caseType),
     companyProjectIdx: index("cases_company_project_idx").on(table.companyId, table.projectId),
+    companyOwnerTeamIdx: index("cases_company_owner_team_idx")
+      .on(table.companyId, table.ownerTeamId)
+      .concurrently(),
+    visibilityCheck: check("cases_visibility_check", sql`${table.visibility} in ('open', 'private')`),
     parentIdx: index("cases_parent_idx").on(table.parentCaseId),
     titleSearchIdx: index("cases_title_search_idx").using("gin", table.title.op("gin_trgm_ops")),
     identifierSearchIdx: index("cases_identifier_search_idx").using("gin", table.identifier.op("gin_trgm_ops")),

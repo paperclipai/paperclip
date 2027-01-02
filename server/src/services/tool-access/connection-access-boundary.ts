@@ -1,4 +1,4 @@
-import { and, eq, inArray, or, sql } from "drizzle-orm";
+import { and, eq, inArray, or, sql, type AnyColumn } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import {
   toolConnectionInstalls,
@@ -6,18 +6,53 @@ import {
   toolProfileBindings,
   toolProfiles,
 } from "@paperclipai/db";
+import { DEFAULT_TRUST_PRESET } from "@paperclipai/shared";
 import { isConnectionAccessProfile } from "../tool-profile-binding-precedence.js";
+import { getActorTeamIds } from "../authorization-read-scope.js";
 
 type ReadDb = Pick<Db, "select">;
 
 export type ConnectionAccessBoundary = {
   installedForAgent: boolean;
+  installedDirectlyForAgent: boolean;
   hasAnyInstalls: boolean;
   agentAccessConfigured: boolean;
   hasManagedProfile: boolean;
   hasUnboundManagedProfile: boolean;
   requiresInstall: boolean;
 };
+
+/**
+ * Mirrors `permissionsImplyLowTrust` in SQL so connection-install queries can
+ * exclude company-wide default installs for low-trust (or unrecognized/denied
+ * trust preset) agents without an extra round-trip.
+ */
+export function agentLowTrustPermissionsSql(permissionsColumn: AnyColumn) {
+  return sql<boolean>`(
+    (${permissionsColumn}->>'trustPreset' is not null and ${permissionsColumn}->>'trustPreset' <> ${DEFAULT_TRUST_PRESET})
+    or (${permissionsColumn}->'authorizationPolicy'->>'trustPreset' is not null and ${permissionsColumn}->'authorizationPolicy'->>'trustPreset' <> ${DEFAULT_TRUST_PRESET})
+    or (${permissionsColumn}->'reviewPreset'->>'id' is not null and ${permissionsColumn}->'reviewPreset'->>'id' <> ${DEFAULT_TRUST_PRESET})
+    or (${permissionsColumn}->'authorizationPolicy'->'reviewPreset'->>'id' is not null and ${permissionsColumn}->'authorizationPolicy'->'reviewPreset'->>'id' <> ${DEFAULT_TRUST_PRESET})
+    or jsonb_typeof(${permissionsColumn}->'authorizationPolicy'->'trustBoundary') = 'object'
+  )`;
+}
+
+export function isProfileBindingAllowedForTrust(
+  targetType: string,
+  lowTrust: boolean,
+): boolean {
+  if (!lowTrust) return true;
+  return targetType !== "company" && targetType !== "project" && targetType !== "routine";
+}
+
+export function isConnectionBlockedForAgent(
+  boundary: ConnectionAccessBoundary | null | undefined,
+  lowTrust = false,
+): boolean {
+  if (!boundary) return false;
+  if (lowTrust) return !boundary.installedDirectlyForAgent;
+  return boundary.requiresInstall && !boundary.installedForAgent;
+}
 
 export type KnownConnectionAccessMeta = {
   transport: string | null;
@@ -101,6 +136,11 @@ export async function readConnectionAccessBoundaries(
         ),
       )),
   ]);
+  const agentTeamIds =
+    input.agentId && installRows.some((row) => row.targetType === "team")
+      ? await getActorTeamIds(db, input.companyId, "agent", input.agentId)
+      : [];
+  const agentTeamIdSet = new Set(agentTeamIds);
 
   const metaByConnectionId = new Map<string, KnownConnectionAccessMeta>();
   if (input.knownConnections) {
@@ -157,11 +197,17 @@ export async function readConnectionAccessBoundaries(
     const meta = metaByConnectionId.get(connectionId);
     const installs = installsByConnectionId.get(connectionId) ?? [];
     const hasAnyInstalls = installs.length > 0;
-    const installedForAgent = Boolean(
+    const installedDirectlyForAgent = Boolean(
       input.agentId && installs.some((install) =>
-        (install.targetType === "company" && install.targetId === input.companyId)
-        || (install.targetType === "agent" && install.targetId === input.agentId),
+        (install.targetType === "agent" && install.targetId === input.agentId)
+        || (install.targetType === "team" && agentTeamIdSet.has(install.targetId)),
       ),
+    );
+    const installedForAgent = Boolean(
+      installedDirectlyForAgent
+      || (input.agentId && installs.some((install) =>
+        install.targetType === "company" && install.targetId === input.companyId,
+      )),
     );
     const agentAccessConfigured = Boolean(meta?.agentAccessConfigured);
     const managed = managedByConnectionId.get(connectionId) ?? [];
@@ -175,6 +221,7 @@ export async function readConnectionAccessBoundaries(
     });
     result.set(connectionId, {
       installedForAgent,
+      installedDirectlyForAgent,
       hasAnyInstalls,
       agentAccessConfigured,
       hasManagedProfile,
@@ -189,7 +236,7 @@ export async function readConnectionAccessBoundaries(
 export async function defaultConnectionProfileBindingTargets(
   db: ReadDb,
   connection: Pick<typeof toolConnections.$inferSelect, "id" | "companyId" | "config">,
-): Promise<Array<{ targetType: "company" | "agent"; targetId: string }>> {
+): Promise<Array<{ targetType: "company" | "agent" | "team"; targetId: string }>> {
   const existingInstalls = await db
     .select({ targetType: toolConnectionInstalls.targetType, targetId: toolConnectionInstalls.targetId })
     .from(toolConnectionInstalls)
@@ -202,8 +249,9 @@ export async function defaultConnectionProfileBindingTargets(
       return [{ targetType: "company", targetId: connection.companyId }];
     }
     return existingInstalls
-      .filter((install) => install.targetType === "agent")
-      .map((install) => ({ targetType: "agent", targetId: install.targetId }));
+      .filter((install): install is { targetType: "agent" | "team"; targetId: string } =>
+        install.targetType === "agent" || install.targetType === "team")
+      .map((install) => ({ targetType: install.targetType, targetId: install.targetId }));
   }
   if (hasAgentAccessConfiguredMarker(connection.config)) {
     return [];

@@ -1,5 +1,6 @@
 import { and, asc, desc, lte, sql } from "drizzle-orm";
 import { decisions, type Db } from "@paperclipai/db";
+import { hasAnyDecisionRow } from "./decision-presence-cache.js";
 
 const running = sql`${decisions.status} = 'decided' AND ${decisions.executionStatus} = 'running'`;
 
@@ -21,6 +22,11 @@ export function decisionEffectRecoveryService(db: Db, resume: (id: string) => Pr
   async function sweep(now = new Date(), limit = decisionSweepBatchSize(), signal?: AbortSignal) {
     let resumed = 0;
     if (signal?.aborted) return { resumed };
+    if (!(await hasAnyDecisionRow(db))) {
+      cursor = undefined;
+      boundary = undefined;
+      return { resumed };
+    }
     const dueBefore = new Date(now.getTime() - recoveryGraceMs());
     const position = { id: decisions.id, updatedAt: sql<string>`${decisions.updatedAt}::text` };
     if (!boundary) {
@@ -51,6 +57,7 @@ export function decisionEffectRecoveryService(db: Db, resume: (id: string) => Pr
   }
 
   async function next(): Promise<number | null> {
+    if (!(await hasAnyDecisionRow(db))) return null;
     const [row] = await db.select({ at: decisions.updatedAt }).from(decisions).where(running)
       .orderBy(asc(decisions.updatedAt), asc(decisions.id)).limit(1);
     return row ? row.at.getTime() + recoveryGraceMs() : null;

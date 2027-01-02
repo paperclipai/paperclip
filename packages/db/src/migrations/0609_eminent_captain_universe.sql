@@ -1,0 +1,14 @@
+-- paperclip:migration-compat online_compatible: the previous release ignores the three added columns, which are nullable and start empty, and its rows still have exactly one owner under the wider checks; NOT VALID avoids table scans, and the annotation tables hold only document comments and are small enough for the two indexes
+ALTER TABLE "document_annotation_comments" DROP CONSTRAINT IF EXISTS "document_annotation_comments_exactly_one_owner_chk";--> statement-breakpoint
+ALTER TABLE "document_annotation_threads" DROP CONSTRAINT IF EXISTS "document_annotation_threads_exactly_one_owner_chk";--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD COLUMN IF NOT EXISTS "record_id" uuid;--> statement-breakpoint
+ALTER TABLE "document_annotation_threads" ADD COLUMN IF NOT EXISTS "record_id" uuid;--> statement-breakpoint
+ALTER TABLE "document_revisions" ADD COLUMN IF NOT EXISTS "contributor_user_ids" jsonb;--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" DROP CONSTRAINT IF EXISTS "document_annotation_comments_record_id_records_id_fk";--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD CONSTRAINT "document_annotation_comments_record_id_records_id_fk" FOREIGN KEY ("record_id") REFERENCES "public"."records"("id") ON DELETE cascade ON UPDATE no action NOT VALID;--> statement-breakpoint
+ALTER TABLE "document_annotation_threads" DROP CONSTRAINT IF EXISTS "document_annotation_threads_record_id_records_id_fk";--> statement-breakpoint
+ALTER TABLE "document_annotation_threads" ADD CONSTRAINT "document_annotation_threads_record_id_records_id_fk" FOREIGN KEY ("record_id") REFERENCES "public"."records"("id") ON DELETE cascade ON UPDATE no action NOT VALID;--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "document_annotation_comments_record_idx" ON "document_annotation_comments" USING btree ("record_id");--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS "document_annotation_threads_record_idx" ON "document_annotation_threads" USING btree ("record_id");--> statement-breakpoint
+ALTER TABLE "document_annotation_comments" ADD CONSTRAINT "document_annotation_comments_exactly_one_owner_chk" CHECK (num_nonnulls("document_annotation_comments"."issue_id", "document_annotation_comments"."routine_id", "document_annotation_comments"."case_id", "document_annotation_comments"."record_id") = 1) NOT VALID;--> statement-breakpoint
+ALTER TABLE "document_annotation_threads" ADD CONSTRAINT "document_annotation_threads_exactly_one_owner_chk" CHECK (num_nonnulls("document_annotation_threads"."issue_id", "document_annotation_threads"."routine_id", "document_annotation_threads"."case_id", "document_annotation_threads"."record_id") = 1) NOT VALID;

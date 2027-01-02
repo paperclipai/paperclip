@@ -9,7 +9,6 @@ import {
   LocalProviderLoginInstructions,
   OnboardingLoginCard,
   OnboardingCardField,
-  OnboardingSignInMark,
   ProviderSubscriptionCard,
   OnboardingLoginCodeRow,
   onboardingCardInputClass,
@@ -81,26 +80,43 @@ describe("the connect step's cards", () => {
     ["displayed_code", "OpenAI", "Waiting…"],
   ] as const)("keeps waiting and retry inside the %s card", (mode, providerName, waitingLabel) => {
     const open = vi.fn();
+    const reopen = vi.fn();
     const retry = vi.fn();
     const card = (failure?: "expired") => (
-      <OnboardingSignInMark.Provider value={<span />}>
-        <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
-          authorizationUrl="https://example.test/login" onOpenAuthorization={open} onRetry={retry}>
-          {failure ? null : <input aria-label="Code" />}
-        </ProviderSubscriptionCard>
-      </OnboardingSignInMark.Provider>
+      <ProviderSubscriptionCard providerName={providerName} mode={mode} failure={failure}
+        authorizationUrl="https://example.test/login" onOpenAuthorization={open} onReopenAuthorization={reopen} onRetry={retry}>
+        {failure ? null : <input aria-label="Code" />}
+      </ProviderSubscriptionCard>
     );
     render(card());
-    flushSync(() => container.querySelector("button")!.click());
+    const signInLink = container.querySelector("a");
+    expect(signInLink?.textContent).toBe("Sign in");
+    expect(signInLink?.href).toBe("https://example.test/login");
+    expect(signInLink?.target).toBe("_blank");
+    expect(signInLink?.relList.contains("noopener")).toBe(true);
+    expect(signInLink?.relList.contains("noreferrer")).toBe(true);
+    const openClick = new MouseEvent("click", { bubbles: true, cancelable: true });
+    flushSync(() => { signInLink!.dispatchEvent(openClick); });
+    expect(openClick.defaultPrevented).toBe(false);
     expect(open).toHaveBeenCalledOnce();
     expect(container.querySelector("button")?.disabled).toBe(true);
     expect(container.textContent).toContain(waitingLabel);
-    expect(container.querySelector("a")).toBeNull();
     expect(container.querySelector("input")?.disabled).toBe(false);
-    const reopenButton = [...container.querySelectorAll("button")].find((b) => b.textContent === "Open sign-in link again");
-    expect(reopenButton).toBeTruthy();
-    flushSync(() => reopenButton!.click());
-    expect(open).toHaveBeenCalledTimes(2);
+    const reopenLink = container.querySelector("a");
+    expect(reopenLink?.textContent).toBe("Open sign-in link again");
+    expect(reopenLink?.href).toBe("https://example.test/login");
+    expect(reopenLink?.target).toBe("_blank");
+    expect(reopenLink?.relList.contains("noreferrer")).toBe(true);
+    expect(reopen).not.toHaveBeenCalled();
+    const click = new MouseEvent("click", { bubbles: true, cancelable: true });
+    reopenLink!.dispatchEvent(click);
+    expect(click.defaultPrevented).toBe(false);
+    expect(reopen).toHaveBeenCalledOnce();
+    const middleClick = new MouseEvent("auxclick", { button: 1, bubbles: true, cancelable: true });
+    reopenLink!.dispatchEvent(middleClick);
+    expect(middleClick.defaultPrevented).toBe(false);
+    expect(reopen).toHaveBeenCalledTimes(2);
+    expect(open).toHaveBeenCalledOnce();
     flushSync(() => root!.render(card("expired")));
     expect(container.textContent).toContain("Your setup is saved.");
     const button = container.querySelector("button")!;
@@ -108,24 +124,34 @@ describe("the connect step's cards", () => {
     button.click();
     expect(retry).toHaveBeenCalledOnce();
     flushSync(() => root!.render(card()));
-    expect(container.querySelector("button")?.textContent).toBe("Sign in");
+    expect(container.querySelector("a")?.textContent).toBe("Sign in");
   });
 
-  it("opens the provider URL from the sign-in button without a caller handler", () => {
-    const open = vi.spyOn(window, "open").mockReturnValue(null);
-    try {
-      render(
-        <OnboardingSignInMark.Provider value={<span />}>
-          <ProviderSubscriptionCard providerName="OpenAI" mode="displayed_code"
-            authorizationUrl="https://example.test/login">{null}</ProviderSubscriptionCard>
-        </OnboardingSignInMark.Provider>,
-      );
-      flushSync(() => container.querySelector("button")!.click());
-      expect(open).toHaveBeenCalledWith("https://example.test/login", "_blank", "noopener,noreferrer");
-      expect(container.querySelector("a")).toBeNull();
-    } finally {
-      open.mockRestore();
-    }
+  it("opens OpenAI device sign-in and offers the same URL as a native link", () => {
+    const authorizationUrl = "https://auth.example.test/device";
+    const onAuthorizationOpened = vi.fn();
+    render(
+      <LocalProviderLoginInstructions
+        adapterType="codex_local"
+        onAuthorizationOpened={onAuthorizationOpened}
+        login={{ authorizationUrl, code: "WXYZ-1234", preparing: false, error: null, retry: vi.fn() }}
+      />,
+    );
+    const signInLink = container.querySelector("a");
+    expect(signInLink?.textContent).toBe("Sign in");
+    expect(signInLink?.href).toBe(authorizationUrl);
+    expect(signInLink?.target).toBe("_blank");
+    expect(signInLink?.relList.contains("noopener")).toBe(true);
+    expect(signInLink?.relList.contains("noreferrer")).toBe(true);
+    flushSync(() => signInLink!.click());
+    expect(onAuthorizationOpened).toHaveBeenCalledOnce();
+    const link = container.querySelector("a");
+    expect(link?.textContent).toBe("Open sign-in link again");
+    expect(link?.href).toBe(authorizationUrl);
+    expect(link?.target).toBe("_blank");
+    expect(container.textContent).toContain("WXYZ-1234");
+    link!.click();
+    expect(onAuthorizationOpened).toHaveBeenCalledTimes(2);
   });
 
   it("shows a recovery action after waiting for WAITING_HELP_DELAY_MS", () => {
@@ -133,19 +159,17 @@ describe("the connect step's cards", () => {
     const refresh = vi.fn();
     try {
       render(
-        <OnboardingSignInMark.Provider value={<span />}>
-          <ProviderSubscriptionCard
-            providerName="OpenAI"
-            mode="displayed_code"
-            authorizationUrl="https://example.test/login"
-            onOpenAuthorization={() => {}}
-            onRefresh={refresh}
-          >
-            {null}
-          </ProviderSubscriptionCard>
-        </OnboardingSignInMark.Provider>,
+        <ProviderSubscriptionCard
+          providerName="OpenAI"
+          mode="displayed_code"
+          authorizationUrl="https://example.test/login"
+          onOpenAuthorization={() => {}}
+          onRefresh={refresh}
+        >
+          {null}
+        </ProviderSubscriptionCard>,
       );
-      flushSync(() => container.querySelector("button")!.click());
+      flushSync(() => container.querySelector("a")!.click());
       expect(container.textContent).not.toContain("Get a new link");
       flushSync(() => {
         vi.advanceTimersByTime(WAITING_HELP_DELAY_MS);
@@ -379,10 +403,15 @@ describe("session replay", () => {
     expect(isBlockedFromReplay("MNPL-48WQD", document.body)).toBe(true);
   });
 
-  it("shows Grok's Cursor-hosted sign-in as a browser link with no terminal command", async () => {
+  it("shows Grok's Cursor-hosted sign-in as a browser sign-in card with no terminal command", async () => {
     const url = "https://cursor.com/api/auth/login?redirect_uri=%2FloginDeepControl";
     const container = await render(<LocalProviderLoginInstructions adapterType="grok_local" login={{ ...login, authorizationUrl: url }} />);
-    expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Sign in to Grok");
+    const signInLink = container.querySelector<HTMLAnchorElement>(`a[href="${url}"]`);
+    expect(signInLink?.textContent?.trim()).toBe("Sign in");
+    expect(signInLink?.getAttribute("target")).toBe("_blank");
+    expect(signInLink?.getAttribute("rel")).toContain("noreferrer");
+    await act(() => signInLink!.click());
+    expect(container.querySelector(`a[href="${url}"]`)?.textContent).toBe("Open sign-in link again");
     expect(container.textContent).toContain("Finish signing in in the browser window, then return here.");
     expect(container.textContent).not.toMatch(/terminal|grok login/);
   });
@@ -410,12 +439,19 @@ describe("session replay", () => {
         }}
       />,
     );
+    const signInLink = container.querySelector<HTMLAnchorElement>(
+      'a[href="https://accounts.google.com/o/oauth2/v2/auth?state=test-state"]',
+    );
+    expect(signInLink?.textContent?.trim()).toBe("Sign in");
+    expect(signInLink!.getAttribute("target")).toBe("_blank");
+    expect(signInLink!.getAttribute("rel")).toContain("noreferrer");
+    await act(() => signInLink!.click());
     const link = container.querySelector('a[href="https://accounts.google.com/o/oauth2/v2/auth?state=test-state"]') as HTMLAnchorElement | null;
     expect(link).not.toBeNull();
     expect(link!.getAttribute("target")).toBe("_blank");
-    expect(link!.getAttribute("rel")).toBe("noreferrer noopener");
-    expect(container.textContent).toContain("Sign in to Antigravity");
-    expect(container.textContent).toContain("authorization code or full callback URL");
+    expect(link!.getAttribute("rel")).toContain("noreferrer");
+    expect(container.textContent).toContain("Sign into your Antigravity account");
+    expect(container.textContent).toContain("authorization code or callback URL");
 
     const input = container.querySelector('input[aria-label="Antigravity authorization code or callback URL"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
@@ -459,8 +495,8 @@ describe("session replay", () => {
         }}
       />,
     );
-    expect(container.textContent).toContain("then paste the authorization code below");
-    expect(container.textContent).toContain("copy the authorization code shown on the page");
+    expect(container.textContent).toContain("Sign into your Antigravity account");
+    expect(container.textContent).toContain("paste the authorization code");
     const input = container.querySelector('input[aria-label="Antigravity authorization code"]') as HTMLInputElement | null;
     expect(input).not.toBeNull();
     await act(async () => {
@@ -535,13 +571,13 @@ describe("session replay", () => {
     const standalone = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect login={failedLogin} />,
     );
-    expect(standalone.textContent).toContain("Restart sign-in");
+    expect(standalone.textContent).toContain("Retry sign in");
 
     const footerOwned = await render(
       <LocalProviderLoginInstructions adapterType="antigravity_runtime" hostedRedirect primaryHandlesRetry login={failedLogin} />,
     );
     expect(footerOwned.textContent).toContain("Google sign-in did not complete.");
-    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent === "Restart sign-in")).toBeUndefined();
+    expect(Array.from(footerOwned.querySelectorAll("button")).find(b => b.textContent?.trim() === "Retry sign in")).toBeUndefined();
   });
 
   it("maps local/hosted sign-in state to the expected primary footer CTA", () => {

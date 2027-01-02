@@ -85,6 +85,13 @@ Paperclip supports several ways to run an agent's heartbeat:
 3. **Fire and forget a request** — Paperclip sends a webhook/API call to an externally running agent. The heartbeat is "notify this agent to wake up." OpenClaw-style hooks work this way.
 4. **External adapter plugins** — Paperclip loads adapter packages through the plugin/adapter flow so self-hosted installs can add runtimes without hardcoding them in core.
 
+People can also invite an existing personal agent into a company. From the
+agent's own conversation, supported lookups create no task or run. A direct
+task change records the requested effect and can wake its assignee. Delegating
+work to the agent uses normal admission, execution and reporting. See the
+[personal agent playbook](PERSONAL-AGENT-PLAYBOOK.md) for the capabilities of
+Dot, Grok Bot and Muse.
+
 Agent runs can use project and execution workspaces, managed runtime services such as preview/dev servers, adapter-specific session state, and HTTP/webhook-style execution. We provide sensible defaults, but the adapter is still the boundary: if a runtime can be invoked, observed, and authorized, Paperclip can coordinate it.
 
 When an assignee changes environments within a Runner plugin, an ordinary follow-up
@@ -169,6 +176,8 @@ shortcut without opening the project. Project star and join/leave controls appea
 only in the Classic workspace.
 In Recents and pinned navigation, clicking a project row opens or closes its
 folder to show up to 12 recently updated tasks. Each task links to its detail page.
+**Open project** appears after the tasks and opens the project's Tasks tab.
+For an empty project, the expanded folder shows only this link.
 The task list loads when expanded and keeps the task status and unread markers.
 
 Agent-owned tasks show **In Progress** only while a task-linked run is queued
@@ -191,34 +200,6 @@ Dependencies, recovery, pause, budgets and ownership still apply. Provider-usage
 recovery stays paused until the task resumes. A check that
 cannot start reports that result instead of claiming it was queued.
 
-The experimental Cases feature also supports persistent work records and
-prompt-driven agent handoffs. Native case creation requires kickoff and creates
-one primary task; later handoffs move that same task
-between agents with a phase and instructions. The case retains facts, document references,
-and history while normal task assignments form each agent's queue. Task sessions,
-workspaces, private access, review rules, and human intervention remain part of
-the ordinary execution model. Ordinary task completion leaves case status unchanged.
-An explicit handoff to `done` closes the case when primary-task completion is
-accepted through the existing gates; review and human waits keep it open.
-
-Native agents can create, read and update case facts through dedicated tools.
-Creation always includes a kickoff and either `workflowId` or explicit `workflow_document_text`.
-The latter becomes the primary task's Markdown `workflow` document, describing
-phase owners, routing, evidence and completion rules. Agents read it before
-choosing their next step. Recommended authoring includes both a Mermaid
-`stateDiagram-v2` map and prose explaining each transition's conditions, evidence,
-destination agent, human waits and correction limits. Transitions remain advisory. Initial documents belong to
-the first task and are saved before its agent wakes; the case displays documents
-from its primary and accessible linked tasks without copying them. Agents use
-ordinary task document tools; historical case-owned documents remain readable.
-Each phase receives its current handoff instructions;
-compatible resumed sessions receive changed facts without repeating unchanged
-case contents. Agents can read current persisted data whenever they need it.
-
-Case pages are a lightweight read-only view: search or filter the list, open a
-record, read its findings and documents, and follow its current task and handoff
-history. Agents and APIs author the records; the pages have no editing controls.
-
 When a task is assigned to the current human, the message composer defaults to
 the latest agent that assigned it to them. If no assignment is available, it uses
 the latest other commenter, or leaves the recipient empty. A manual recipient
@@ -228,10 +209,18 @@ The composer assignee picker shows up to five recent choices for the company,
 most recent first. Remaining agents appear before the remaining people. Use
 **No assignee** at the end of the list or find it with search.
 
+In chat, task replies and new tasks, type `@` to see recent tasks or search
+by task ID or title. The current task is omitted from the suggestions.
+Press Enter or Tab to insert the highlighted result. While a task search has
+no results yet, both keys leave the draft unchanged. Hover over a task chip
+to see its title, status and assignee.
+
 Task reply and new-task composers submit with Enter by default; Shift+Enter
-adds a new line. Settings → Experimental → **Command/Ctrl+Enter to Submit**
-restores the previous behavior, where Enter adds a new line and Command/Ctrl+Enter
-submits.
+adds a new line. Each person can turn on **Use ⌘+Return to send** (Ctrl+Enter on
+Windows and Linux) in Settings → Profile. Enter then adds a new line in every
+multiline input that sends on Enter. On mobile, Return always adds a new line and
+the send button sends. The instance setting `enableLegacyComposerSubmit` is only
+the default for people who have not chosen.
 
 New-task submission closes the composer immediately and saves in the background.
 The person can start another task while earlier requests are pending. A failed
@@ -259,7 +248,7 @@ A trusted local installation without accounts uses a local board preference key.
 
 ### Task collection creation filters
 
-Tasks opens All tasks for new users. A saved view or an explicit view in the URL
+Tasks opens Mine for new users. A saved view or an explicit view in the URL
 takes precedence over this default.
 The task table orders rows by Last updated, newest first, without highlighting a
 column header. Selecting a column sort activates its header and direction arrow;
@@ -325,9 +314,12 @@ Source feeds and project task lists retain their existing access rules.
 Company skills are shared operating capabilities, not privileged objects by default. Every authenticated agent in a company can create, import, install, edit, update, test, reset, and remove that company's skills unless the company has configured an explicit restriction.
 
 Paperclip-managed skills are immutable saved versions. Studio and API authoring
-publish complete content before acknowledging a save; stale edits return a version
-conflict and Studio retains the draft. Installed repository skills use the same
-version-based reads and execution selection. Web-server files are disposable caches
+publish complete content before acknowledging a save. Stale edits return a version
+conflict and Studio retains the draft. Explicit versions of imported skills also
+honor the caller’s expected version. Core commits the revision, current version
+and associated activity together. Independent snapshots without a base version
+can still append in sequence. Installed repository skills use the same version-based
+reads and execution selection. Web-server files are disposable caches
 and staging, so compatible replacement servers can read, edit and deliver protected
 versions from the same database and remote object storage. Explicit linked-local
 sources retain local behavior. Active or recovering run pins prevent deletion even
@@ -514,6 +506,13 @@ still apply.
 
 Coordinator is the standard workspace for everyone. Settings → Experimental offers a personal **Classic workspace** opt-in, off by default. Historical Coordinator experiment settings do not enable Classic. Agent Chat is available to everyone on new and existing instances. The retired `enableAgentChat` key remains accepted for compatibility; stored and managed off values are ignored. Each person has one persistent task-backed conversation per agent and company, with ordinary company task visibility. The shared task composer, transcript, tools, files, and document panel remain the interaction surface. Agents clarify goals and hand substantial execution to linked, assigned tasks; a reply ends a turn without completing the conversation. `/new` starts fresh provider context in the same conversation while preserving visible history and artifacts. Healthy idle conversations wait for a message and do not count as unfinished execution work. See `doc/plans/2026-09-10-agent-chat.md` for the implementation contract.
 
+When an attempt ends, Paperclip can briefly keep the task in Working while it
+checks for automatic recovery. The interruption response can include
+`recheckAfterMs`, the remaining time before chat should refresh that state.
+The refresh checks for a successor or a final outcome without starting another
+run. Chat keeps a saved failure or timeout visible during that wait. The check
+alone does not add a new turn or a Stop button. Cancelled turns show Stopped.
+
 Document links labeled to open in the sidebar keep the conversation on screen
 and show the requested document revision. **Open source task** in the sidebar
 takes the reader to the owning task's detail page with its task breadcrumb.
@@ -592,7 +591,7 @@ Coordinator navigation uses **Chat**, **Tasks**, and **Inbox**. Inbox uses the
 inbox icon and keeps the existing decision feed, its count, and decision history
 at `/decisions`. The previous Inbox destination under More is removed.
 
-Inbox opens to **Needs you** with **Assigned to you** selected. The assignee,
+Inbox opens to **Needs attention** with **Assigned to you** selected. The assignee,
 agent, project, and grouping choices are saved per person and company, so the
 next visit opens the same way (a board member who picks **All assignees** keeps
 it); a link that names a view still opens that view. Its badge counts
@@ -603,28 +602,40 @@ reported reset is unknown, each task’s linked retry attempts share one card.
 Automatic retries update its attempt count and preserve a personal archive.
 A collapsible group brings these task cards together. Each card shows its own
 retry state and distinguishes a scheduled recheck from a reported reset. Exhausted retries
-return to Needs you when someone must act. Resumed or closed tasks leave the
+return to Needs attention when someone must act. Resumed or closed tasks leave the
 group. **History** includes decision receipts and failed or
 provider-held runs on accessible tasks. Open a card’s ellipsis menu to choose
 **Archive for me**. The confirmation offers **Undo**. Archiving a provider episode covers later failures in the same
 window until the required action changes. Personal archive leaves approvals pending.
 The assignee filter can show all accessible
-assignees, a particular person, ownerless requests, or company alerts. Cards for
-someone else prepend that person's name to the action label; your own cards omit
-your name. Routing validates who may reassign a request and whether its recipient
-may answer it.
+assignees, a particular person, ownerless requests, or company alerts. Cards
+show what to do and who asked on the left, and **For you**, **For [name]**, or
+**No owner yet** alongside the timestamp when applicable. Company-wide notices
+are distinct from ownerless requests. On mobile, ownership, time, and the menu
+come before the action and requester. Routing validates who may reassign a request
+and whether its recipient may answer it.
 
 Decision, problem, and update cards use the compact Paper design. Each type keeps
 its own context and supported actions, with the primary action at the right of
 the footer. Plans, documents, attachments, and approval details open in sidebar
 tabs and highlight their source card. Confirmation and approval revision drafts
-and pending submissions synchronize across review views. Other requests keep one
+and pending submissions synchronize across review views. In the same browser,
+each reviewer can move between a pending question in the inbox and its task
+with the active question, choices, and unfinished text intact. Submission or
+a recorded resolution retires that reviewer’s draft. Other requests keep one
 editable form on the inbox card while their supporting artifact is open, so a
 second form cannot submit an older answer. Claim, transfer,
 personal archive/snooze, withdrawal, receipts, and personal history retain their
 multiplayer behavior and update open views through live events.
 
-Tasks defaults to **All tasks**, with a saved view per person and company. Mine uses
+On upgrade, previously submitted answers remain in the decision history. Older
+browser drafts used inbox- or task-specific keys that did not identify the
+reviewer. Paperclip leaves those entries in browser storage and starts a fresh
+reviewer-scoped draft on the next edit. Reviewers with unsent answers from the
+older version need to enter them again. Older inbox cards that kept answers
+only while open have no saved copy to restore.
+
+Tasks defaults to **Mine**, with a saved view per person and company. Mine uses
 the previous Inbox's personal participation rules, mixed attention items,
 read/unread title weights, keyboard shortcuts, archive and undo, mobile
 swipe-to-archive, grouping, and saved columns. Its existing preferences carry
@@ -643,12 +654,15 @@ decision request can bring a task back.
 
 ### Combined Inbox + Task List
 
-In the Classic workspace, an opt-in setting (`enableCombinedInboxTasks`, off by default)
-folds Inbox into Tasks. The Inbox nav row goes away and its unread badge moves
-to Tasks. A Views menu on the task list covers the inbox views (Mine, Unread,
-Blocked, Recent, Everything) and the task-status views (All, Active, Backlog,
-Done). Bare `/issues` opens the last-used view, defaulting to All tasks; links that
-carry a task filter open All. Old `/inbox` links redirect to the matching view.
+In the Classic workspace, Combined Inbox + Task List is enabled by default
+(`enableCombinedInboxTasks`, on by default), folding Inbox into Tasks. The Inbox
+nav row goes away and its unread badge moves to Tasks. A Views menu on the task
+list covers the inbox views (Mine, Unread, Blocked, Recent, Everything) and the
+task-status views (All, Active, Backlog, Done). Bare `/issues` opens the
+last-used view, defaulting to Mine; links that carry a task filter open All. Old
+`/inbox` links redirect to the matching view. Instances that want the legacy
+separate Inbox nav item and pages can re-enable **Separate Inbox + Task List**
+under **Settings → Experimental → Legacy** (`enableCombinedInboxTasks: false`).
 
 ### CSV file previews
 

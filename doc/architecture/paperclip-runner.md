@@ -263,10 +263,15 @@ master image build. The input digest covers the Runner build inputs and the
 macOS build recipe. Pull request artifacts never supply this reuse authority.
 
 For a macOS SSH target, Core selects the `darwin-arm64` runtime under
-`/opt/paperclip-runner/remote-runtimes`. Operators can set
+`/opt/paperclip-runner/remote-runtimes`. For a cross-architecture Linux SSH
+target (such as an `arm64` Linux VM from an `amd64` controller, or vice versa),
+Core selects the matching `linux-arm64` or `linux-x64` runtime from the same
+directory, packaged during the standard image build from the attested
+multi-platform Runner image. Operators can set
 `PAPERCLIP_RUNNER_REMOTE_RUNTIMES_PATH` to another absolute runtime parent.
-The existing default Linux provider pack remains in place for Linux targets.
-Explicit custom provider-pack or daemon overrides keep their existing meaning.
+The existing default Linux provider pack remains in place for same-architecture
+Linux targets. Explicit custom provider-pack or daemon overrides keep their
+existing meaning.
 
 Runner verifies the selected daemon and pack, then stages private launch files
 under the SSH account's home. Node and OpenCode must have Mach-O headers for

@@ -1,3 +1,5 @@
+import { setDOMUnmanaged, type EditorConfig } from "lexical";
+import { parseMentionChipHref } from "./mention-chips";
 import {
   LinkNode,
   type LinkAttributes,
@@ -36,6 +38,26 @@ export class MentionAwareLinkNode extends LinkNode {
 
   constructor(url?: string, attributes?: LinkAttributes, key?: string) {
     super(url, attributes, key);
+  }
+
+  createDOM(config: EditorConfig) {
+    const link = super.createDOM(config);
+    const mention = parseMentionChipHref(this.getURL());
+    if (mention && mention.kind !== "skill" && mention.kind !== "routine") {
+      // Mount the display slot before Lexical observes the link. Adding it
+      // afterwards makes Lexical reset the caret on every mention insertion.
+      const display = document.createElement("span");
+      display.dataset.mentionDisplay = "";
+      setDOMUnmanaged(display);
+      link.append(display);
+    }
+    return link;
+  }
+
+  getDOMSlot(link: HTMLElement) {
+    const slot = super.getDOMSlot(link);
+    const display = link.lastElementChild;
+    return display?.hasAttribute("data-mention-display") ? slot.withBefore(display) : slot;
   }
 
   sanitizeUrl(url: string): string {

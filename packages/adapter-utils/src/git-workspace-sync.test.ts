@@ -870,9 +870,9 @@ describe("git workspace sync", () => {
       // Switch branches after the initial identity read, at the merge-base
       // subprocess boundary. Both refs still point to the expected old OID.
       await writeFile(path.join(bin, "git"), `#!/bin/sh
-if [ "$3" = merge-base ]; then
-  ${quote(realGit)} -C "$2" checkout -B other ${baseline.headCommit} >/dev/null 2>&1 || exit 1
-fi
+case " $* " in *" merge-base "*)
+  ${quote(realGit)} -C ${quote(repo)} checkout -B other ${baseline.headCommit} >/dev/null 2>&1 || exit 1
+esac
 exec ${quote(realGit)} "$@"
 `, { mode: 0o755 });
       const priorPath = process.env.PATH;

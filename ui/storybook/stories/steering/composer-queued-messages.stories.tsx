@@ -4,7 +4,6 @@ import { expect, userEvent, within } from "storybook/test";
 import type { IssueQueuedCommentEntry, IssueQueuedCommentQueue } from "@paperclipai/shared";
 import { TaskChatComposer } from "@/components/task-chat/TaskChatComposer";
 import { TaskChatQueuedMessages } from "@/components/task-chat/TaskChatQueuedMessages";
-import { QUEUED_MESSAGE_AUTO_STEER_DELAY_MS } from "@/components/task-chat/queued-message-auto-steer";
 import { Button } from "@/components/ui/button";
 import { composerAgentAppearance, composerAgents } from "../../prototypes/composer-model-picker/fixtures";
 
@@ -70,12 +69,11 @@ type QueueStoryProps = {
   initialEdit: boolean;
   mobile: boolean;
   /** Production delay before an eligible queued message is steered automatically. */
-  autoSteer: boolean;
   screenshotSubmission: boolean;
   mixedSenders: boolean;
 };
 
-function QueuedComposer({ protocol, steeringDisposition, initialEdit, mobile, autoSteer, screenshotSubmission, mixedSenders }: QueueStoryProps) {
+function QueuedComposer({ protocol, steeringDisposition, initialEdit, mobile, screenshotSubmission, mixedSenders }: QueueStoryProps) {
   const [entries, setEntries] = useState(
     screenshotSubmission ? [] : mixedSenders ? mixedSenderEntries : initialEntries,
   );
@@ -130,8 +128,6 @@ function QueuedComposer({ protocol, steeringDisposition, initialEdit, mobile, au
             onSteer={async (id) => { remove(id); setNotice("Message steered into the active turn."); }}
             onInterrupt={async () => { setRunning(false); setNotice("The active turn was interrupted."); }}
             onDiscard={async (id) => { remove(id); setNotice("Queued message discarded."); }}
-            editingCommentId={editingId}
-            autoSteerDelayMs={autoSteer ? QUEUED_MESSAGE_AUTO_STEER_DELAY_MS : null}
           /> : null}
           <div className="relative z-10" data-testid="queued-composer">
             <TaskChatComposer
@@ -210,7 +206,7 @@ const meta = {
       "notes": "Production composer and queue. ScreenshotSubmission uses static attachment receipts and controls the simulated pending, accepted or rejected save. No backend or provider runs."
     },
   },
-  args: { protocol: "paperclip_runner_v1", steeringDisposition: "available", initialEdit: false, mobile: false, autoSteer: false, screenshotSubmission: false, mixedSenders: false },
+  args: { protocol: "paperclip_runner_v1", steeringDisposition: "available", initialEdit: false, mobile: false, screenshotSubmission: false, mixedSenders: false },
 } satisfies Meta<typeof QueuedComposer>;
 
 export default meta;
@@ -244,19 +240,5 @@ export const LegacyInterrupt: Story = { args: { protocol: "legacy" } };
 export const SteeringUnavailable: Story = { args: { steeringDisposition: "unsupported" } };
 export const MobileQueue: Story = {
   args: { mobile: true },
-  globals: { viewport: { value: "mobile", isRotated: false } },
-};
-/** Codex and Pi: a queued follow-up counts down, then joins the live turn unless edited or cancelled. */
-export const AutoSteerCountdown: Story = {
-  args: { autoSteer: true },
-  play: async ({ canvasElement }) => {
-    const page = within(canvasElement.ownerDocument.body);
-    await expect(page.getByTestId("task-chat-queued-auto-steer-queued-2")).toHaveTextContent(/Sending in \ds/);
-    await userEvent.click(page.getByTestId("task-chat-queued-auto-steer-cancel-queued-2"));
-    await expect(page.getByTestId("task-chat-queued-steer-queued-2")).toBeVisible();
-  },
-};
-export const AutoSteerCountdownMobile: Story = {
-  args: { autoSteer: true, mobile: true },
   globals: { viewport: { value: "mobile", isRotated: false } },
 };

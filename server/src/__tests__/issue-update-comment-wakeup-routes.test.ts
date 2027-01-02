@@ -529,7 +529,7 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-1",
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -537,7 +537,7 @@ describe("issue update comment wakeups", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: existing.id,
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
         eventPayload: expect.objectContaining({
           issueId: existing.id,
           source: "issue_comment_interrupt",
@@ -632,7 +632,7 @@ describe("issue update comment wakeups", () => {
     expect(res.status).toBe(200);
     expect(mockHeartbeatService.cancelRun).toHaveBeenCalledWith(
       "run-2",
-      "Interrupted by board comment",
+      "Interrupted by a user comment",
       expect.objectContaining({
         errorCode: "operator_interrupted",
         resultJson: expect.objectContaining({
@@ -640,7 +640,7 @@ describe("issue update comment wakeups", () => {
           interruptionSource: "issue_comment_interrupt",
           interruptedIssueId: existing.id,
         }),
-        eventMessage: "run interrupted by board comment",
+        eventMessage: "run interrupted by a user comment",
       }),
     );
     await new Promise<void>((resolve) => setImmediate(resolve));
@@ -870,6 +870,8 @@ describe("issue update comment wakeups", () => {
     });
 
     const app = await createApp();
+    const { logActivity } = await import("../services/index.js");
+    vi.mocked(logActivity).mockClear();
     const res = method === "post"
       ? await request(app).post(`/api/issues/${existing.id}/comments`).send({ body })
       : await request(app).patch(`/api/issues/${existing.id}`).send({ comment: body });
@@ -882,6 +884,12 @@ describe("issue update comment wakeups", () => {
       type: "turn.steer", payload: { text: body }, commandId,
     });
     await new Promise<void>((resolve) => setImmediate(resolve));
+    const receipts = vi.mocked(logActivity).mock.calls.map(([, entry]) => entry)
+      .filter((entry) => entry.action === "issue.queued_comment_steered");
+    expect(receipts).toEqual(delivery !== "acknowledged" ? [] : [expect.objectContaining({
+      companyId: existing.companyId, entityType: "issue", entityId: existing.id, actorType: "user",
+      details: expect.objectContaining({ commentId: comment.id, targetRunId: SOURCE_RUN_ID }),
+    })]);
     if (delivery === "acknowledged") {
       expect(mockHeartbeatService.wakeup).not.toHaveBeenCalled();
     } else {

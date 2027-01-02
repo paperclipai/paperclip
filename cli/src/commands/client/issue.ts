@@ -1443,14 +1443,22 @@ function parseKvPairs(entries: string[] | undefined): Record<string, string> | u
   if (!entries || entries.length === 0) return undefined;
   const out: Record<string, string> = {};
   for (const raw of entries) {
-    const eqIdx = raw.indexOf("=");
-    if (eqIdx <= 0) {
-      throw new Error(`Invalid --kv '${raw}': expected key=value`);
+    const trimmed = raw.trim();
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) {
+      if (!trimmed) {
+        throw new Error(`Invalid --kv '${raw}': key must be non-empty`);
+      }
+      out[trimmed] = "";
+      continue;
     }
-    const key = raw.slice(0, eqIdx).trim();
-    const value = raw.slice(eqIdx + 1);
-    if (!key || value.length === 0) {
-      throw new Error(`Invalid --kv '${raw}': key and value must be non-empty`);
+    if (eqIdx === 0) {
+      throw new Error(`Invalid --kv '${raw}': expected key=value or tag key`);
+    }
+    const key = trimmed.slice(0, eqIdx).trim();
+    const value = trimmed.slice(eqIdx + 1);
+    if (!key) {
+      throw new Error(`Invalid --kv '${raw}': key must be non-empty`);
     }
     out[key] = value;
   }

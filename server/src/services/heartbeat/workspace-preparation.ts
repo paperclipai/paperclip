@@ -1,10 +1,18 @@
 import { NATIVE_REMOTE_RECOVERY_LEASE_MISMATCH, remoteRecoveryLeaseMismatch } from "../native-runtime/remote-recovery-lease-mismatch.js";
+import { collectRepositoryNotices } from "../task-repository-preparation.js";
 import { readInheritedRunnerRetainedSandbox } from "../native-runtime/native-inherited-runner-retry.js";
 import { resolveProviderApiPlacement } from "../native-runtime/provider-api-placement.js";
 import { assertEphemeralWorkspaceExecution, isRetiredExecutionWorkspaceStatus, readRemoteWorkspaceAuthority, RemoteWorkspaceWriterActiveError, reserveRemoteWorkspace, shouldUseRemoteWorkspaces, supportsRemoteWorkspaceExecution } from "../remote-workspaces.js";
-import { assertProjectStorageEnvironment, listProjectWorkspaceProviders, projectStorageForEnvironment } from "../project-workspace-provider.js";
+import {
+  assertProjectStorageEnvironment,
+  evaluateProjectStorageEnvironment,
+  evaluateRetainedPluginTaskWorkspaceOwnership,
+  listProjectWorkspaceProviders,
+  readRetainedPluginTaskWorkspaceElsewhere,
+} from "../project-workspace-provider.js";
 import { PROJECT_STORAGE_ENVIRONMENT_INCOMPATIBLE } from "../project-storage-environment-reason.js";
 import { REMOTE_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../remote-workspace-environment-reason.js";
+import { RETAINED_WORKSPACE_ENVIRONMENT_INCOMPATIBLE } from "../retained-workspace-environment-reason.js";
 import { ConfigurationIncompleteFailure } from "./run-preparation.js";
 import { WorkspaceBusyDeferral } from "./retries.js";
 import { remoteWorkspaceHoldRefusesStart } from "../remote-workspace-writer-hold.js";
@@ -13,6 +21,7 @@ import { findWorkspaceProviderFailure } from "../workspace-provider-failure.js";
 import { readFreshWorkspaceReadiness, recordVerifiedRetryWorkspace, type ContinuationReadiness } from "../fresh-workspace-continuation.js";
 import { assertNativeSessionPreparationAuthority } from "../native-runtime/native-execution-lease.js";
 import { NativeExecutionContext } from "../native-runtime/native-execution-context.js";
+import { readNativeReviewAssignmentContext } from "../native-runtime/native-review-participant.js";
 import { resolveRemoteWorkspaceSource } from "./remote-workspace-source.js";
 import { reserveFreshPluginTaskWorkspace, stageProviderFreshWorkspace } from "../provider-fresh-workspace.js";
 import { freshWorkspaceSchema, type PluginFreshWorkspace } from "@paperclipai/plugin-sdk";
@@ -21,6 +30,10 @@ import { attachPreservedWorkspaceSnapshots } from "../workspace-recovery-snapsho
 import { describeRetainedPriorWorkspace, materializeFreshWorkspaceSeed } from "../fresh-workspace-seed.js";
 import { assertTaskWorkspaceExecutionAccess } from "../task-workspace-access.js";
 import { preparePluginWorkspace, type WorkspaceWorkers } from "../plugin-workspaces.js";
+import { hasAttachedTaskRunner } from "../native-runtime/attached-task-runners.js";
+import { findUnreleasedIdleWarmSessionForWorkspace } from "../native-runtime/native-session-executor.js";
+import { isFastRotatedControllerFencedLease } from "../environments.js";
+import { LEGACY_CONTROLLER_RENEW_MS, legacyControllerBootId } from "../legacy-controller-lease.js";
 import { readWorkspaceProviderBinding } from "@paperclipai/shared";
 import { nativeExecutionUsesTaskWorkspace } from "./external-provider.js";
 import { readGitCacheRestoration } from "../git-workspace-restoration.js";
@@ -41,11 +54,16 @@ import {
   prepareProjectRepositoryWorkspaces,
   WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY,
 } from "./workspaces.js";
+import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
 import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
+import { isHostedTaskFolder, permittedHostFolder } from "../managed-sandbox-host-floor.js";
+import { addRepositoryWhenFolderHasNone } from "../managed-repository-checkout.js";
+import { nextPendingFolderNotice, PENDING_FOLDER_NOTICE_KEY, unusedFolderText } from "./unused-saved-settings.js";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { CONTROLLER_PROVISION_COPY_ONLY, workspaceRequiresCopyOnlyProvisioning } from "../workspace-host-provision.js";
-import { and, asc, eq, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { type ExecutionWorkspace } from "@paperclipai/shared";
 import { environmentLeases, executionWorkspaces as executionWorkspacesTable, heartbeatRuns, issues, projectWorkspaces } from "@paperclipai/db";
 import { getStartupTracer } from "../../instrumentation.js";
@@ -57,7 +75,7 @@ import { readNativeWorkspaceSyncReference, readNativeWorkspaceSyncLocalCwd } fro
 import { parseObject } from "../../adapters/utils.js";
 import { materializeNativeChatTaskRoot } from "../native-runtime/native-chat-workspace.js";
 import { materializeIsolatedTaskDirectory } from "../isolated-task-directory.js";
-import { withIndependentWorkspaceSourceLocks } from "../workspace-source-lock.js";
+import { withIndependentWorkspaceSourceLocks, type PrewarmedWorkspaceSourceLock } from "../workspace-source-lock.js";
 import {
   cleanupExecutionWorkspaceArtifacts,
   ensurePersistedExecutionWorkspaceAvailable,
@@ -76,7 +94,9 @@ import {
   issueExecutionWorkspaceModeForPersistedWorkspace,
   resolveEffectiveWorkspaceStrategyType,
 } from "../execution-workspace-policy.js";
-import { evaluateExecutionAllowlist } from "../execution-allowlist.js";
+import { evaluateExecutionAllowlist, isHostExecutionTargetDeniedByPolicy } from "../execution-allowlist.js";
+import { unprocessable } from "../../errors.js";
+import { adapterStartsNoHostProcess } from "../../adapters/registry.js";
 import type { Db, agents } from "@paperclipai/db";
 import type {
   Environment,
@@ -90,7 +110,7 @@ import type { NativeChatWorkspaceScope } from "../native-runtime/native-chat-wor
 import type { TrustPresetResolution } from "../trust-preset-resolver.js";
 import type { environmentRunOrchestrator } from "../environment-run-orchestrator.js";
 import type { instanceSettingsService } from "../instance-settings.js";
-import type { executionWorkspaceService, TaskWorkspaceBindingPatch } from "../execution-workspaces.js";
+import { toExecutionWorkspace, type executionWorkspaceService, type TaskWorkspaceBindingPatch } from "../execution-workspaces.js";
 import type { workspaceOperationService } from "../workspace-operations.js";
 import type { watchLegacyControllerLease } from "../legacy-controller-lease.js";
 import type {
@@ -131,6 +151,10 @@ export interface HeartbeatWorkspacePreparationInput {
     freshWorkspace?: import("../fresh-workspace-continuation.js").ContinuationReadiness | null;
     retryWorkspaceCandidate?: Extract<ContinuationReadiness, { mode: "reuse_issue_workspace" }>;
     workspaceSelection?: import("@paperclipai/shared").TaskWorkspaceIntent | null;
+    /** Preserve the worker's issue workspace binding during review runs. */
+    preserveIssueWorkspaceBinding?: boolean;
+    /** Precomputed DB proof that neither the issue nor any non-deleted comment mentions `project://`. */
+    hasProjectMentions?: boolean;
   };
   policy: {
     trustPreset: TrustPresetResolution;
@@ -150,6 +174,14 @@ export interface HeartbeatWorkspacePreparationInput {
     selectedEnvironmentForConfig: Environment | null;
     environmentResolution: ExecutionWorkspaceEnvironmentResolution | { environmentId: null; source: "default" };
     resolvedInstanceSettings: Awaited<ReturnType<ReturnType<typeof instanceSettingsService>["get"]>>;
+    /** Detach cross-storage native_completion_review into a review-only task directory. */
+    detachedCrossStorageReview?: boolean;
+    /** Optional pre-started company-binding + actor-access proof resolved before `acquireForRun`. */
+    preverifiedAccessPromise?: Promise<
+      import("../environment-run-orchestrator.js").VerifiedEnvironmentAccessProof | null
+    > | null;
+    /** Optional Wave-2 preloaded active/retained/pending_cleanup plugin lease rows for fast rotation before `environmentResumeLease`. */
+    preloadedPluginLeaseRows?: import("../environment-runtime.js").PreloadedPluginTaskLeaseCandidates;
   };
   config: {
     mergedConfig: Record<string, unknown>;
@@ -179,6 +211,17 @@ export interface HeartbeatWorkspacePreparationInput {
   };
   controllerLease: Pick<ReturnType<typeof watchLegacyControllerLease>, "assertOwned">;
   nativeRunnerPreparationSpans: NativeRunHistoricalSpan[];
+  onBeforeEnvironmentAcquire?: (input: { runId: string; environmentAcquireStartedAtMs: number }) => void;
+  /** Optional sidecar work overlapped with attached warm plugin `environmentResumeLease` RPC. */
+  onWarmAttachedResumeRpc?: () => Promise<void>;
+  /** Optional ledgerScope folded into the Wave 3 heartbeat_runs write to avoid a separate persistLedgerScope RTT. */
+  pendingLedgerScope?: Record<string, unknown> | null;
+  /** Optional missing responsibleUserId to persist onto issues in parallel with Wave 3 writes. */
+  pendingIssueResponsibleUserId?: string | null;
+  /** Optional workspace source lock pre-acquired in Wave 2 for verified clean active issue-owned workspaces. */
+  prewarmedWorkspaceSourceLock?: PrewarmedWorkspaceSourceLock | null;
+  /** When true, return `deferredEnvironmentActivityLogPromise` instead of blocking on it before turn dispatch. */
+  deferEnvironmentActivityLogToRunSettlement?: boolean;
 }
 
 function readNonEmptyString(value: unknown): string | null {
@@ -186,6 +229,13 @@ function readNonEmptyString(value: unknown): string | null {
 }
 
 export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspacePreparationInput) {
+  const notices: string[] = [];
+  const prepared = await collectRepositoryNotices(notices, () => prepareHeartbeatWorkspaceWithLocks(db, input));
+  prepared.resolvedWorkspace.warnings.push(...notices);
+  return prepared;
+}
+
+async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorkspacePreparationInput) {
   const sourceIssueId = input.reuse.reusableExistingExecutionWorkspace?.sourceIssueId
     ?? input.reuse.existingExecutionWorkspace?.sourceIssueId ?? input.task.issueId;
   if (input.reuse.isDotRun || resolveProviderApiPlacement(input)) return prepareHeartbeatWorkspaceLocked(db, input);
@@ -193,30 +243,76 @@ export async function prepareHeartbeatWorkspace(db: Db, input: HeartbeatWorkspac
   // example by a recovery timer. Its preparation owns its own locks.
   if (!sourceIssueId) return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId },
     () => prepareHeartbeatWorkspaceLocked(db, input));
-  return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
-    issueIds: [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))] }, async () => {
+  const neededIssueIds = [...new Set([sourceIssueId, input.task.issueId].filter((id): id is string => Boolean(id)))];
+  const runUnderHeldSourceLock = async (
+    initialLockedMetadata?: ReadonlyMap<string, Record<string, unknown> | null>,
+  ) => {
     const reuse = { ...input.reuse };
-    for (const key of ["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const) {
-      const selected = reuse[key];
-      if (!selected || readRemoteWorkspaceAuthority(selected.metadata)) continue;
-      const [fresh] = await db.select({ metadata: executionWorkspacesTable.metadata }).from(executionWorkspacesTable)
-        .where(and(eq(executionWorkspacesTable.companyId, input.agent.companyId), eq(executionWorkspacesTable.id, selected.id)));
-      if (!readRemoteWorkspaceAuthority(fresh?.metadata)) continue;
-      const current = await input.services.executionWorkspacesSvc.getStoredById(input.agent.companyId, selected.id);
-      if (current && readRemoteWorkspaceAuthority(current.metadata)) reuse[key] = current;
+    const lockedWorkspaceMetadata = new Map<string, Record<string, unknown> | null>(
+      initialLockedMetadata ?? [],
+    );
+    const driverCanHoldRemoteAuthority = supportsRemoteWorkspaceExecution(
+      input.agent.adapterType,
+      input.environment.selectedEnvironmentForConfig?.driver ?? null,
+    );
+    const idsToCheck = driverCanHoldRemoteAuthority
+      ? [...new Set(
+          (["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const)
+            .map((key) => reuse[key])
+            .filter((selected): selected is ExecutionWorkspace => Boolean(selected && !readRemoteWorkspaceAuthority(selected.metadata)))
+            .map((selected) => selected.id)
+            .filter((id) => !lockedWorkspaceMetadata.has(id)),
+        )]
+      : [];
+    if (idsToCheck.length > 0) {
+      const freshRows = await db.select({ id: executionWorkspacesTable.id, metadata: executionWorkspacesTable.metadata })
+        .from(executionWorkspacesTable)
+        .where(and(eq(executionWorkspacesTable.companyId, input.agent.companyId), inArray(executionWorkspacesTable.id, idsToCheck)));
+      for (const row of freshRows) lockedWorkspaceMetadata.set(row.id, row.metadata ?? null);
     }
-    return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse });
-  });
+    if (driverCanHoldRemoteAuthority) {
+      for (const key of ["existingExecutionWorkspace", "reusableExistingExecutionWorkspace"] as const) {
+        const selected = reuse[key];
+        if (!selected || readRemoteWorkspaceAuthority(selected.metadata)) continue;
+        const freshMeta = lockedWorkspaceMetadata.get(selected.id);
+        if (!readRemoteWorkspaceAuthority(freshMeta)) continue;
+        const current = await input.services.executionWorkspacesSvc.getStoredById(input.agent.companyId, selected.id);
+        if (current && readRemoteWorkspaceAuthority(current.metadata)) {
+          reuse[key] = current;
+          lockedWorkspaceMetadata.set(current.id, current.metadata ?? null);
+        }
+      }
+    }
+    return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse }, lockedWorkspaceMetadata);
+  };
+  const prewarmed = input.prewarmedWorkspaceSourceLock;
+  if (
+    prewarmed &&
+    prewarmed.companyId === input.agent.companyId &&
+    neededIssueIds.length === 1 &&
+    neededIssueIds[0] === prewarmed.issueId
+  ) {
+    return prewarmed.runInScope(() => runUnderHeldSourceLock(prewarmed.lockedWorkspaceMetadata));
+  }
+  if (prewarmed) {
+    await prewarmed.release();
+  }
+  return withIndependentWorkspaceSourceLocks(db, { companyId: input.agent.companyId,
+    issueIds: neededIssueIds }, () => runUnderHeldSourceLock());
 }
 
-async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspacePreparationInput) {
+async function prepareHeartbeatWorkspaceLocked(
+  db: Db,
+  input: HeartbeatWorkspacePreparationInput,
+  lockedWorkspaceMetadata?: ReadonlyMap<string, Record<string, unknown> | null>,
+) {
   input.signal?.throwIfAborted();
   const { run, agent, controllerLease, nativeRunnerPreparationSpans } = input;
   const providerApiPlacement = resolveProviderApiPlacement(input);
   const fresh = input.task.freshWorkspace?.mode === "fresh_isolated_workspace";
   const timeWorkspace = createHeartbeatPreparationTiming(run.id);
   const {
-    issueRef,
+    issueRef: rawIssueRef,
     issueId,
     context,
     responsibleUserId,
@@ -229,8 +325,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     requestedExecutionWorkspaceMode,
     useIsolatedTaskDirectory,
     nativeChatWorkspaceScope,
-    projectExecutionWorkspacePolicy,
-    issueExecutionWorkspaceSettings,
+    projectExecutionWorkspacePolicy: rawProjectExecutionWorkspacePolicy,
+    issueExecutionWorkspaceSettings: rawIssueExecutionWorkspaceSettings,
     environmentExecutionWorkspaceSettings,
     executionPolicy,
   } = input.policy;
@@ -240,7 +336,30 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     selectedEnvironmentForConfig,
     environmentResolution,
     resolvedInstanceSettings,
+    detachedCrossStorageReview: rawDetachedCrossStorageReview,
   } = input.environment;
+  const detachedCrossStorageReview = rawDetachedCrossStorageReview === true;
+  const preserveIssueWorkspaceBinding =
+    input.task.preserveIssueWorkspaceBinding === true ||
+    detachedCrossStorageReview ||
+    readNativeReviewAssignmentContext(context) !== null;
+  const issueRef =
+    rawIssueRef && detachedCrossStorageReview
+      ? {
+          ...rawIssueRef,
+          executionWorkspaceId: input.reuse.nativeRecoveryExecutionWorkspaceId ?? null,
+          projectWorkspaceId: null,
+        }
+      : rawIssueRef;
+  const projectExecutionWorkspacePolicy = detachedCrossStorageReview
+    ? null
+    : rawProjectExecutionWorkspacePolicy;
+  const issueExecutionWorkspaceSettings = detachedCrossStorageReview
+    ? null
+    : rawIssueExecutionWorkspaceSettings;
+  const effectiveWorkspaceSelection = detachedCrossStorageReview
+    ? null
+    : input.task.workspaceSelection;
   const { mergedConfig, configSnapshot, secretManifest } = input.config;
   let {
     requestedShouldReuseExisting,
@@ -289,12 +408,24 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   if (portablePreparationLeaseId && (!pluginTaskWorkspace || controllerOnly)) {
     throw remoteRecoveryLeaseMismatch("workspace_preparation", "environment_driver");
   }
-  for (const workspaceId of new Set([existingExecutionWorkspace?.id, reusableExistingExecutionWorkspace?.id].filter(Boolean))) {
-    const [workspace] = await db.select({ metadata: executionWorkspacesTable.metadata }).from(executionWorkspacesTable)
-      .where(and(eq(executionWorkspacesTable.companyId, agent.companyId), eq(executionWorkspacesTable.id, workspaceId!)));
-    if (parseObject(workspace?.metadata?.remoteWorkspaceMigration).state === "running") {
-      throw new WorkspaceValidationFailure("The workspace is being moved to remote storage. Try again after the move completes.",
-        { reason: "remote_workspace_migration_in_progress" });
+  const migrationCheckIds = [...new Set([existingExecutionWorkspace?.id, reusableExistingExecutionWorkspace?.id].filter((id): id is string => Boolean(id)))];
+  if (migrationCheckIds.length > 0) {
+    const uncachedIds = migrationCheckIds.filter((id) => !lockedWorkspaceMetadata?.has(id));
+    const fetchedMetadata = new Map<string, Record<string, unknown> | null>();
+    if (uncachedIds.length > 0) {
+      const rows = await db.select({ id: executionWorkspacesTable.id, metadata: executionWorkspacesTable.metadata })
+        .from(executionWorkspacesTable)
+        .where(and(eq(executionWorkspacesTable.companyId, agent.companyId), inArray(executionWorkspacesTable.id, uncachedIds)));
+      for (const row of rows) fetchedMetadata.set(row.id, row.metadata ?? null);
+    }
+    for (const workspaceId of migrationCheckIds) {
+      const metadata = lockedWorkspaceMetadata?.has(workspaceId)
+        ? lockedWorkspaceMetadata.get(workspaceId)
+        : fetchedMetadata.get(workspaceId);
+      if (parseObject(metadata?.remoteWorkspaceMigration).state === "running") {
+        throw new WorkspaceValidationFailure("The workspace is being moved to remote storage. Try again after the move completes.",
+          { reason: "remote_workspace_migration_in_progress" });
+      }
     }
   }
   const enrolledRemoteWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace ?? retiredRemoteWorkspace;
@@ -397,34 +528,61 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   }
   const taskWorkspaceOwner = pluginTaskWorkspace ? { agentId: agent.id, environmentId: selectedEnvironmentForConfig.id,
     pluginKey: pluginConfig.pluginKey ?? null, driverKey: pluginConfig.driverKey ?? null } : null;
-  const canReplaceTaskDirectory = issueRef && input.task.wasIssueAssignee && !issueRef.projectId && !issueRef.projectWorkspaceId
-    && !input.task.workspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
+  const canReplaceTaskDirectory = issueRef && !issueRef.projectId && !issueRef.projectWorkspaceId
+    && !effectiveWorkspaceSelection && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
     && !restartRecovery && !portablePreparationLeaseId && !remoteAuthority;
   let detachedWorkspaceId: string | null = null;
   for (const workspace of [existingExecutionWorkspace, reusableExistingExecutionWorkspace]) {
-    const owner = parseObject(workspace?.metadata?.runnerTaskWorkspaceOwner);
-    const hasOwner = Object.keys(owner).length > 0;
-    if (workspace?.providerType === "adapter_managed" && taskWorkspaceOwner
-      && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
-      && owner.pluginKey === taskWorkspaceOwner.pluginKey) {
-      const reassigned = typeof owner.agentId === "string" && owner.agentId !== agent.id
-        && owner.environmentId === taskWorkspaceOwner.environmentId && owner.driverKey === taskWorkspaceOwner.driverKey;
-      // The default task path names a directory inside one environment. Keep the
-      // old row and files there when the assignee starts on another environment.
-      const movedTaskDirectory = canReplaceTaskDirectory && owner.agentId === agent.id
-        && readNonEmptyString(owner.environmentId) && owner.environmentId !== taskWorkspaceOwner.environmentId
-        && readNonEmptyString(owner.pluginKey) && readNonEmptyString(owner.driverKey) && readNonEmptyString(taskWorkspaceOwner.driverKey)
-        && issueRef.executionWorkspaceId === workspace.id && workspace.sourceIssueId === issueRef.id
-        && workspace.status === "active" && !workspace.metadata?.runnerTaskFreshWorkspace
-        && !workspace.projectId && !workspace.projectWorkspaceId && !workspace.repoUrl && !workspace.branchName
-        && workspace.strategyType === "project_primary" && workspace.cwd === `/workspaces/${issueRef.id}`;
-      if (reassigned || movedTaskDirectory) {
-        detachedWorkspaceId = workspace.id;
-        continue;
-      }
+    if (!workspace) continue;
+    const workspaceOwnerAgentId = parseObject(workspace.metadata?.runnerTaskWorkspaceOwner).agentId;
+    const ownerDecision = evaluateRetainedPluginTaskWorkspaceOwnership({
+      workspace,
+      agentId: agent.id,
+      adapterType: agent.adapterType,
+      environment: selectedEnvironmentForConfig,
+      allowDetachOnReassignment: !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput,
+      canReplaceTaskDirectory: Boolean(
+        canReplaceTaskDirectory && (input.task.wasIssueAssignee || workspaceOwnerAgentId !== agent.id),
+      ),
+      issueId: issueRef?.id ?? null,
+      issueExecutionWorkspaceId: issueRef?.executionWorkspaceId ?? null,
+    });
+    if (ownerDecision === "detach_and_replace") {
+      detachedWorkspaceId = workspace.id;
+      continue;
     }
-    if ((pluginTaskWorkspace && workspace && workspace.providerType !== "plugin" && !hasOwner)
-        || (hasOwner && (!taskWorkspaceOwner || Object.entries(taskWorkspaceOwner).some(([key, value]) => owner[key] !== value)))) {
+    if (ownerDecision === "mismatch") {
+      // An ordinary run on the task's saved workspace, after the task moved to
+      // an agent or environment that cannot reach its files, is an owner
+      // repair: assign it to that environment or move the agent back. Explicit
+      // choices and recovery bound to this workspace keep the refusal below.
+      const savedElsewhere = selectedEnvironmentForConfig
+        && effectiveWorkspaceSelection?.selection.kind !== "existing"
+        && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput && !restartRecovery
+        && !portablePreparationLeaseId && !input.task.freshWorkspace && !input.task.retryWorkspaceCandidate
+        ? readRetainedPluginTaskWorkspaceElsewhere({ workspace, agentId: agent.id, environmentId: selectedEnvironmentForConfig.id })
+        : null;
+      if (savedElsewhere && selectedEnvironmentForConfig) {
+        throw new ConfigurationIncompleteFailure(
+          `This task's saved workspace is kept in another environment, which the environment "${selectedEnvironmentForConfig.name}" cannot use.`,
+          {
+            configurationIncomplete: {
+              reason: RETAINED_WORKSPACE_ENVIRONMENT_INCOMPATIBLE,
+              companyId: agent.companyId,
+              agentId: agent.id,
+              issueId: issueId ?? null,
+              executionWorkspaceId: workspace.id,
+              environmentId: selectedEnvironmentForConfig.id,
+              environmentDriver: selectedEnvironmentForConfig.driver,
+              adapterType: agent.adapterType,
+              retainedEnvironmentId: savedElsewhere.environmentId,
+              retainedByAnotherAgent: savedElsewhere.byAnotherAgent,
+              fingerprint: `retained_workspace_environment:${workspace.id}:${selectedEnvironmentForConfig.id}`,
+              actionUrl: `/agents/${agent.id}/runtime`,
+            },
+          },
+        );
+      }
       throw new WorkspaceValidationFailure("The retained workspace belongs to a different agent, environment, or storage provider.",
         { reason: "plugin_workspace_owner_mismatch" });
     }
@@ -434,11 +592,84 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     reusableExistingExecutionWorkspace = null;
     requestedShouldReuseExisting = false;
   }
+  let unusedTaskFolder: string | null = null;
+  const boundHostWorkspace = reusableExistingExecutionWorkspace ?? existingExecutionWorkspace;
+  if (boundHostWorkspace?.cwd && !controllerOnly && !pluginTaskWorkspace && !remoteAuthority
+    && !nativeRecoveryExecutionWorkspaceId && !persistedNativeExecutionInput
+    && (boundHostWorkspace.providerType === "local_fs" || boundHostWorkspace.providerType === "git_worktree")
+    && await permittedHostFolder(boundHostWorkspace.cwd, { companyId: agent.companyId, agentId: agent.id }) === null) {
+    unusedTaskFolder = boundHostWorkspace.cwd;
+    existingExecutionWorkspace = null;
+    reusableExistingExecutionWorkspace = null;
+    requestedShouldReuseExisting = false;
+  }
   const workspaceServices = parseObject(mergedConfig.workspaceRuntime).services;
   if (pluginTaskWorkspace && Array.isArray(workspaceServices) && workspaceServices.length > 0) {
     throw new WorkspaceValidationFailure("The selected plugin environment does not support Core workspace services.",
       { reason: "plugin_workspace_services_unsupported" });
   }
+  const mountedLiveWarmPluginBinding = (() => {
+    if (
+      controllerOnly ||
+      remoteAuthority ||
+      detachedCrossStorageReview ||
+      fresh ||
+      input.task.freshWorkspace ||
+      input.task.retryWorkspaceCandidate ||
+      detachedWorkspaceId ||
+      retiredRemoteWorkspace ||
+      unusedTaskFolder ||
+      restartRecovery ||
+      portablePreparationLeaseId ||
+      persistedNativeExecutionInput ||
+      nativeRecoveryExecutionWorkspaceId ||
+      !issueId ||
+      !requestedShouldReuseExisting ||
+      !reusableExistingExecutionWorkspace ||
+      reusableExistingExecutionWorkspace.status !== "active" ||
+      reusableExistingExecutionWorkspace.providerType !== "plugin"
+    ) {
+      return null;
+    }
+    const existingBinding = readWorkspaceProviderBinding(
+      reusableExistingExecutionWorkspace.metadata,
+    );
+    if (
+      !existingBinding ||
+      existingBinding.executionWorkspaceId !== reusableExistingExecutionWorkspace.id
+    ) {
+      return null;
+    }
+    const expectedProjectId =
+      issueRef?.projectId ?? reusableExistingExecutionWorkspace.projectId;
+    if (!expectedProjectId || existingBinding.projectId !== expectedProjectId) {
+      return null;
+    }
+    const configuredPluginId =
+      projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null;
+    if (configuredPluginId && existingBinding.pluginId !== configuredPluginId) {
+      return null;
+    }
+    if (
+      !input.services.workspaceWorkers
+        ?.getWorker(existingBinding.pluginId)
+        ?.supportedMethods?.includes("workspaceOperation")
+    ) {
+      return null;
+    }
+    const liveWarm = findUnreleasedIdleWarmSessionForWorkspace({
+      companyId: agent.companyId,
+      agentId: agent.id,
+      issueId,
+      executionWorkspaceId: reusableExistingExecutionWorkspace.id,
+      environmentId: selectedEnvironmentId,
+    });
+    if (!liveWarm?.pluginTaskId || !hasAttachedTaskRunner(liveWarm.pluginTaskId)) {
+      return null;
+    }
+    return existingBinding;
+  })();
+
   const {
     selectedEnvironmentDriver: lowTrustPreflightEnvironmentDriver,
     workspace: resolvedWorkspace,
@@ -447,6 +678,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     trustPreset,
     isolatedWorkspacesEnabled: runtimeWorkspaceSelectionEnabled,
     effectiveExecutionWorkspaceMode,
+    adapterType: agent.adapterType,
     issue: issueRef
       ? {
           companyId: agent.companyId,
@@ -456,6 +688,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       : null,
     resolveSelectedEnvironmentDriver: async () => {
       if (providerApiPlacement) return "provider_api";
+      if (
+        selectedEnvironmentForConfig &&
+        selectedEnvironmentForConfig.id === (selectedEnvironmentId ?? localEnvironment.id) &&
+        selectedEnvironmentForConfig.status === "active"
+      ) {
+        return selectedEnvironmentForConfig.driver;
+      }
       const preflightEnvironment = await envOrchestrator.resolveEnvironment(
         {
           companyId: agent.companyId,
@@ -471,9 +710,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         const sourceState = await resolveRemoteWorkspaceSource(db, {
           companyId: agent.companyId, issueId: issueId!, agentId: agent.id, runId: run.id,
           responsibleUserId, projectId: issueRef!.projectId,
-          projectWorkspaceId: issueRef!.projectWorkspaceId, selection: input.task.workspaceSelection,
+          projectWorkspaceId: issueRef!.projectWorkspaceId, selection: effectiveWorkspaceSelection,
           existingWorkspace: fresh ? null : reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
           taskDirectory: useIsolatedTaskDirectory, automaticEnrollment: !enrolledRemoteAuthority,
+          ...(detachedCrossStorageReview ? { detachedTaskDirectory: true } : {}),
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
           ref: readNonEmptyString(strategy.baseRef),
           branchMode: readNonEmptyString(strategy.existingBranch) ? "existing" : "create",
@@ -508,13 +748,23 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
             workspaceHints: [], warnings: remoteSourceState.value.warnings ?? [], baseCwdFallback: false,
             materializationFailures: [], additionalWorkspaces: [],
             referencedProjectFailures: remoteSourceState.value.referencedProjectFailures ?? [],
+            ...(sourceState.unusedSavedFolder ? { unusedSavedFolder: sourceState.unusedSavedFolder } : {}),
           };
         }
       }
       if (controllerOnly) {
         // This is private controller storage, never a provider filesystem.
         // External providers receive workspace.access=none and cwd=null.
-        const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", providerApiPlacement ? "cursor-cloud-controllers" : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse" ? "muse-controllers" : "dot-controllers", agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
+        const controllerDir = providerApiPlacement?.provider === "azure_foundry"
+          ? "azure-foundry-controllers"
+          : providerApiPlacement?.provider === "aws_agentcore"
+            ? "aws-agentcore-controllers"
+            : providerApiPlacement
+              ? "cursor-cloud-controllers"
+              : (persistedNativeExecutionInput?.provider.kind ?? mergedConfig.provider) === "muse"
+                ? "muse-controllers"
+                : "dot-controllers";
+        const cwd = path.resolve(resolvePaperclipInstanceRoot(), "runtime", "paperclip-runner", controllerDir, agent.companyId, ...(providerApiPlacement ? [agent.id, issueId ?? run.id] : [run.id]));
         await fs.mkdir(cwd, { recursive: true, mode: 0o700 });
         return { cwd, source: "agent_home" as const, projectId: null, workspaceId: null, repoUrl: null, repoRef: null,
           workspaceHints: [], warnings: [], baseCwdFallback: false, materializationFailures: [], additionalWorkspaces: [], referencedProjectFailures: [] };
@@ -529,15 +779,19 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         let ownFreshAttempt = false;
         try {
           if (reusableExistingExecutionWorkspace) {
-            const [currentIssue] = await db.select({ workspaceId: issues.executionWorkspaceId }).from(issues)
-              .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId)));
-            const stored = await executionWorkspacesSvc.getStoredById(agent.companyId, reusableExistingExecutionWorkspace.id);
+            const [[currentIssue], stored] = await Promise.all([
+              db.select({ workspaceId: issues.executionWorkspaceId }).from(issues)
+                .where(and(eq(issues.id, issueRef.id), eq(issues.companyId, agent.companyId))),
+              executionWorkspacesSvc.getStoredById(agent.companyId, reusableExistingExecutionWorkspace.id),
+            ]);
             // A pure path check: the reuse validation below confirms the full
             // isolated-workspace-attempts/<company>/<issue>/<run> identity.
             ownFreshAttempt = fresh && Boolean(stored?.cwd) && path.basename(stored!.cwd!) === run.id &&
               path.basename(path.dirname(stored!.cwd!)) === issueRef.id &&
               path.basename(path.dirname(path.dirname(path.dirname(stored!.cwd!)))) === "isolated-workspace-attempts";
-            if ((fresh && !ownFreshAttempt) || currentIssue?.workspaceId !== reusableExistingExecutionWorkspace.id ||
+            if ((fresh && !ownFreshAttempt) ||
+                (!preserveIssueWorkspaceBinding && currentIssue?.workspaceId !== reusableExistingExecutionWorkspace.id) ||
+                (preserveIssueWorkspaceBinding && nativeRecoveryExecutionWorkspaceId !== reusableExistingExecutionWorkspace.id && currentIssue?.workspaceId !== reusableExistingExecutionWorkspace.id) ||
                 reusableExistingExecutionWorkspace.companyId !== agent.companyId ||
                 reusableExistingExecutionWorkspace.sourceIssueId !== issueRef.id ||
                 reusableExistingExecutionWorkspace.mode !== "isolated_workspace" ||
@@ -551,7 +805,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           cwd = await materializeIsolatedTaskDirectory({
             companyId: agent.companyId,
             issueId: issueRef.id,
-            ...(fresh && !reusableExistingExecutionWorkspace ? { attemptId: run.id } : {}),
+            ...((fresh || detachedCrossStorageReview) && !reusableExistingExecutionWorkspace ? { attemptId: run.id } : {}),
             ...(reusableExistingExecutionWorkspace ? { reuseCwd: reusableExistingExecutionWorkspace.cwd! } : {}),
           });
         } catch (error) {
@@ -562,10 +816,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         }
         return resolveWorkspaceForRun(agent, context, previousSessionParams, {
           executionEnvironmentDriver: selectedEnvironmentForConfig?.driver ?? null,
+          skipAdditionalWorkspaces: detachedCrossStorageReview,
+          ignoreIssueWorkspaceSelection: detachedCrossStorageReview,
+          hasProjectMentions: input.task.hasProjectMentions,
           anchorWorkspace: {
             cwd,
             source: "task_session",
-            projectId: reusableExistingExecutionWorkspace?.projectId ?? null,
+            projectId: detachedCrossStorageReview ? null : (reusableExistingExecutionWorkspace?.projectId ?? null),
             workspaceId: null,
             repoUrl: null,
             repoRef: null,
@@ -601,10 +858,30 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         previousSessionParams,
         {
           useProjectWorkspace:
-            requestedExecutionWorkspaceMode !== "agent_default",
+            !detachedCrossStorageReview && requestedExecutionWorkspaceMode !== "agent_default",
+          skipAdditionalWorkspaces: detachedCrossStorageReview,
+          ignoreIssueWorkspaceSelection: detachedCrossStorageReview,
+          hasProjectMentions: input.task.hasProjectMentions,
           configuredCwd: readNonEmptyString(mergedConfig.cwd),
           storageProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
-          anchorWorkspace: !pluginTaskWorkspace && requestedShouldReuseExisting && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
+          anchorWorkspace: mountedLiveWarmPluginBinding && reusableExistingExecutionWorkspace
+            ? {
+                cwd:
+                  reusableExistingExecutionWorkspace.cwd ??
+                  `/workspaces/${reusableExistingExecutionWorkspace.id}`,
+                source: "task_session" as const,
+                projectId: reusableExistingExecutionWorkspace.projectId,
+                workspaceId:
+                  reusableExistingExecutionWorkspace.projectWorkspaceId ??
+                  mountedLiveWarmPluginBinding.projectWorkspaceId,
+                repoUrl: reusableExistingExecutionWorkspace.repoUrl,
+                repoRef: reusableExistingExecutionWorkspace.baseRef,
+                workspaceHints: [],
+                warnings: [],
+                baseCwdFallback: false,
+                materializationFailures: [],
+              }
+            : !pluginTaskWorkspace && requestedShouldReuseExisting && reusableExistingExecutionWorkspace?.strategyType === "git_worktree"
             ? await resolveReusedGitWorkspaceAnchor({
                 agent,
                 workspace: reusableExistingExecutionWorkspace,
@@ -647,6 +924,26 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         : workspace;
     },
   }));
+  if (unusedTaskFolder) {
+    resolvedWorkspace.unusedSavedFolder = { savedOn: "task", folder: unusedTaskFolder, ...resolvedWorkspace.unusedSavedFolder, taskFolder: unusedTaskFolder };
+  }
+  const worktreeWithoutRepository = !resolvedWorkspace.repoUrl && issueId !== null && !controllerOnly && !remoteAuthority && !pluginTaskWorkspace
+    && resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, mergedConfig) === "git_worktree";
+  const replacesUnusedFolder = worktreeWithoutRepository && resolvedWorkspace.unusedSavedFolder?.savedOn === "project";
+  const keepsOwnTaskFolder = worktreeWithoutRepository && requestedShouldReuseExisting
+    && reusableExistingExecutionWorkspace?.strategyType === "project_primary" && reusableExistingExecutionWorkspace.mode === "isolated_workspace"
+    && await isHostedTaskFolder(reusableExistingExecutionWorkspace.cwd, { companyId: agent.companyId, issueId: issueId! });
+  if (replacesUnusedFolder && !fresh) {
+    resolvedWorkspace.cwd = await materializeIsolatedTaskDirectory({ companyId: agent.companyId, issueId: issueId! });
+    await addRepositoryWhenFolderHasNone(resolvedWorkspace.cwd);
+  }
+  const admittedSync = nativeRecoveryExecutionWorkspaceId
+    ? readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync) : null;
+  const admittedCwd = admittedSync !== null && reusableExistingExecutionWorkspace?.cwd
+    && await permittedHostFolder(reusableExistingExecutionWorkspace.cwd, { companyId: agent.companyId, agentId: agent.id }) === null
+    ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id,
+      workspaceId: nativeRecoveryExecutionWorkspaceId!, reference: admittedSync }).catch(() => null) : null;
+  const finishingAdmittedRun = admittedCwd !== null && path.resolve(admittedCwd) === path.resolve(reusableExistingExecutionWorkspace!.cwd!);
   if (detachedWorkspaceId) {
     resolvedWorkspace.warnings.push("This run uses a separate workspace. Files from the previous workspace stay in its original environment.");
   }
@@ -683,6 +980,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     }
   }
   const assertAllowedEnvironment = (environment: Environment) => {
+    if (adapterStartsNoHostProcess(agent.adapterType)) return;
     const allowlistDecision = evaluateExecutionAllowlist(executionPolicy, {
       driver: environment.driver,
       provider:
@@ -732,6 +1030,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     persistedExecutionWorkspace: Parameters<typeof envOrchestrator.acquireForRun>[0]["persistedExecutionWorkspace"],
     projectId: string | null,
     additionalWorkspaces: { projectId?: string | null }[] | undefined,
+    verifiedAccessProof?: import("../environment-run-orchestrator.js").VerifiedEnvironmentAccessProof | null,
   ) => ({
     companyId: agent.companyId,
     selectedEnvironmentId: selectedEnvironmentId ?? localEnvironment.id,
@@ -741,7 +1040,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     admittedLifecycleMode: persistedNativeExecutionInput?.session.lifecyclePolicy.mode,
     managedAiCredentialIdentity: input.config.managedAiCredentialIdentity,
     runnerTaskResumeSessionId: input.config.runnerTaskResumeSessionId,
-    runnerTaskProjectIds: [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
+    runnerTaskProjectIds: controllerOnly ? [] : [...new Set([projectId, ...resolvedWorkspace.runnerTaskProjectIds ?? [],
       ...(additionalWorkspaces ?? []).map(workspace => workspace.projectId)]
       .filter((id): id is string => Boolean(id)))],
     recoverPluginTask: !priorVerificationLease && !portablePreparationLeaseId &&
@@ -751,7 +1050,25 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     issueId: issueId ?? null,
     heartbeatRunId: run.id,
     agentId: agent.id,
+    actingUserId: responsibleUserId ?? null,
     persistedExecutionWorkspace,
+    preloadedEnvironment:
+      selectedEnvironmentId &&
+      selectedEnvironmentId !== localEnvironment.id &&
+      selectedEnvironmentForConfig &&
+      selectedEnvironmentForConfig.id === selectedEnvironmentId &&
+      selectedEnvironmentForConfig.status === "active"
+        ? selectedEnvironmentForConfig
+        : null,
+    ...(verifiedAccessProof ? { verifiedAccessProof } : {}),
+    censorUsernameInLogs: resolvedInstanceSettings.general.censorUsernameInLogs,
+    ...(input.deferEnvironmentActivityLogToRunSettlement ? { deferActivityLog: true } : {}),
+    ...(input.onWarmAttachedResumeRpc
+      ? { onWarmAttachedResumeRpc: input.onWarmAttachedResumeRpc }
+      : {}),
+    ...(input.environment.preloadedPluginLeaseRows
+      ? { preloadedPluginLeaseRows: input.environment.preloadedPluginLeaseRows }
+      : {}),
     ...(priorVerificationLease && persistedExecutionWorkspace && persistedExecutionWorkspace.id !== refusedWorkspaceId
       ? { replacementWorkspaceCreation: persistedExecutionWorkspace.id } : {}),
     executionWorkspaceSettings: environmentExecutionWorkspaceSettings,
@@ -761,6 +1078,15 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       ? { kind: "plugin_task" as const, leaseId: portablePreparationLeaseId, preparation: true as const } : undefined;
   let workspaceAcquisition: Awaited<ReturnType<typeof envOrchestrator.acquireForRun>> | undefined;
   let workspaceAcquireStartedAtMs: number | undefined;
+  let notifiedBeforeEnvironmentAcquire = false;
+  const notifyBeforeEnvironmentAcquireOnce = (startedAtMs: number) => {
+    if (notifiedBeforeEnvironmentAcquire) return;
+    notifiedBeforeEnvironmentAcquire = true;
+    input.onBeforeEnvironmentAcquire?.({
+      runId: run.id,
+      environmentAcquireStartedAtMs: startedAtMs,
+    });
+  };
   let ensureTaskWorkspace: ((taskId: string, assertOwned: () => void) => Promise<void> | undefined) | undefined;
   const acquireTaskLease: NonNullable<Parameters<typeof preparePluginWorkspace>[2]["acquireTaskLease"]> = async workspace => {
     if (workspaceAcquisition) {
@@ -774,12 +1100,23 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     await controllerLease.assertOwned();
     input.signal?.throwIfAborted();
     workspaceAcquireStartedAtMs = Date.now();
+    notifyBeforeEnvironmentAcquireOnce(workspaceAcquireStartedAtMs);
     if (restartRecovery?.kind === "reattach_remote_runner" && restartRecovery.runId !== run.id)
       throw remoteRecoveryLeaseMismatch("workspace_preparation", "run_id");
-    const acquisition = await timeWorkspace("workspace_environment_acquire", () => envOrchestrator.acquireForRun({
-      ...environmentAcquisitionInput(workspace, resolvedWorkspace.projectId, resolvedWorkspace.additionalWorkspaces),
-      ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : {}),
-    }));
+    const acquisition = await timeWorkspace("workspace_environment_acquire", async () => {
+      const verifiedAccessProof = input.environment.preverifiedAccessPromise
+        ? await input.environment.preverifiedAccessPromise.catch(() => null)
+        : null;
+      return envOrchestrator.acquireForRun({
+        ...environmentAcquisitionInput(
+          workspace,
+          resolvedWorkspace.projectId,
+          resolvedWorkspace.additionalWorkspaces,
+          verifiedAccessProof,
+        ),
+        ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : {}),
+      });
+    });
     await controllerLease.assertOwned();
     if (retryCandidate) {
       const metadata = acquisition.lease.metadata;
@@ -801,12 +1138,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     issueId, runId: run.id, agentId: agent.id, responsibleUserId,
     existingWorkspaceId: providerFresh
       ? providerFresh.previousWorkspaceId
-      : detachedWorkspaceId
+      : detachedWorkspaceId || retiredRemoteWorkspace
         ? null
         : reusableExistingExecutionWorkspace?.id ?? issueRef?.executionWorkspaceId ?? null,
     ...(providerFresh ? { fresh: providerFresh, expectedBindingRevision: previousProviderBindingRevision } : {}),
     selectedProviderPluginId: projectExecutionWorkspacePolicy?.storageProviderPluginId ?? null,
     environment: selectedEnvironmentForConfig,
+    bindIssueWorkspace: !preserveIssueWorkspaceBinding,
     acquireTaskLease,
     onTaskPrepared: ensure => { ensureTaskWorkspace = ensure; },
     mode: requestedExecutionWorkspaceMode,
@@ -847,7 +1185,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       if (workspaceAcquisition) await releaseVerificationLease(workspaceAcquisition.lease.id);
       throw new RetryWorkspaceRefused();
     }
-    await recordVerifiedRetryWorkspace(db, run, issueId!, retryCandidate);
+    await recordVerifiedRetryWorkspace(db, run, issueId!, retryCandidate, context);
     if (workspaceAcquisition && selectedEnvironmentForConfig) {
       const providerLeaseId = workspaceAcquisition.lease.providerLeaseId;
       const placement = await envOrchestrator.confirmWorkspaceTaskPlacement(workspaceAcquisition, {
@@ -858,44 +1196,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       workspaceAcquisition = placement.acquisition;
     }
   }
-  const pluginPrepared = controllerOnly || remoteAuthority ? null : await preparePluginWorkspace(db, input.services.workspaceWorkers, pluginPrepareInput);
-
-  if (pluginTaskWorkspace && !pluginPrepared && !controllerOnly && !remoteAuthority
-    && selectedEnvironmentForConfig && !projectExecutionWorkspacePolicy?.storageProviderPluginId
-    && resolvedWorkspace.projectId && resolvedWorkspace.workspaceId) {
-    const environmentStorage = projectStorageForEnvironment(
-      selectedEnvironmentForConfig,
-      await listProjectWorkspaceProviders(db, agent.companyId),
-    );
-    if (environmentStorage?.pluginId) {
-      throw projectStorageEnvironmentIncompleteFailure({
-        message: `This project's workspace storage (Core / local) does not support the environment "${selectedEnvironmentForConfig.name}". Use an agent in a compatible environment, or choose a workspace source from a project for this environment.`,
-        projectId: resolvedWorkspace.projectId,
-        storageProviderPluginId: null,
-        environmentId: selectedEnvironmentForConfig.id,
-      });
-    }
-  }
-
-  const freshTaskReservationId = providerFresh && pluginTaskWorkspace && !pluginPrepared && issueId
-    ? await reserveFreshPluginTaskWorkspace({ db, companyId: agent.companyId, issueId, runId: run.id, agentId: agent.id,
-        fresh: providerFresh, responsibleUserId, expectedBindingRevision: previousProviderBindingRevision, owner: taskWorkspaceOwner!,
-        source: { projectId: resolvedWorkspace.projectId, projectWorkspaceId: resolvedWorkspace.workspaceId,
-          repoUrl: resolvedWorkspace.repoUrl, baseRef: resolvedWorkspace.repoRef } }) : null;
-  const freshTaskReservation = freshTaskReservationId ? await executionWorkspacesSvc.getStoredById(agent.companyId, freshTaskReservationId) : null;
-  const copyOnlyProvisioning = pluginPrepared || remoteAuthority ? true : await timeWorkspace("workspace_provision_policy", () => workspaceRequiresCopyOnlyProvisioning(db, {
-    companyId: agent.companyId,
-    task: issueRef ? { ...issueRef, workspaceSelection: input.task.workspaceSelection } : null,
-    sourceProjectId: resolvedWorkspace.projectId,
-    sourceWorkspaceId: resolvedWorkspace.workspaceId,
-    boundWorkspace: reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
-  }));
-  const skipHostProvision = copyOnlyProvisioning || hostProvisionDriver === "sandbox" || hostProvisionDriver === "ssh" || hostProvisionDriver === "plugin";
-  const hostExecutionWorkspaceConfig = controllerOnly ? {} :
-    stripHostWorkspaceProvision({
-      config: (fresh || useIsolatedTaskDirectory) && !remoteAuthority ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } } : mergedConfig,
-      skipHostProvision,
-    });
+  const rawHostExecutionWorkspaceConfig = controllerOnly ? {} :
+    (fresh || useIsolatedTaskDirectory || replacesUnusedFolder || keepsOwnTaskFolder) && !remoteAuthority
+      ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } }
+      : mergedConfig;
   const executionWorkspaceBase = {
     baseCwd: resolvedWorkspace.cwd,
     source: resolvedWorkspace.source,
@@ -905,29 +1209,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     repoRef: resolvedWorkspace.repoRef,
     additionalWorkspaces: resolvedWorkspace.additionalWorkspaces,
   } satisfies ExecutionWorkspaceInput;
-  const latestWorkspaceStrategyType = resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, hostExecutionWorkspaceConfig);
-  if (pluginTaskWorkspace && !pluginPrepared && latestWorkspaceStrategyType === "git_worktree") {
-    throw new WorkspaceValidationFailure("The selected plugin environment does not support Core Git worktree preparation.",
-      { reason: "plugin_workspace_strategy_unsupported" });
-  }
-  if (!pluginPrepared && !remoteAuthority) await timeWorkspace("workspace_base_validation", () => assertGitWorktreeBaseWorkspaceReady({
-    requestedExecutionWorkspaceMode,
-    config: hostExecutionWorkspaceConfig,
-    issue: issueRef,
-    base: executionWorkspaceBase,
-    anchor: {
-      baseCwdFallback: resolvedWorkspace.baseCwdFallback,
-      materializationFailures: resolvedWorkspace.materializationFailures,
-      localPathOnlyWorkspace: resolvedWorkspace.localPathOnlyWorkspace,
-    },
-  }));
-  const workspaceStrategyForFingerprint = parseObject(
-    hostExecutionWorkspaceConfig.workspaceStrategy,
-  );
-  const workspaceStrategyFingerprintValue =
-    Object.keys(workspaceStrategyForFingerprint).length > 0
-      ? workspaceStrategyForFingerprint
-      : null;
+  const latestWorkspaceStrategyType = resolveEffectiveWorkspaceStrategyType(requestedExecutionWorkspaceMode, rawHostExecutionWorkspaceConfig);
   const selectedEnvironmentConfigForFingerprint = parseObject(
     selectedEnvironmentForConfig?.config,
   );
@@ -956,24 +1238,251 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     lowTrustSandboxDriver: lowTrustPreflightEnvironmentDriver,
   };
   const workspaceFreshnessSource = resolvedWorkspace.freshnessSource ?? executionWorkspaceBase;
-  const latestWorkspaceConfigMetadata =
+  const pluginHostExecutionWorkspaceConfig = controllerOnly ? {} :
+    stripHostWorkspaceProvision({
+      config: rawHostExecutionWorkspaceConfig,
+      skipHostProvision: true,
+    });
+  const pluginWorkspaceStrategyForFingerprint = parseObject(
+    pluginHostExecutionWorkspaceConfig.workspaceStrategy,
+  );
+  const pluginWorkspaceStrategyFingerprintValue =
+    Object.keys(pluginWorkspaceStrategyForFingerprint).length > 0
+      ? pluginWorkspaceStrategyForFingerprint
+      : null;
+  const pluginLatestWorkspaceConfigMetadata =
     buildEffectiveRunWorkspaceConfigMetadata({
       mode: requestedExecutionWorkspaceMode,
       projectId: workspaceFreshnessSource.projectId,
       projectWorkspaceId: workspaceFreshnessSource.workspaceId,
       strategyType: latestWorkspaceStrategyType,
-      workspaceStrategy: workspaceStrategyFingerprintValue,
+      workspaceStrategy: pluginWorkspaceStrategyFingerprintValue,
       repoUrl: workspaceFreshnessSource.repoUrl,
       repoRef:
-        readNonEmptyString(workspaceStrategyForFingerprint.baseRef) ??
+        readNonEmptyString(pluginWorkspaceStrategyForFingerprint.baseRef) ??
         workspaceFreshnessSource.repoRef,
       configSnapshot,
       environment: workspaceEnvironmentFingerprint,
       realization: workspaceRealizationFingerprint,
       secretManifest,
     });
-  const inferredExistingWorkspaceConfigMetadata =
+  const pluginInferredExistingWorkspaceConfigMetadata =
     reusableExistingExecutionWorkspace
+      ? buildEffectiveRunWorkspaceConfigMetadata({
+          mode: issueExecutionWorkspaceModeForPersistedWorkspace(
+            reusableExistingExecutionWorkspace.mode,
+          ),
+          projectId: reusableExistingExecutionWorkspace.projectId,
+          projectWorkspaceId:
+            reusableExistingExecutionWorkspace.projectWorkspaceId,
+          strategyType: reusableExistingExecutionWorkspace.strategyType,
+          workspaceStrategy: pluginWorkspaceStrategyFingerprintValue
+            ? {
+                ...pluginWorkspaceStrategyFingerprintValue,
+                type: reusableExistingExecutionWorkspace.strategyType,
+                ...(reusableExistingExecutionWorkspace.baseRef
+                  ? { baseRef: reusableExistingExecutionWorkspace.baseRef }
+                  : {}),
+              }
+            : { type: reusableExistingExecutionWorkspace.strategyType },
+          repoUrl: reusableExistingExecutionWorkspace.repoUrl,
+          repoRef: reusableExistingExecutionWorkspace.baseRef,
+          configSnapshot: reusableExistingExecutionWorkspace.config,
+          environment: workspaceEnvironmentFingerprint,
+          realization: workspaceRealizationFingerprint,
+          secretManifest,
+          evaluatedAt: pluginLatestWorkspaceConfigMetadata.evaluatedAt,
+        })
+      : null;
+  const pluginWorkspaceConfigFreshness = resolveExecutionWorkspaceConfigFreshness({
+    hasExistingWorkspace:
+      requestedShouldReuseExisting &&
+      Boolean(reusableExistingExecutionWorkspace),
+    existingWorkspaceMetadata:
+      reusableExistingExecutionWorkspace?.metadata ?? null,
+    inferredMetadata: pluginInferredExistingWorkspaceConfigMetadata,
+    nextMetadata: pluginLatestWorkspaceConfigMetadata,
+    providerOwnedStorage: true,
+  });
+  const pluginWorkspaceReusePolicy =
+    resolveExecutionWorkspaceReuseProvisioningPolicy({
+      requestedShouldReuseExisting,
+      workspaceConfigFreshness: pluginWorkspaceConfigFreshness,
+    });
+  const knownExistingForPluginCheck =
+    !pluginPrepareInput.fresh && pluginPrepareInput.existingWorkspaceId
+      ? [reusableExistingExecutionWorkspace, existingExecutionWorkspace].find(
+          (candidate) => candidate?.id === pluginPrepareInput.existingWorkspaceId,
+        ) ?? null
+      : null;
+  const skipNonPluginWorkspacePrepare =
+    Boolean(
+      knownExistingForPluginCheck &&
+      knownExistingForPluginCheck.providerType !== "plugin" &&
+      !readWorkspaceProviderBinding(knownExistingForPluginCheck.metadata) &&
+      !knownExistingForPluginCheck.metadata?.workspaceProviderOwner,
+    ) ||
+    Boolean(
+      !pluginPrepareInput.existingWorkspaceId &&
+      !pluginPrepareInput.fresh &&
+      (!pluginPrepareInput.projectId || !pluginPrepareInput.projectWorkspaceId),
+    );
+  const canSkipMountedLiveWarmPluginPrepare = Boolean(
+    mountedLiveWarmPluginBinding &&
+      reusableExistingExecutionWorkspace &&
+      pluginWorkspaceConfigFreshness.action === "reuse" &&
+      !resolvedWorkspace.unusedSavedFolder &&
+      !fresh &&
+      (reusableExistingExecutionWorkspace.branchName ?? null) ===
+        (pluginPrepareInput.branchName ?? reusableExistingExecutionWorkspace.branchName ?? null),
+  );
+  const pluginPrepared = controllerOnly || remoteAuthority || skipNonPluginWorkspacePrepare
+    ? null
+    : canSkipMountedLiveWarmPluginPrepare && reusableExistingExecutionWorkspace
+      ? ({
+          ...reusableExistingExecutionWorkspace,
+          strategyType: reusableExistingExecutionWorkspace.strategyType,
+        } as unknown as NonNullable<Awaited<ReturnType<typeof preparePluginWorkspace>>>)
+      : await timeWorkspace("workspace_plugin_prepare", () => preparePluginWorkspace(db, input.services.workspaceWorkers, {
+    ...pluginPrepareInput,
+    ...(!resolvedWorkspace.unusedSavedFolder && !fresh
+      ? {
+          mergeMetadata: (prepared) => {
+            const baseMetadata = mergeExecutionWorkspaceMetadataForPersistence({
+              existingMetadata:
+                pluginWorkspaceReusePolicy.shouldRestoreExistingWorkspace
+                  ? (reusableExistingExecutionWorkspace?.metadata ?? null)
+                  : null,
+              source: executionWorkspaceBase.source,
+              createdByRuntime: false,
+              strategyType: prepared.strategyType as "git_worktree" | "project_primary",
+              configSnapshot,
+              shouldReuseExisting:
+                pluginWorkspaceReusePolicy.shouldRestoreExistingWorkspace,
+              shouldRefreshConfigSnapshot:
+                pluginWorkspaceReusePolicy.shouldRefreshWorkspaceConfigSnapshot,
+              workspaceConfigMetadata:
+                pluginWorkspaceReusePolicy.shouldPersistLatestWorkspaceConfigMetadata
+                  ? pluginLatestWorkspaceConfigMetadata
+                  : null,
+              baseRef: executionWorkspaceBase.repoRef,
+              baseRefSha: (prepared.metadata?.workspaceProviderBaseSha as string | null) ?? null,
+            });
+            const fingerprint = baseMetadata?.[WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY];
+            const instanceRoot =
+              pluginWorkspaceReusePolicy.shouldRestoreExistingWorkspace &&
+              typeof reusableExistingExecutionWorkspace?.metadata?.[
+                WORKTREE_INSTANCE_ROOT_METADATA_KEY
+              ] === "string"
+                ? reusableExistingExecutionWorkspace.metadata[
+                    WORKTREE_INSTANCE_ROOT_METADATA_KEY
+                  ]
+                : null;
+            return {
+              ...baseMetadata,
+              ...(prepared.metadata ?? {}),
+              ...(fingerprint !== undefined
+                ? { [WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY]: fingerprint }
+                : {}),
+              [CONTROLLER_PROVISION_COPY_ONLY]: true,
+              ...(instanceRoot ? { [WORKTREE_INSTANCE_ROOT_METADATA_KEY]: instanceRoot } : {}),
+            };
+          },
+        }
+      : {}),
+  }));
+
+  if (pluginTaskWorkspace && !pluginPrepared && !controllerOnly && !remoteAuthority && !detachedCrossStorageReview
+    && selectedEnvironmentForConfig && !projectExecutionWorkspacePolicy?.storageProviderPluginId
+    && resolvedWorkspace.projectId && resolvedWorkspace.workspaceId) {
+    const coreStorageCheck = evaluateProjectStorageEnvironment({
+      storageProviderPluginId: null,
+      providers: await listProjectWorkspaceProviders(db, agent.companyId),
+      environment: selectedEnvironmentForConfig,
+      adapterType: agent.adapterType,
+      guidance: "Use an agent in a compatible environment, or choose a workspace source from a project for this environment.",
+    });
+    if (!coreStorageCheck.compatible) {
+      throw projectStorageEnvironmentIncompleteFailure({
+        message: coreStorageCheck.error.message,
+        projectId: resolvedWorkspace.projectId,
+        storageProviderPluginId: null,
+        environmentId: selectedEnvironmentForConfig.id,
+      });
+    }
+  }
+
+  const freshTaskReservationId = providerFresh && pluginTaskWorkspace && !pluginPrepared && issueId
+    ? await reserveFreshPluginTaskWorkspace({ db, companyId: agent.companyId, issueId, runId: run.id, agentId: agent.id,
+        fresh: providerFresh, responsibleUserId, expectedBindingRevision: previousProviderBindingRevision, owner: taskWorkspaceOwner!,
+        source: { projectId: resolvedWorkspace.projectId, projectWorkspaceId: resolvedWorkspace.workspaceId,
+          repoUrl: resolvedWorkspace.repoUrl, baseRef: resolvedWorkspace.repoRef } }) : null;
+  const freshTaskReservation = freshTaskReservationId ? await executionWorkspacesSvc.getStoredById(agent.companyId, freshTaskReservationId) : null;
+  if (pluginTaskWorkspace && !pluginPrepared && latestWorkspaceStrategyType === "git_worktree") {
+    throw new WorkspaceValidationFailure("The selected plugin environment does not support Core Git worktree preparation.",
+      { reason: "plugin_workspace_strategy_unsupported" });
+  }
+  let copyOnlyProvisioning = true;
+  if (!pluginPrepared && !remoteAuthority) {
+    const [provisionPolicyResult, baseValidationResult] = await Promise.allSettled([
+      timeWorkspace("workspace_provision_policy", () => workspaceRequiresCopyOnlyProvisioning(db, {
+        companyId: agent.companyId,
+        task: issueRef ? { ...issueRef, workspaceSelection: effectiveWorkspaceSelection } : null,
+        sourceProjectId: resolvedWorkspace.projectId,
+        sourceWorkspaceId: resolvedWorkspace.workspaceId,
+        boundWorkspace: reusableExistingExecutionWorkspace ?? existingExecutionWorkspace,
+      })),
+      timeWorkspace("workspace_base_validation", () => assertGitWorktreeBaseWorkspaceReady({
+        requestedExecutionWorkspaceMode,
+        config: rawHostExecutionWorkspaceConfig,
+        issue: issueRef,
+        base: executionWorkspaceBase,
+        anchor: {
+          baseCwdFallback: resolvedWorkspace.baseCwdFallback,
+          materializationFailures: resolvedWorkspace.materializationFailures,
+          localPathOnlyWorkspace: resolvedWorkspace.localPathOnlyWorkspace,
+        },
+      })),
+    ]);
+    if (provisionPolicyResult.status === "rejected") throw provisionPolicyResult.reason;
+    if (baseValidationResult.status === "rejected") throw baseValidationResult.reason;
+    copyOnlyProvisioning = provisionPolicyResult.value;
+  }
+  const skipHostProvision = copyOnlyProvisioning || hostProvisionDriver === "sandbox" || hostProvisionDriver === "ssh" || hostProvisionDriver === "plugin";
+  const hostExecutionWorkspaceConfig = pluginPrepared
+    ? pluginHostExecutionWorkspaceConfig
+    : controllerOnly ? {} :
+      stripHostWorkspaceProvision({
+        config: rawHostExecutionWorkspaceConfig,
+        skipHostProvision,
+      });
+  const workspaceStrategyForFingerprint = parseObject(
+    hostExecutionWorkspaceConfig.workspaceStrategy,
+  );
+  const workspaceStrategyFingerprintValue =
+    Object.keys(workspaceStrategyForFingerprint).length > 0
+      ? workspaceStrategyForFingerprint
+      : null;
+  const latestWorkspaceConfigMetadata = pluginPrepared
+    ? pluginLatestWorkspaceConfigMetadata
+    : buildEffectiveRunWorkspaceConfigMetadata({
+        mode: requestedExecutionWorkspaceMode,
+        projectId: workspaceFreshnessSource.projectId,
+        projectWorkspaceId: workspaceFreshnessSource.workspaceId,
+        strategyType: latestWorkspaceStrategyType,
+        workspaceStrategy: workspaceStrategyFingerprintValue,
+        repoUrl: workspaceFreshnessSource.repoUrl,
+        repoRef:
+          readNonEmptyString(workspaceStrategyForFingerprint.baseRef) ??
+          workspaceFreshnessSource.repoRef,
+        configSnapshot,
+        environment: workspaceEnvironmentFingerprint,
+        realization: workspaceRealizationFingerprint,
+        secretManifest,
+      });
+  const inferredExistingWorkspaceConfigMetadata = pluginPrepared
+    ? pluginInferredExistingWorkspaceConfigMetadata
+    : reusableExistingExecutionWorkspace
       ? buildEffectiveRunWorkspaceConfigMetadata({
           mode: issueExecutionWorkspaceModeForPersistedWorkspace(
             reusableExistingExecutionWorkspace.mode,
@@ -1000,23 +1509,26 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           evaluatedAt: latestWorkspaceConfigMetadata.evaluatedAt,
         })
       : null;
-  const workspaceConfigFreshness = resolveExecutionWorkspaceConfigFreshness(
-    {
-      hasExistingWorkspace:
-        requestedShouldReuseExisting &&
-        Boolean(reusableExistingExecutionWorkspace),
-      existingWorkspaceMetadata:
-        reusableExistingExecutionWorkspace?.metadata ?? null,
-      inferredMetadata: inferredExistingWorkspaceConfigMetadata,
-      nextMetadata: latestWorkspaceConfigMetadata,
-      providerOwnedStorage: Boolean(pluginPrepared),
-    },
-  );
-  const workspaceReuseProvisioningPolicy =
-    resolveExecutionWorkspaceReuseProvisioningPolicy({
-      requestedShouldReuseExisting,
-      workspaceConfigFreshness,
-    });
+  const workspaceConfigFreshness = pluginPrepared
+    ? pluginWorkspaceConfigFreshness
+    : resolveExecutionWorkspaceConfigFreshness(
+        {
+          hasExistingWorkspace:
+            requestedShouldReuseExisting &&
+            Boolean(reusableExistingExecutionWorkspace),
+          existingWorkspaceMetadata:
+            reusableExistingExecutionWorkspace?.metadata ?? null,
+          inferredMetadata: inferredExistingWorkspaceConfigMetadata,
+          nextMetadata: latestWorkspaceConfigMetadata,
+          providerOwnedStorage: pluginTaskWorkspace || remoteAuthority,
+        },
+      );
+  const workspaceReuseProvisioningPolicy = pluginPrepared
+    ? pluginWorkspaceReusePolicy
+    : resolveExecutionWorkspaceReuseProvisioningPolicy({
+        requestedShouldReuseExisting,
+        workspaceConfigFreshness,
+      });
   if (pluginTaskWorkspace && !pluginPrepared && workspaceReuseProvisioningPolicy.shouldRestoreExistingWorkspace
     && reusableExistingExecutionWorkspace?.strategyType === "git_worktree") {
     throw new WorkspaceValidationFailure("The selected plugin environment cannot reuse a Core Git worktree.",
@@ -1060,6 +1572,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       beforeCopy: verifySourceAccess,
     });
     await verifySourceAccess();
+    if (replacesUnusedFolder) await addRepositoryWhenFolderHasNone(cwd);
     executionWorkspaceBase.baseCwd = cwd;
     resolvedWorkspace.cwd = cwd;
     await controllerLease.assertOwned();
@@ -1091,6 +1604,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
                 cwd: reusableExistingExecutionWorkspace.cwd!, agentId: agent.id, runId: run.id, sourceCwd,
               }) : undefined,
               skipHostProvision,
+              finishingAdmittedRun,
               db,
               base: executionWorkspaceBase,
               workspace: {
@@ -1232,6 +1746,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   ) => {
     if (
       controllerOnly || !issueId || !workspace || nativeRecoveryExecutionWorkspaceId ||
+      preserveIssueWorkspaceBinding ||
       (detachedWorkspaceId && !input.task.wasIssueAssignee)
     ) {
       return;
@@ -1337,6 +1852,8 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     }
   }
   const coreConfigFingerprint = baseExecutionWorkspaceMetadata?.[WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY];
+  const pendingFolderNotice = issueId && (resolvedWorkspace.unusedSavedFolder || fresh)
+    ? await nextPendingFolderNotice(db, { companyId: agent.companyId, issueId, unused: resolvedWorkspace.unusedSavedFolder }) : null;
   const nextExecutionWorkspaceMetadata = {
     ...baseExecutionWorkspaceMetadata,
     ...(pluginPrepared?.metadata ?? {}),
@@ -1345,6 +1862,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       : {}),
     ...(taskWorkspaceOwner && !pluginPrepared ? { runnerTaskWorkspaceOwner: taskWorkspaceOwner } : {}),
     ...(providerFresh && pluginTaskWorkspace && !pluginPrepared ? { runnerTaskFreshWorkspace: providerFresh } : {}),
+    ...(pendingFolderNotice ? { [PENDING_FOLDER_NOTICE_KEY]: pendingFolderNotice } : {}),
     ...(copyOnlyProvisioning ? { [CONTROLLER_PROVISION_COPY_ONLY]: true } : {}),
     ...(persistedWorktreeInstanceRoot
       ? {
@@ -1358,6 +1876,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   const branchNameForInitialPersistence =
     pendingForwardBranchReconcile?.recordedBranchName ??
     executionWorkspace.branchName;
+  let deferredWorkspaceLastUsedTouchPromise: Promise<ExecutionWorkspace | null> | null = null;
   // A workspace created by this admission may inherit its parent's repository
   // requests (never its files); see executionWorkspaceRepositoryService.
   let createdExecutionWorkspaceThisRun = false;
@@ -1374,6 +1893,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         projectId: remoteSourceState.value!.projectId, projectWorkspaceId: remoteSourceState.value!.projectWorkspaceId,
         existingWorkspaceId: reusableExistingExecutionWorkspace?.id ?? existingExecutionWorkspace?.id ?? null,
         source: remoteSourceState.value!.source,
+        bindIssueWorkspace: !preserveIssueWorkspaceBinding,
         ...(remoteFresh?.mode === "fresh_isolated_workspace" ? {
           fresh: { attemptId: remoteFresh.retryIntentId, previousWorkspaceId: remoteFreshBinding!.workspaceId,
             expectedBindingRevision: remoteFreshBinding!.revision },
@@ -1386,8 +1906,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
           deferralAttempt: run.scheduledRetryReason === WORKSPACE_BUSY_RETRY_REASON ? run.scheduledRetryAttempt ?? 0 : 0,
           wasIssueAssignee: input.task.wasIssueAssignee, holderEnded: error.writer.ended === true });
       });
-      persistedExecutionWorkspace = await executionWorkspacesSvc.getStoredById(agent.companyId, reserved.id);
-      if (!persistedExecutionWorkspace?.cwd) throw new Error("remote_workspace_reservation_missing");
+      if (!reserved?.cwd) throw new Error("remote_workspace_reservation_missing");
       persistedExecutionWorkspace = await executionWorkspacesSvc.update(reserved.id, {
         metadata: { ...reserved.metadata, ...nextExecutionWorkspaceMetadata,
           remoteWorkspace: reserved.metadata?.remoteWorkspace },
@@ -1395,35 +1914,116 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       if (!persistedExecutionWorkspace?.cwd) throw new Error("remote_workspace_reservation_missing");
       executionWorkspace.cwd = persistedExecutionWorkspace.cwd;
       resolvedWorkspace.cwd = executionWorkspace.cwd;
-    } else persistedExecutionWorkspace =
-      pluginPrepared ? await executionWorkspacesSvc.update(pluginPrepared.id, { metadata: nextExecutionWorkspaceMetadata }) :
-      freshTaskReservation ? await executionWorkspacesSvc.update(freshTaskReservation.id, { metadata: nextExecutionWorkspaceMetadata }) :
+    } else if (pluginPrepared) {
+      if (isDeepStrictEqual(pluginPrepared.metadata ?? null, nextExecutionWorkspaceMetadata)) {
+        persistedExecutionWorkspace = toExecutionWorkspace(pluginPrepared);
+      } else if (
+        canSkipMountedLiveWarmPluginPrepare &&
+        reusableExistingExecutionWorkspace &&
+        pluginWorkspaceConfigFreshness.action === "reuse"
+      ) {
+        const now = new Date();
+        const priorTouchAt =
+          reusableExistingExecutionWorkspace.lastUsedAt ??
+          reusableExistingExecutionWorkspace.updatedAt;
+        const recentLastUsed =
+          priorTouchAt instanceof Date &&
+          now.getTime() - priorTouchAt.getTime() < 60_000;
+        persistedExecutionWorkspace = {
+          ...reusableExistingExecutionWorkspace,
+          metadata: nextExecutionWorkspaceMetadata,
+          lastUsedAt:
+            recentLastUsed && reusableExistingExecutionWorkspace.lastUsedAt
+              ? reusableExistingExecutionWorkspace.lastUsedAt
+              : now,
+          updatedAt: recentLastUsed ? reusableExistingExecutionWorkspace.updatedAt : now,
+        };
+        if (!recentLastUsed) {
+          deferredWorkspaceLastUsedTouchPromise = timeWorkspace("workspace_record_update", () =>
+            executionWorkspacesSvc.update(pluginPrepared.id, {
+              lastUsedAt: now,
+              metadata: nextExecutionWorkspaceMetadata,
+            }),
+          );
+          deferredWorkspaceLastUsedTouchPromise.catch(() => undefined);
+        } else {
+          deferredWorkspaceLastUsedTouchPromise = Promise.resolve(persistedExecutionWorkspace);
+        }
+      } else {
+        persistedExecutionWorkspace = await timeWorkspace("workspace_record_update", () => executionWorkspacesSvc.update(pluginPrepared.id, { metadata: nextExecutionWorkspaceMetadata }));
+      }
+    } else if (freshTaskReservation) {
+      persistedExecutionWorkspace = await executionWorkspacesSvc.update(freshTaskReservation.id, { metadata: nextExecutionWorkspaceMetadata });
+    } else if (
       resolvedWorkspaceReusePolicy.shouldRestoreExistingWorkspace &&
       reusableExistingExecutionWorkspace
-        ? await timeWorkspace("workspace_record_update", () => executionWorkspacesSvc.update(
-            reusableExistingExecutionWorkspace.id,
-            {
-              cwd: executionWorkspace.cwd,
-              repoUrl: executionWorkspace.repoUrl,
-              baseRef: executionWorkspace.repoRef,
-              branchName: branchNameForInitialPersistence,
-              providerType: pluginTaskWorkspace ? "adapter_managed" :
-                executionWorkspace.strategy === "git_worktree"
-                  ? "git_worktree"
-                  : "local_fs",
-              providerRef: executionWorkspace.worktreePath,
-              status: "active",
-              lastUsedAt: new Date(),
-              metadata: nextExecutionWorkspaceMetadata,
-              projectWorkspaceId:
-                reconcileReusedExecutionWorkspaceProjectWorkspaceId(
-                  reusableExistingExecutionWorkspace.projectWorkspaceId,
-                  resolvedProjectWorkspaceId,
-                ),
-            },
-          ))
-        : !controllerOnly && !persistedNativeExecutionInput && (resolvedProjectId || issueRef)
-          ? await timeWorkspace("workspace_record_create", () => (createdExecutionWorkspaceThisRun = true, executionWorkspacesSvc.create({
+    ) {
+      const expectedProviderType = pluginTaskWorkspace
+        ? "adapter_managed"
+        : executionWorkspace.strategy === "git_worktree"
+          ? "git_worktree"
+          : "local_fs";
+      const expectedProjectWorkspaceId = reconcileReusedExecutionWorkspaceProjectWorkspaceId(
+        reusableExistingExecutionWorkspace.projectWorkspaceId,
+        resolvedProjectWorkspaceId,
+      );
+      const now = new Date();
+      const stripLastEvaluatedAt = (meta: Record<string, unknown> | null | undefined) => {
+        if (!meta || typeof meta !== "object") return meta ?? null;
+        const fp = meta[WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY];
+        if (!fp || typeof fp !== "object" || Array.isArray(fp)) return meta;
+        const {
+          evaluatedAt: _evaluatedAt,
+          lastEvaluatedAt: _lastEvaluatedAt,
+          ...restFp
+        } = fp as Record<string, unknown>;
+        return { ...meta, [WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY]: restFp };
+      };
+      const onlyLastUsedChanged =
+        reusableExistingExecutionWorkspace.status === "active" &&
+        reusableExistingExecutionWorkspace.cwd === executionWorkspace.cwd &&
+        reusableExistingExecutionWorkspace.repoUrl === executionWorkspace.repoUrl &&
+        reusableExistingExecutionWorkspace.baseRef === executionWorkspace.repoRef &&
+        reusableExistingExecutionWorkspace.branchName === branchNameForInitialPersistence &&
+        reusableExistingExecutionWorkspace.providerType === expectedProviderType &&
+        (reusableExistingExecutionWorkspace.providerRef ?? null) === (executionWorkspace.worktreePath ?? null) &&
+        (reusableExistingExecutionWorkspace.projectWorkspaceId ?? null) === (expectedProjectWorkspaceId ?? null) &&
+        isDeepStrictEqual(
+          stripLastEvaluatedAt(reusableExistingExecutionWorkspace.metadata),
+          stripLastEvaluatedAt(nextExecutionWorkspaceMetadata),
+        );
+      if (onlyLastUsedChanged) {
+        persistedExecutionWorkspace = {
+          ...reusableExistingExecutionWorkspace,
+          metadata: nextExecutionWorkspaceMetadata,
+          lastUsedAt: now,
+          updatedAt: now,
+        };
+        deferredWorkspaceLastUsedTouchPromise = timeWorkspace("workspace_record_update", () =>
+          executionWorkspacesSvc.update(reusableExistingExecutionWorkspace.id, {
+            lastUsedAt: now,
+            metadata: nextExecutionWorkspaceMetadata,
+          }),
+        );
+        deferredWorkspaceLastUsedTouchPromise.catch(() => undefined);
+      } else {
+        persistedExecutionWorkspace = await timeWorkspace("workspace_record_update", () =>
+          executionWorkspacesSvc.update(reusableExistingExecutionWorkspace.id, {
+            cwd: executionWorkspace.cwd,
+            repoUrl: executionWorkspace.repoUrl,
+            baseRef: executionWorkspace.repoRef,
+            branchName: branchNameForInitialPersistence,
+            providerType: expectedProviderType,
+            providerRef: executionWorkspace.worktreePath,
+            status: "active",
+            lastUsedAt: now,
+            metadata: nextExecutionWorkspaceMetadata,
+            projectWorkspaceId: expectedProjectWorkspaceId,
+          }),
+        );
+      }
+    } else if (!controllerOnly && !persistedNativeExecutionInput && (resolvedProjectId || issueRef)) {
+      persistedExecutionWorkspace = await timeWorkspace("workspace_record_create", () => (createdExecutionWorkspaceThisRun = true, executionWorkspacesSvc.create({
               companyId: agent.companyId,
               projectId: resolvedProjectId,
               projectWorkspaceId: resolvedProjectWorkspaceId,
@@ -1457,8 +2057,10 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
               lastUsedAt: new Date(),
               openedAt: new Date(),
               metadata: nextExecutionWorkspaceMetadata,
-            })))
-          : null;
+            })));
+    } else {
+      persistedExecutionWorkspace = null;
+    }
   } catch (error) {
     if (executionWorkspace.created) {
       try {
@@ -1512,56 +2114,159 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     }
     throw error;
   }
-  await timeWorkspace("workspace_operation_binding", () => workspaceOperationRecorder.attachExecutionWorkspaceId(
-    persistedExecutionWorkspace?.id ?? null,
-  ));
-  await timeWorkspace("workspace_config_recording", () => recordWorkspaceConfigFreshnessOperation({
-    recorder: workspaceOperationRecorder,
-    runId: run.id,
-    decision: workspaceConfigFreshness,
-    hasExistingWorkspace: Boolean(reusableExistingExecutionWorkspace),
-    reuseRequested: requestedShouldReuseExisting,
-    workspaceReused: Boolean(reusedExecutionWorkspace),
-    configSnapshotRefreshed:
-      resolvedWorkspaceReusePolicy.shouldRefreshWorkspaceConfigSnapshot,
-    previousWorkspaceId:
-      workspaceReuseRequest.requestedExecutionWorkspaceId,
-    activeWorkspaceId: persistedExecutionWorkspace?.id ?? null,
-  }));
-  if (
+  const operationAndConfigPromise = timeWorkspace("workspace_operation_binding", () =>
+    workspaceOperationRecorder.attachExecutionWorkspaceId(persistedExecutionWorkspace?.id ?? null),
+  ).then(() =>
+    timeWorkspace("workspace_config_recording", () => recordWorkspaceConfigFreshnessOperation({
+      recorder: workspaceOperationRecorder,
+      runId: run.id,
+      decision: workspaceConfigFreshness,
+      hasExistingWorkspace: Boolean(reusableExistingExecutionWorkspace),
+      reuseRequested: requestedShouldReuseExisting,
+      workspaceReused: Boolean(reusedExecutionWorkspace),
+      configSnapshotRefreshed:
+        resolvedWorkspaceReusePolicy.shouldRefreshWorkspaceConfigSnapshot,
+      previousWorkspaceId:
+        workspaceReuseRequest.requestedExecutionWorkspaceId,
+      activeWorkspaceId: persistedExecutionWorkspace?.id ?? null,
+    })),
+  );
+  const previousWorkspaceIdlePromise =
     reusableExistingExecutionWorkspace &&
     persistedExecutionWorkspace &&
     reusableExistingExecutionWorkspace.id !==
       persistedExecutionWorkspace.id &&
     reusableExistingExecutionWorkspace.status === "active"
-  ) {
-    await timeWorkspace("workspace_record_update", () => executionWorkspacesSvc.update(
-      reusableExistingExecutionWorkspace.id,
-      {
-        status: "idle",
-        cleanupReason: null,
-      },
-    ));
+      ? timeWorkspace("workspace_record_update", () => executionWorkspacesSvc.update(
+          reusableExistingExecutionWorkspace.id,
+          {
+            status: "idle",
+            cleanupReason: null,
+          },
+        ))
+      : Promise.resolve(null);
+  const shouldRunTaskRepositoryAdmission =
+    !pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && !detachedCrossStorageReview && Boolean(persistedExecutionWorkspace) && Boolean(issueId) && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId;
+  const shouldPrepareProjectRepositories =
+    !pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && Boolean(executionWorkspace.projectId)
+    && (resolvedWorkspace.source === "project_primary" || Boolean(reusableExistingExecutionWorkspace?.projectWorkspaceId))
+    && !resolvedWorkspace.baseCwdFallback && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId;
+  const overlapRunContextUpdate =
+    (Boolean(persistedExecutionWorkspace) || input.pendingLedgerScope != null) &&
+    !shouldRunTaskRepositoryAdmission &&
+    !shouldPrepareProjectRepositories;
+  if (overlapRunContextUpdate && persistedExecutionWorkspace) {
+    context.executionWorkspaceId = persistedExecutionWorkspace.id;
   }
-  await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
+      const buildRunPatch = () => ({
+        contextSnapshot: context,
+        ...(input.pendingLedgerScope != null
+          ? {
+              usageJson: sql`coalesce(${heartbeatRuns.usageJson}, '{}'::jsonb) || ${JSON.stringify({ ledgerScope: input.pendingLedgerScope })}::jsonb`,
+            }
+          : {}),
+        updatedAt: new Date(),
+      });
+      const canDeferCleanReuseWritesDuringAcquire = Boolean(
+        overlapRunContextUpdate &&
+          !providerApiPlacement &&
+          deferredWorkspaceLastUsedTouchPromise !== null &&
+          workspaceConfigFreshness.action === "reuse" &&
+          reusableExistingExecutionWorkspace &&
+          persistedExecutionWorkspace &&
+          reusableExistingExecutionWorkspace.id === persistedExecutionWorkspace.id &&
+          !input.pendingIssueResponsibleUserId &&
+          (preserveIssueWorkspaceBinding ||
+            (issueExecutionWorkspaceIdForRun === persistedExecutionWorkspace.id &&
+              (!resolvedProjectWorkspaceId || issueProjectWorkspaceIdForRun === resolvedProjectWorkspaceId) &&
+              issueExecutionWorkspacePreferenceForRun === "reuse_existing")),
+      );
+      const canDeferCleanReuseWritesToRunSettlement = Boolean(
+        canSkipMountedLiveWarmPluginPrepare &&
+          canDeferCleanReuseWritesDuringAcquire &&
+          input.deferEnvironmentActivityLogToRunSettlement === true &&
+          input.pendingLedgerScope == null,
+      );
+      const runContextUpdatePromise =
+        overlapRunContextUpdate && !canDeferCleanReuseWritesToRunSettlement
+          ? db
+              .update(heartbeatRuns)
+              .set(buildRunPatch())
+              .where(eq(heartbeatRuns.id, run.id))
+              .execute()
+          : Promise.resolve(null);
+      if (canDeferCleanReuseWritesDuringAcquire) {
+        runContextUpdatePromise.catch(() => undefined);
+      }
+      const pendingIssueResponsibleUserPromise =
+        input.pendingIssueResponsibleUserId && issueId
+          ? db
+              .update(issues)
+              .set({ responsibleUserId: input.pendingIssueResponsibleUserId, updatedAt: new Date() })
+              .where(
+                and(
+                  eq(issues.companyId, agent.companyId),
+                  eq(issues.id, issueId),
+                  isNull(issues.responsibleUserId),
+                ),
+              )
+              .execute()
+          : Promise.resolve(null);
+      pendingIssueResponsibleUserPromise.catch(() => undefined);
+      const issueBindingPromise = canDeferCleanReuseWritesDuringAcquire
+        ? Promise.resolve(undefined)
+        : bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
+      const settlePreAcquireWorkspaceWrites = async () => {
+        const [
+          operationAndConfigResult,
+          previousWorkspaceIdleResult,
+          issueBindingResult,
+          runContextUpdateResult,
+          deferredLastUsedTouchResult,
+          pendingIssueResponsibleUserResult,
+        ] = await Promise.allSettled([
+          operationAndConfigPromise,
+          previousWorkspaceIdlePromise,
+          issueBindingPromise,
+          runContextUpdatePromise,
+          deferredWorkspaceLastUsedTouchPromise ?? Promise.resolve(null),
+          pendingIssueResponsibleUserPromise,
+        ]);
+        if (deferredLastUsedTouchResult.status === "rejected") throw deferredLastUsedTouchResult.reason;
+        if (deferredLastUsedTouchResult.value) {
+          persistedExecutionWorkspace = deferredLastUsedTouchResult.value;
+        }
+        if (operationAndConfigResult.status === "rejected") throw operationAndConfigResult.reason;
+        if (previousWorkspaceIdleResult.status === "rejected") throw previousWorkspaceIdleResult.reason;
+        if (issueBindingResult.status === "rejected") throw issueBindingResult.reason;
+        if (runContextUpdateResult.status === "rejected") throw runContextUpdateResult.reason;
+        if (pendingIssueResponsibleUserResult.status === "rejected") throw pendingIssueResponsibleUserResult.reason;
+      };
+      let deferredCleanReuseWritesSettled = false;
+      if (!canDeferCleanReuseWritesDuringAcquire) {
+        await settlePreAcquireWorkspaceWrites();
+        deferredCleanReuseWritesSettled = true;
+      }
   const projectRepositoryPaths: string[] = [];
   if (remoteAuthority) projectRepositoryPaths.push(...(remoteSourceState.value?.source.repositories ?? [])
     .filter(repository => !repository.readOnly).map(repository => repository.relativePath));
-  if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && !controllerOnly && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+  const repositoryRowsPromise = shouldPrepareProjectRepositories
+    ? db.select().from(projectWorkspaces).where(and(
+        eq(projectWorkspaces.companyId, agent.companyId),
+        eq(projectWorkspaces.projectId, executionWorkspace.projectId!),
+      )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id)).then((rows) => rows)
+    : null;
+  repositoryRowsPromise?.catch(() => undefined);
+  if (shouldRunTaskRepositoryAdmission) {
     const taskRepositories = await timeWorkspace("workspace_repository_admission", () =>
       executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId,
-        issueId, workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd,
+        issueId: issueId!, workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd,
         agentId: agent.id, runId: run.id, responsibleUserId,
         inheritRepositorySelections: createdExecutionWorkspaceThisRun && !resolvedProjectWorkspaceId }));
     projectRepositoryPaths.push(...taskRepositories.map(repository => repository.relativePath));
   }
-  if (!pluginPrepared && !pluginTaskWorkspace && !remoteAuthority && executionWorkspace.projectId
-    && (resolvedWorkspace.source === "project_primary" || Boolean(reusableExistingExecutionWorkspace?.projectWorkspaceId))
-    && !resolvedWorkspace.baseCwdFallback && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
-    const repositoryRows = await db.select().from(projectWorkspaces).where(and(
-      eq(projectWorkspaces.companyId, agent.companyId),
-      eq(projectWorkspaces.projectId, executionWorkspace.projectId),
-    )).orderBy(asc(projectWorkspaces.createdAt), asc(projectWorkspaces.id));
+  if (shouldPrepareProjectRepositories && repositoryRowsPromise) {
+    const repositoryRows = await repositoryRowsPromise;
     const repositories = await timeWorkspace("workspace_project_repositories", () => prepareProjectRepositoryWorkspaces({
       cwd: executionWorkspace.cwd,
       anchorRepoUrl: executionWorkspace.repoUrl,
@@ -1591,14 +2296,13 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       repoRef: preparedRefs.has(source.id) ? preparedRefs.get(source.id)! : readNonEmptyString(source.repoRef),
     }));
   }
-  if (persistedExecutionWorkspace) {
-    context.executionWorkspaceId = persistedExecutionWorkspace.id;
+  if ((persistedExecutionWorkspace || input.pendingLedgerScope != null) && !overlapRunContextUpdate) {
+    if (persistedExecutionWorkspace) {
+      context.executionWorkspaceId = persistedExecutionWorkspace.id;
+    }
     await db
       .update(heartbeatRuns)
-      .set({
-        contextSnapshot: context,
-        updatedAt: new Date(),
-      })
+      .set(buildRunPatch())
       .where(eq(heartbeatRuns.id, run.id));
   }
   if (providerApiPlacement) {
@@ -1614,14 +2318,44 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
         lease: null, workspaceRealization: null },
       environmentRealizeEndedAtMs: Date.now(), workspaceRealization: null,
       executionTarget: null, workspaceRestoreSource: null,
+      deferredEnvironmentActivityLogPromise: undefined as Promise<void> | undefined,
     };
   }
   const environmentAcquireStartedAtMs = workspaceAcquireStartedAtMs ?? Date.now();
+  notifyBeforeEnvironmentAcquireOnce(environmentAcquireStartedAtMs);
   let acquiredEnvironment: Awaited<
     ReturnType<typeof envOrchestrator.acquireForRun>
-  >;
+  > | undefined;
   try {
-    await controllerLease.assertOwned();
+    const attachedWarmCandidate =
+      agent.adapterType === "paperclip_runner" &&
+      selectedEnvironmentForConfig?.driver === "plugin" &&
+      !workspaceAcquisition &&
+      !runOptions.nativeRestartRecovery &&
+      !runOptions.nativeLeaseOwner &&
+      issueId
+        ? findUnreleasedIdleWarmSessionForWorkspace({
+            companyId: agent.companyId,
+            agentId: agent.id,
+            issueId,
+            executionWorkspaceId: persistedExecutionWorkspace?.id ?? null,
+            environmentId: selectedEnvironmentForConfig.id,
+          })
+        : null;
+    const canRelyOnFastRotateControllerFence = Boolean(
+      attachedWarmCandidate?.pluginTaskId &&
+        hasAttachedTaskRunner(attachedWarmCandidate.pluginTaskId) &&
+        (run.runtimeMode === "native" ||
+          !run.controllerBootId ||
+          (run.controllerBootId === legacyControllerBootId &&
+            (run.controllerLeaseExpiresAt?.getTime() ?? 0) - Date.now() >
+              2 * LEGACY_CONTROLLER_RENEW_MS)),
+    );
+    if (!canRelyOnFastRotateControllerFence) {
+      await controllerLease.assertOwned();
+    } else {
+      input.signal?.throwIfAborted();
+    }
     const remoteRecovery = runOptions.nativeRestartRecovery?.kind === "reattach_remote_runner"
       ? runOptions.nativeRestartRecovery : null;
     const sandboxRecovery = remoteRecovery && remoteRecovery.remote.kind !== "plugin_task" ? remoteRecovery.remote : null;
@@ -1640,20 +2374,24 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     }
     // A same-run resume whose inherited runner identity was retired keeps the
     // run's own retained sandbox, so its workspace and allocation carry over.
-    // A same-run bootstrap restart likewise returns to the sandbox that holds
-    // this run's own unsaved remote workspace copy. A new sandbox could not
-    // take over that copy until a separate recovery saved it.
-    const ownUnsavedAllocation = runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
-      && runOptions.nativeRestartRecovery.runId === run.id && remoteAuthority && !pluginRecovery
+    // Any other same-run retry (a bootstrap restart after a server restart, or
+    // a resume claim after the sandbox transport dropped during bootstrap)
+    // likewise returns to the sandbox that holds this run's own unsaved remote
+    // workspace copy. A new sandbox could not take over that copy until a
+    // separate recovery saved it.
+    const sameRunResume = Boolean(runOptions.nativeLeaseOwner) && !runOptions.nativeRestartRecovery;
+    const sameRunRetry = sameRunResume || (runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
+      && runOptions.nativeRestartRecovery.runId === run.id);
+    const ownUnsavedAllocation = sameRunRetry && remoteAuthority && !pluginRecovery
       && selectedEnvironmentForConfig?.driver === "sandbox"
       ? readRemoteWorkspaceAuthority(persistedExecutionWorkspace?.metadata) : null;
-    const retainedSandbox = runOptions.nativeLeaseOwner && !runOptions.nativeRestartRecovery
-      ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson))
-      : ownUnsavedAllocation?.dirty && ownUnsavedAllocation.writerRunId === run.id && ownUnsavedAllocation.location
-        && ownUnsavedAllocation.location.environmentId === selectedEnvironmentForConfig?.id
-        ? { leaseId: ownUnsavedAllocation.location.leaseId, providerLeaseId: ownUnsavedAllocation.location.providerLeaseId,
-          remoteCwd: ownUnsavedAllocation.location.remoteCwd }
-        : null;
+    const ownUnsavedSandbox = ownUnsavedAllocation?.dirty && ownUnsavedAllocation.writerRunId === run.id
+      && ownUnsavedAllocation.location && ownUnsavedAllocation.location.environmentId === selectedEnvironmentForConfig?.id
+      ? { leaseId: ownUnsavedAllocation.location.leaseId, providerLeaseId: ownUnsavedAllocation.location.providerLeaseId,
+        remoteCwd: ownUnsavedAllocation.location.remoteCwd }
+      : null;
+    const retainedSandbox = (sameRunResume ? readInheritedRunnerRetainedSandbox(parseObject(run.runnerProfileJson)) : null)
+      ?? ownUnsavedSandbox;
     const acquireRetainedOrNew = async (input: Parameters<typeof envOrchestrator.acquireForRun>[0]) => {
       if (!retainedSandbox) return envOrchestrator.acquireForRun(input);
       try {
@@ -1669,16 +2407,36 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     if (workspaceAcquisition && workspaceAcquisition.lease.executionWorkspaceId !== persistedExecutionWorkspace?.id)
       throw new Error("Workspace Launcher lease changed before task admission");
     input.signal?.throwIfAborted();
-    acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", () => acquireRetainedOrNew({
-      ...environmentAcquisitionInput(persistedExecutionWorkspace, executionWorkspace.projectId, executionWorkspace.additionalWorkspaces),
-      ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
-        leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
-        providerLeaseId: sandboxRecovery.providerLeaseId,
-        remoteCwd: sandboxRecovery.remoteCwd,
-      } } : {}),
-    }));
-    await controllerLease.assertOwned();
+    acquiredEnvironment = workspaceAcquisition ?? await timeWorkspace("workspace_environment_acquire", async () => {
+      const verifiedAccessProof = input.environment.preverifiedAccessPromise
+        ? await input.environment.preverifiedAccessPromise.catch(() => null)
+        : null;
+      return acquireRetainedOrNew({
+        ...environmentAcquisitionInput(
+          persistedExecutionWorkspace,
+          executionWorkspace.projectId,
+          executionWorkspace.additionalWorkspaces,
+          verifiedAccessProof,
+        ),
+        deferActivityLog: true,
+        ...(canRelyOnFastRotateControllerFence
+          ? { onBeforeSlowAcquire: () => controllerLease.assertOwned() }
+          : {}),
+        ...(pluginRecovery ? { reattachRemoteLease: pluginRecovery } : sandboxRecovery && (recoveryWorkspace || remoteRecoveryLocation) ? { reattachRemoteLease: {
+          leaseId: (remoteRecoveryLocation ?? recoveryWorkspace)!.leaseId,
+          providerLeaseId: sandboxRecovery.providerLeaseId,
+          remoteCwd: sandboxRecovery.remoteCwd,
+        } } : {}),
+      });
+    });
+    if (!isFastRotatedControllerFencedLease(acquiredEnvironment.lease)) {
+      await controllerLease.assertOwned();
+    }
     input.signal?.throwIfAborted();
+    if (!deferredCleanReuseWritesSettled && !canDeferCleanReuseWritesToRunSettlement) {
+      await settlePreAcquireWorkspaceWrites();
+      deferredCleanReuseWritesSettled = true;
+    }
     nativeRunnerPreparationSpans.push({
       name: "environment.acquire",
       parentName: "task.provider_session",
@@ -1687,6 +2445,11 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       attributes: { adapter: agent.adapterType },
     });
   } catch (error) {
+    if (!deferredCleanReuseWritesSettled) {
+      await settlePreAcquireWorkspaceWrites().catch(() => {});
+      deferredCleanReuseWritesSettled = true;
+    }
+    await acquiredEnvironment?.activityLogPromise?.catch(() => {});
     nativeRunnerPreparationSpans.push({
       name: "environment.acquire",
       parentName: "task.provider_session",
@@ -1698,7 +2461,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     throw error;
   }
   const selectedEnvironment = acquiredEnvironment.environment;
-  assertAllowedEnvironment(selectedEnvironment);
+  try {
+    assertAllowedEnvironment(selectedEnvironment);
+  } catch (error) {
+    await acquiredEnvironment.activityLogPromise?.catch(() => {});
+    throw error;
+  }
   let activeEnvironmentLease = {
     environment: acquiredEnvironment.environment,
     lease: acquiredEnvironment.lease,
@@ -1735,6 +2503,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       environment: selectedEnvironment,
       lease: activeEnvironmentLease.lease,
       sandboxLeaseAcquisition: acquiredEnvironment.sandboxLeaseAcquisition,
+      ...(acquiredEnvironment.preResolvedSandboxConfig ? { preResolvedSandboxConfig: acquiredEnvironment.preResolvedSandboxConfig } : {}),
       adapterType: agent.adapterType,
       companyId: agent.companyId,
       issueId: issueId ?? null,
@@ -1747,6 +2516,9 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       assertOwned: remoteAuthority ? assertRemotePreparationOwned : controllerLease.assertOwned,
       duplexObservabilityRecorder,
     }));
+    if (!input.deferEnvironmentActivityLogToRunSettlement) {
+      await acquiredEnvironment.activityLogPromise;
+    }
     nativeRunnerPreparationSpans.push({
       name: "environment.workspace.realize",
       parentName: "task.provider_session",
@@ -1755,6 +2527,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       attributes: { driver: selectedEnvironment.driver },
     });
   } catch (error) {
+    await acquiredEnvironment.activityLogPromise?.catch(() => {});
     nativeRunnerPreparationSpans.push({
       name: "environment.workspace.realize",
       parentName: "task.provider_session",
@@ -1779,6 +2552,14 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
   await bindIssueToPersistedExecutionWorkspace(persistedExecutionWorkspace);
   const workspaceRealization = realizationResult.workspaceRealization;
   const executionTarget = realizationResult.executionTarget;
+  assertLowTrustExecutionTarget({ resolution: trustPreset, executionTarget });
+  if (isHostExecutionTargetDeniedByPolicy({ policy: executionPolicy, controllerOnly,
+    startsNoHostProcess: adapterStartsNoHostProcess(agent.adapterType), executionTargetKind: executionTarget?.kind })) {
+    throw unprocessable(
+      "Instance execution policy forbids local execution (managed sandbox only), but this agent's adapter resolved to host execution. Use an adapter that runs in the platform-managed sandbox.",
+      { code: "managed_sandbox_requires_remote_execution_target" },
+    );
+  }
   if (ensureTaskWorkspace && executionTarget?.kind === "remote" && executionTarget.transport === "sandbox" && executionTarget.runnerTask) {
     if (executionTarget.leaseId !== acquiredEnvironment.lease.id) throw new Error("Workspace Launcher lease changed before task admission");
     const ensure = ensureTaskWorkspace;
@@ -1805,7 +2586,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
       return runnerTask(operation, options);
     };
   }
-  if (remoteAuthority && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
+  if (remoteAuthority && !detachedCrossStorageReview && persistedExecutionWorkspace && issueId && !persistedNativeExecutionInput && !nativeRecoveryExecutionWorkspaceId) {
     const repositories = await timeWorkspace("workspace_repository_admission", () =>
       executionWorkspacesSvc.prepareTaskRepositoriesForAdmission({ companyId: agent.companyId, issueId,
         workspaceId: persistedExecutionWorkspace!.id, cwd: executionWorkspace.cwd, agentId: agent.id, runId: run.id,
@@ -1845,7 +2626,7 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     // workspace that the fresh sync preparation will seed from.
     const reference = readNativeWorkspaceSyncReference(parseObject(run.runnerProfileJson).nativeWorkspaceSync);
     const cwd = reference
-      ? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
+      ? admittedCwd ?? await readNativeWorkspaceSyncLocalCwd({ companyId: agent.companyId, runId: run.id, workspaceId, reference })
       : nativeExecutionUsesTaskWorkspace(persistedNativeExecutionInput)
         && executionTarget?.kind !== "remote"
         ? persistedNativeExecutionInput.workspace.cwd
@@ -1853,9 +2634,22 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     await timeWorkspace("workspace_recovery_root", () => executionWorkspacesSvc.assertTaskRepositoryRecoveryBinding({ companyId: agent.companyId,
       issueId, workspaceId, cwd, agentId: agent.id, runId: run.id }));
   }
+  if (resolvedWorkspace.unusedSavedFolder) {
+    resolvedWorkspace.warnings.push(unusedFolderText(resolvedWorkspace.unusedSavedFolder, executionWorkspace));
+  }
   // Preserve the host-owned source before adapter context can share lease
   // metadata. A later copy-back failure must not adopt a rebound source.
   const workspaceRestoreSource = structuredClone(realizationResult.lease);
+  const deferredSettlementTasks: Array<Promise<unknown>> = [];
+  if (input.deferEnvironmentActivityLogToRunSettlement && acquiredEnvironment.activityLogPromise) {
+    deferredSettlementTasks.push(acquiredEnvironment.activityLogPromise);
+  }
+  if (!deferredCleanReuseWritesSettled && canDeferCleanReuseWritesToRunSettlement) {
+    const cleanReusePromise = settlePreAcquireWorkspaceWrites();
+    cleanReusePromise.catch(() => {});
+    deferredSettlementTasks.push(cleanReusePromise);
+    deferredCleanReuseWritesSettled = true;
+  }
   return {
     resolvedWorkspace,
     hostExecutionWorkspaceConfig,
@@ -1876,5 +2670,12 @@ async function prepareHeartbeatWorkspaceLocked(db: Db, input: HeartbeatWorkspace
     workspaceRealization,
     executionTarget,
     workspaceRestoreSource,
+    ...(deferredSettlementTasks.length > 0
+      ? {
+          deferredEnvironmentActivityLogPromise: Promise.all(deferredSettlementTasks).then(
+            () => undefined,
+          ),
+        }
+      : {}),
   };
 }

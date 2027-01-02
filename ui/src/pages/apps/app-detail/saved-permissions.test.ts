@@ -1,8 +1,10 @@
 import { describe, expect, it } from "vitest";
 import type { Agent, ToolCatalogEntry, ToolPolicy, ToolProfileConfiguration } from "@paperclipai/shared";
 import {
+  accessFrom,
   activeConnectionIntentProfiles,
   askFirstCatalogIds,
+  connectionRequiresInstall,
   extraApprovalRulesByCatalogId,
   formatActionExtraApproval,
   formattedExtraApprovalsByCatalogId,
@@ -477,5 +479,88 @@ describe("formatActionExtraApproval", () => {
     const largeReads = measure(500);
     expect(smallReads).toBeGreaterThan(0);
     expect(largeReads).toBeLessThan(smallReads * 10);
+  });
+});
+
+describe("accessFrom", () => {
+  function makeAppProfile(
+    bindings: Array<{ targetType: "company" | "agent"; targetId: string }>,
+  ): ToolProfileConfiguration {
+    return {
+      id: "profile-app-1",
+      companyId: "company-1",
+      profileKey: "app:conn-1",
+      name: "Make",
+      description: null,
+      status: "active",
+      defaultAction: "deny",
+      newToolsReviewedAt: null,
+      metadata: { source: "app_gallery_finish", connectionId: "conn-1" },
+      entries: [],
+      bindings: bindings.map((binding, index) => ({
+        id: `binding-${index}`,
+        companyId: "company-1",
+        profileId: "profile-app-1",
+        targetType: binding.targetType,
+        targetId: binding.targetId,
+        priority: 100,
+        metadata: { source: "app_gallery_finish" },
+        createdByAgentId: null,
+        createdByUserId: "user-1",
+        createdAt: new Date("2026-12-01T00:00:00Z"),
+        updatedAt: new Date("2026-12-01T00:00:00Z"),
+      })),
+      createdAt: new Date("2026-12-01T00:00:00Z"),
+      updatedAt: new Date("2026-12-01T00:00:00Z"),
+    } as ToolProfileConfiguration;
+  }
+
+  it("does not display an uninstalled agent as having access when the connection requires installs", () => {
+    const profile = makeAppProfile([{ targetType: "agent", targetId: "ceo-1" }]);
+    const emptyInstall = { onAll: false, agentIds: new Set<string>() };
+
+    expect(accessFrom(profile, emptyInstall, { requiresInstall: true })).toEqual({
+      mode: "specific",
+      agentIds: new Set(),
+    });
+  });
+
+  it("intersects stale company or agent profile bindings with active installs when installs are required", () => {
+    const companyProfile = makeAppProfile([{ targetType: "company", targetId: "company-1" }]);
+    const ceoOnlyInstall = { onAll: false, agentIds: new Set(["ceo-1"]) };
+    expect(accessFrom(companyProfile, ceoOnlyInstall, { requiresInstall: true })).toEqual({
+      mode: "specific",
+      agentIds: new Set(["ceo-1"]),
+    });
+
+    const twoAgentProfile = makeAppProfile([
+      { targetType: "agent", targetId: "ceo-1" },
+      { targetType: "agent", targetId: "eng-1" },
+    ]);
+    expect(accessFrom(twoAgentProfile, ceoOnlyInstall, { requiresInstall: true })).toEqual({
+      mode: "specific",
+      agentIds: new Set(["ceo-1"]),
+    });
+  });
+
+  it("preserves binding-only access for legacy connections that do not require installs", () => {
+    const profile = makeAppProfile([{ targetType: "agent", targetId: "ceo-1" }]);
+    const emptyInstall = { onAll: false, agentIds: new Set<string>() };
+
+    expect(accessFrom(profile, emptyInstall, { requiresInstall: false })).toEqual({
+      mode: "specific",
+      agentIds: new Set(["ceo-1"]),
+    });
+  });
+
+  it("computes connectionRequiresInstall consistently with the server access boundary", () => {
+    const emptyInstall = { onAll: false, agentIds: new Set<string>() };
+    const agentInstall = { onAll: false, agentIds: new Set(["ceo-1"]) };
+
+    expect(connectionRequiresInstall({ transport: "mcp_remote", config: {} }, emptyInstall)).toBe(false);
+    expect(connectionRequiresInstall({ transport: "mcp_remote", config: { agentAccessConfigured: true } }, emptyInstall)).toBe(true);
+    expect(connectionRequiresInstall({ transport: "mcp_remote", config: { mcpAgentAccessConfigured: true } }, emptyInstall)).toBe(true);
+    expect(connectionRequiresInstall({ transport: "plugin", config: {} }, emptyInstall)).toBe(true);
+    expect(connectionRequiresInstall({ transport: "mcp_remote", config: {} }, agentInstall)).toBe(true);
   });
 });

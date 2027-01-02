@@ -357,7 +357,7 @@ export const Company: Story = { args: { initialView: "company" } };
 /**
  * Cards for a different person show "For @name" instead of "Why me?". Expanded,
  * the answer controls wait behind "This is for @Dotta. Continue?"; the Close…
- * menu asks the same before Withdraw or Transfer.
+ * menu asks the same before Transfer.
  */
 export const ForAnotherPerson: Story = {
   args: { initialView: "company", items: { ...ITEMS, company: FOR_OTHERS }, expandedId: "q-dotta", staleOpen: true },
@@ -366,8 +366,8 @@ export const ForAnotherPerson: Story = {
 /**
  * Everyone (PAP-768): a board member sees every person's open cards with
  * their own count, never in the badge. Each card for a different person shows
- * "For @name"; Withdraw, Transfer and the answer controls ask "This is for
- * @Dotta. Continue?" first.
+ * "For @name"; Transfer and the answer controls ask "This is for @Dotta.
+ * Continue?" first.
  */
 export const Everyone: Story = { args: { initialView: "all", expandedId: "q-dotta" } };
 

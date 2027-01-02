@@ -1,0 +1,81 @@
+{
+  "schemaVersion": 1,
+  "slug": "healthchecks",
+  "name": "Healthchecks.io",
+  "description": "Monitor cron jobs and scheduled background tasks, inspect ping history, status flips, badges, and notification channels, and manage check states in Healthchecks.io from your Paperclip agents.",
+  "categories": [
+    "developer",
+    "productivity"
+  ],
+  "featured": false,
+  "availability": {
+    "available": true
+  },
+  "branding": {
+    "logoUrl": "/brands/apps/healthchecks.png"
+  },
+  "urlPatterns": [
+    "https://healthchecks.io/*"
+  ],
+  "docsUrl": "https://healthchecks.io/docs/api/",
+  "reviewedTools": {
+    "reviewedAt": "2026-12-13",
+    "unlisted": "write",
+    "quarantineNewEntries": true,
+    "read": [
+      "healthchecks_get_check",
+      "healthchecks_list_badges",
+      "healthchecks_list_channels",
+      "healthchecks_list_check_flips",
+      "healthchecks_list_check_pings",
+      "healthchecks_list_checks"
+    ],
+    "write": [
+      "healthchecks_create_check",
+      "healthchecks_pause_check",
+      "healthchecks_resume_check"
+    ]
+  },
+  "agentInstructions": {
+    "id": "healthchecks-default-v1",
+    "version": 1,
+    "text": "When working with Healthchecks.io: inspect existing checks, recent pings, and status flips before creating, pausing, or resuming monitors, and never pause production monitors or create new checks unless the user explicitly asks to change monitoring state. Send only check names, slugs, tags, schedules, and non-secret descriptions—never credentials or sensitive payloads. If a read fails, report the error clearly; if a write fails or times out, inspect current check state before retrying."
+  },
+  "methods": [
+    {
+      "key": "rest-api-key",
+      "label": "Connect Healthchecks.io",
+      "transport": "rest_api",
+      "auth": "api_key",
+      "ownershipModes": [
+        "customer"
+      ],
+      "whenToUse": "Connect Healthchecks.io Management API v3 with a Project API key from Project Settings -> API Access.",
+      "defaults": {
+        "serverUrl": "https://healthchecks.io/api/v3"
+      },
+      "guidanceMd": "Create or copy a project API key in [Healthchecks.io Project Settings -> API Access](https://healthchecks.io/docs/api/) (Read-Only for monitoring, or Read & Write to also create, pause, and resume checks). Paperclip stores the key in its encrypted vault and authenticates against `https://healthchecks.io/api/v3`.",
+      "riskTier": "S3",
+      "credentialFields": [
+        {
+          "key": "authorization",
+          "label": "Healthchecks.io API key",
+          "type": "password",
+          "required": true,
+          "placeholder": "Your Healthchecks.io project API key",
+          "secret": true,
+          "helperMd": "Copy a project API key from Healthchecks.io Project Settings -> API Access."
+        }
+      ],
+      "keyPlacement": {
+        "location": "header",
+        "name": "Authorization",
+        "prefix": "Bearer "
+      },
+      "consoleLinks": {
+        "keys": "https://healthchecks.io/projects/",
+        "docs": "https://healthchecks.io/docs/api/"
+      }
+    }
+  ]
+}

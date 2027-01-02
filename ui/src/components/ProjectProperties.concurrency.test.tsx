@@ -31,6 +31,7 @@ vi.mock("../context/CompanyContext", () => ({
 }));
 
 // Heavy children that are unrelated to this control.
+vi.mock("./ProjectAccessMembers", () => ({ ProjectAccessMembers: () => null }));
 vi.mock("./environment-variables-editor", () => ({ EnvironmentVariablesEditor: () => null }));
 vi.mock("./InlineEditor", () => ({ InlineEditor: ({ value }: { value?: ReactNode }) => <div>{value}</div> }));
 vi.mock("./PathInstructionsModal", () => ({ ChoosePathButton: () => null }));

@@ -4,7 +4,8 @@ import type { McpPrincipal } from "./oauth.js";
 
 export class McpApiError extends Error {
   constructor(readonly status: number, readonly details: Record<string, unknown> = {}) {
-    super(details.code === "MCP_ACTIVE_EXECUTION" ? "An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip."
+    super(details.code === "MCP_DIRECT_WRITE_LIMIT" ? "Too many direct task changes. Wait one minute before submitting a new change."
+      : details.code === "MCP_ACTIVE_EXECUTION" ? "An agent currently owns execution. Wait for it to finish, or manage execution in Paperclip."
       : details.code === "MCP_REVIEW_REQUIRED" ? "A review is pending. Make the review decision in Paperclip before changing status or ownership."
       : status === 409 ? "The operation conflicts with current state. Read the latest revision, version, dependencies or task state before submitting a revised action."
       : status === 422 || status === 400 ? "Validation failed. Check the operation schema, dependency cycles, assignment and required blocker or revision fields."
@@ -14,6 +15,12 @@ export class McpApiError extends Error {
 
 /** Messages intentionally safe to return across the public tool boundary. */
 export class McpCapabilityError extends Error {}
+
+export const GROK_RUNNER_RECONNECTING = "grok_runner_reconnecting";
+
+export function isGrokRunnerReconnecting(error: { code?: unknown; status?: unknown; reason?: unknown }) {
+  return error.code === "temporarily_unavailable" && error.status === 409 && error.reason === GROK_RUNNER_RECONNECTING;
+}
 
 export type ApiDispatch = (principal: McpPrincipal, method: "GET" | "POST" | "PATCH" | "PUT", path: string, body?: unknown) => Promise<unknown>;
 

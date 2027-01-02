@@ -19,6 +19,7 @@ import {
 } from "./review-path-recovery.js";
 import { buildStrandedRecoveryEscalationNotice } from "./stranded-notice.js";
 import { hasUnconsumedIssueMonitorPath } from "./issue-graph-liveness.js";
+import { findLatestHeartbeatRunIdForIssue } from "../heartbeat-run-issue-lookup.js";
 
 /** A spent repair wake must leave an operator action, never another automatic wake. */
 export async function escalateExhaustedIssueReviewPathRecovery(
@@ -61,15 +62,8 @@ export async function escalateExhaustedIssueReviewPathRecovery(
       existingWake: false,
     }).kind !== "exhausted") return null;
 
-    const latestRun = await tx.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
-      .where(and(eq(heartbeatRuns.companyId, run.companyId), or(
-        eq(heartbeatRuns.issueId, issueId),
-        eq(heartbeatRuns.nativeIssueId, issueId),
-        sql`coalesce(${heartbeatRuns.contextSnapshot}->>'issueId', ${heartbeatRuns.contextSnapshot}->>'taskId') = ${issueId}`,
-      )))
-      .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id)).limit(1)
-      .then((rows) => rows[0] ?? null);
-    if (latestRun?.id !== run.id || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return null;
+    const latestRunId = await findLatestHeartbeatRunIdForIssue(tx, run.companyId, issueId);
+    if (latestRunId !== run.id || !TERMINAL_HEARTBEAT_RUN_STATUSES.has(run.status)) return null;
 
     const consumedPathRef = reviewPathConsumedRefFromRun({
       runId: run.id, issueId, contextSnapshot: run.contextSnapshot,
@@ -104,7 +98,7 @@ export async function escalateExhaustedIssueReviewPathRecovery(
       seed: {
         title: "No follow-up scheduled",
         tone: "danger",
-        body: "The automatic review-path repair finished without saving a scheduled check, reviewer, approval, or other maintained path. Paperclip has blocked this task for a board decision; no further automatic follow-up is scheduled.",
+        body: "The automatic review-path repair finished without saving a scheduled check, reviewer, approval, or other maintained path. Paperclip has blocked this task for a user decision; no further automatic follow-up is scheduled.",
         nextAction,
       },
       recoveryCause: ISSUE_REVIEW_PATH_LOST_WAKE_REASON,

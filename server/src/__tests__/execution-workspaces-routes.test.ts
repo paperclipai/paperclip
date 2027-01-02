@@ -77,6 +77,12 @@ vi.mock("../services/workspace-runtime.js", async (importActual) => {
   };
 });
 
+vi.mock("../services/instance-settings.js", () => ({
+  instanceSettingsService: () => ({
+    getExperimental: async () => ({ enableManagedSandboxOnly: false }),
+  }),
+}));
+
 function createApp(actor: Record<string, unknown> = {
   type: "board",
   userId: "local-board",
@@ -146,7 +152,30 @@ describe("execution workspace routes", () => {
       projectWorkspaceId: undefined,
       issueId: undefined,
       status: undefined,
+      excludeArchived: false,
+      includeRuntimeServices: false,
       reuseEligible: true,
+      selectableForTask: false,
+    });
+    expect(mockExecutionWorkspaceService.list).not.toHaveBeenCalled();
+  });
+
+  it("forwards excludeArchived and includeRuntimeServices flags to summary lookups", async () => {
+    const res = await request(createApp()).get(
+      "/api/companies/company-1/execution-workspaces?summary=true&projectId=project-1&excludeArchived=true&includeRuntimeServices=true",
+    );
+
+    expect(res.status).toBe(200);
+    expect(mockExecutionWorkspaceService.listSummaries).toHaveBeenCalledWith("company-1", {
+      ids: undefined,
+      readCondition: expect.anything(),
+      projectId: "project-1",
+      projectWorkspaceId: undefined,
+      issueId: undefined,
+      status: undefined,
+      excludeArchived: true,
+      includeRuntimeServices: true,
+      reuseEligible: false,
       selectableForTask: false,
     });
     expect(mockExecutionWorkspaceService.list).not.toHaveBeenCalled();

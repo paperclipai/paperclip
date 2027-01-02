@@ -20,16 +20,16 @@ async function open(page: Page, hash: string): Promise<void> {
 }
 
 test.describe("shell and information architecture", () => {
-  test("explorer home shows all 16 groups summing to 106 with no dead panel", async ({ page }) => {
+  test("explorer home shows all 16 groups summing to 103 with no dead panel", async ({ page }) => {
     await open(page, "#/");
-    await expect(page.locator('[data-testid="scenario-count"]')).toHaveText("106 of 106 scenarios");
+    await expect(page.locator('[data-testid="scenario-count"]')).toHaveText("103 of 103 scenarios");
     await expect(page.locator('[data-testid="explorer-intro"]')).toBeVisible();
 
     const counts = await page
       .locator('[data-testid^="facet-group-"] .pcr7-facet-count')
       .allTextContents();
     expect(counts).toHaveLength(16);
-    expect(counts.reduce((total, value) => total + Number(value), 0)).toBe(106);
+    expect(counts.reduce((total, value) => total + Number(value), 0)).toBe(103);
 
     await expect(page.locator("nav[aria-label='Scenario picker']")).toBeVisible();
     await expect(page.locator("main#run-view")).toBeVisible();
@@ -42,7 +42,7 @@ test.describe("shell and information architecture", () => {
     await expect(page.locator('[data-testid="active-filter-group"]')).toBeVisible();
     await expect(page.locator('[data-testid="active-filter-disposition"]')).toBeVisible();
     await expect(page.locator('[data-testid="clear-filters"]')).toBeVisible();
-    await expect(page.locator('[data-testid="scenario-count"]')).toContainText("of 106 scenarios");
+    await expect(page.locator('[data-testid="scenario-count"]')).toContainText("of 103 scenarios");
     // A zero-count value stays legible but is not clickable.
     await expect(page.locator('[data-testid="facet-parity-fail"]')).toBeDisabled();
   });

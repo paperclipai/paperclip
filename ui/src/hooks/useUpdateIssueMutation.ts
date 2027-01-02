@@ -108,6 +108,36 @@ export function applyOptimisticIssueUpdate(
   return rollback;
 }
 
+export function startConfirmedIssueTextRead(
+  queryClient: QueryClient,
+  issue: Pick<Issue, "id" | "identifier" | "companyId">,
+  field: "title" | "description",
+) {
+  const refs = new Set([issue.id, issue.identifier].filter((ref): ref is string => Boolean(ref)));
+  const cachedCopies = () => [["issues", "detail"], ["issues", issue.companyId]]
+    .flatMap((queryKey) => queryClient.getQueryCache().findAll({ queryKey }));
+  const textIn = (data: unknown) => {
+    let text: string | null | undefined;
+    mapIssuesInQueryData(data, refs, (cached) => {
+      text = cached[field];
+      return cached;
+    });
+    return text;
+  };
+  const textAtStart = new Map(cachedCopies().map((query) => [query, textIn(query.state.data)]));
+
+  return (confirmedText: string | null) => {
+    for (const query of cachedCopies()) {
+      const { data, dataUpdatedAt, isInvalidated } = query.state;
+      if (!textAtStart.has(query) || textIn(data) !== textAtStart.get(query)) continue;
+      const next = mapIssuesInQueryData(data, refs, (cached) => ({ ...cached, [field]: confirmedText }));
+      if (next === data) continue;
+      query.setData(next, { updatedAt: dataUpdatedAt, manual: true });
+      if (isInvalidated) query.invalidate();
+    }
+  };
+}
+
 /**
  * Undo one failed update: only the fields it changed, only on this issue, and
  * only where its value still shows. Other tasks' rows and newer edits to the

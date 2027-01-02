@@ -1863,7 +1863,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     ).resolves.toHaveLength(0);
   });
 
-  it("does not create SDK eyes reactions for accepted GitHub requests", async () => {
+  it("creates an eyes receipt reaction for accepted GitHub comment mentions", async () => {
     const fixture = await seedCompany();
     let reactionTransportCalls = 0;
     const { callbacks, endpoint, runtime } = await configuredGitHubEndpoint(fixture, {
@@ -1879,11 +1879,13 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       message: makeMessage({ id: "90901", text: "@maya acknowledge this", mentioned: true }),
       trigger: "mention",
     });
-    expect(reactionTransportCalls).toBe(0);
-    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([]);
+    expect(reactionTransportCalls).toBe(1);
+    expect(runtime.endpoints.get(endpoint.id)?.reactions).toEqual([
+      expect.objectContaining({ emoji: "eyes", messageId: "90901" }),
+    ]);
     expect(await db.select().from(chatActions).where(and(
       eq(chatActions.endpointId, endpoint.id), eq(chatActions.kind, "receipt_reaction"),
-    ))).toEqual([]);
+    ))).toHaveLength(1);
   });
 
   it("filters a durably admitted GitHub callback when rotation and reconnect supersede its runtime before deferred processing", async () => {
@@ -2152,11 +2154,12 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       endpoint.id,
       principal!.id,
       1_800,
+      null,
     );
     const token = new URL(intent.confirmationUrl).searchParams.get("token");
     if (!token)
       throw new Error("GitHub identity-link confirmation token was absent");
-    await service.confirmIdentityLink(token, linkedUserId);
+    await service.confirmIdentityLink(token, linkedUserId, null);
 
     await send("59002", "@maya authorized GitHub task", "mention");
     const [conversation] = await service.listConversations(endpoint.id);
@@ -3448,7 +3451,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       githubUserId: "42",
       login: "octocat",
       avatarUrl: null,
-    });
+    }, null);
 
     // First advance: GitHub reports 0 repositories (e.g. none granted yet or propagation lag).
     const first = await service.githubWizard.advance(endpoint.id, "owner-user");
@@ -3495,7 +3498,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     const { service, endpoint, providerFetch } = await configuredGitHubEndpoint(fixture, {}, true, false, true);
     const management = (await import("../../services/chat-github-management.js")).githubChatManagementService(db, providerFetch);
     const observed = { githubUserId: "42", login: "octocat", avatarUrl: null };
-    await management.linkObservedIdentity(endpoint.id, "owner-user", observed);
+    await management.linkObservedIdentity(endpoint.id, "owner-user", observed, null);
     const config = await management.configuration(endpoint.id, "owner-user");
     await db.insert(chatGitHubConfigurations).values({
       companyId: fixture.companyId,
@@ -3524,7 +3527,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
     // the principal row. Re-linking the same identity must not hold that row first.
     const access = await db.transaction(async (tx) => {
       await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${identityKey}, 0))`);
-      relink = management.linkObservedIdentity(endpoint.id, "owner-user", { ...observed, login: "octocat-renamed" });
+      relink = management.linkObservedIdentity(endpoint.id, "owner-user", { ...observed, login: "octocat-renamed" }, null);
       relink.catch(() => undefined);
       await vi.waitFor(async () => expect(await waitingForIdentityKey()).toBe(true), { timeout: 10_000, interval: 25 });
       return githubChatPrincipalAccess(tx, currentEndpoint!, principal!.id);
@@ -3551,7 +3554,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       githubUserId: "42",
       login: "octocat",
       avatarUrl: null,
-    });
+    }, null);
     // Explicitly save an all-disabled selection.
     await service.toggleAllGitHubRepositories(endpoint.id, false, "owner-user");
 
@@ -3668,7 +3671,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       githubUserId: "42",
       login: "octocat",
       avatarUrl: null,
-    });
+    }, null);
 
     const result = await service.githubWizard.advance(endpoint.id, "owner-user");
     expect(result.state).toBe("connected");
@@ -3788,7 +3791,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       githubUserId: "42",
       login: "octocat",
       avatarUrl: null,
-    });
+    }, null);
     // Simulate the exact half-state left behind by the old bug before this fix:
     // repositories were discovered (enabled: false), status became verifying,
     // initialRepositoriesImported was set to true while initialRepositoryImportPending
@@ -3898,7 +3901,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       githubUserId: "42",
       login: "octocat",
       avatarUrl: null,
-    });
+    }, null);
     // Complete initial refresh and move to verifying (0 repositories).
     const beforeRemove = await service.githubWizard.advance(endpoint.id, "owner-user");
     expect(beforeRemove.state).toBe("verify");
@@ -4015,7 +4018,7 @@ describeEmbeddedPostgres("chat channels: github setup and access", () => {
       githubUserId: "42",
       login: "octocat",
       avatarUrl: null,
-    });
+    }, null);
 
     // Move the endpoint into verifying state with an empty cache first.
     const initialVerify = await service.githubWizard.advance(endpoint.id, "owner-user");

@@ -1,9 +1,11 @@
-import type {
-  Approval,
-  HeartbeatRun,
-  InboxDismissal,
-  Issue,
-  JoinRequest,
+import {
+  extractToolActionApprovalMetadata,
+  type Approval,
+  type HeartbeatRun,
+  type InboxDismissal,
+  type Issue,
+  type JoinRequest,
+  type ToolActionApprovalMetadata,
 } from "@paperclipai/shared";
 import {
   applyIssueFilters,
@@ -14,17 +16,40 @@ import {
 } from "./issue-filters";
 import { formatAssigneeUserLabel } from "./assignees";
 
+import {
+  DISMISSED_KEY,
+  READ_ITEMS_KEY,
+  INBOX_LAST_TAB_KEY,
+  normalizeTimestamp,
+  loadDismissedInboxAlerts,
+  saveDismissedInboxAlerts,
+  buildInboxDismissedAtByKey,
+  loadReadInboxItems,
+  saveReadInboxItems,
+  loadLastInboxTab,
+  type InboxTab,
+} from "./inbox-storage";
+export {
+  DISMISSED_KEY,
+  READ_ITEMS_KEY,
+  INBOX_LAST_TAB_KEY,
+  normalizeTimestamp,
+  loadDismissedInboxAlerts,
+  saveDismissedInboxAlerts,
+  buildInboxDismissedAtByKey,
+  loadReadInboxItems,
+  saveReadInboxItems,
+  loadLastInboxTab,
+  type InboxTab,
+};
+
 export const ACTIONABLE_APPROVAL_STATUSES = new Set(["pending", "revision_requested"]);
-export const DISMISSED_KEY = "paperclip:inbox:dismissed";
-export const READ_ITEMS_KEY = "paperclip:inbox:read-items";
-export const INBOX_LAST_TAB_KEY = "paperclip:inbox:last-tab";
 export const INBOX_ISSUE_COLUMNS_KEY = "paperclip:inbox:issue-columns";
 export const INBOX_NESTING_KEY = "paperclip:inbox:nesting";
 export const INBOX_GROUP_BY_KEY = "paperclip:inbox:group-by";
 export const INBOX_FILTER_PREFERENCES_KEY_PREFIX = "paperclip:inbox:filters";
 export const INBOX_COLLAPSED_GROUPS_KEY_PREFIX = "paperclip:inbox:collapsed-groups";
 export const INBOX_COLLAPSED_PARENTS_KEY_PREFIX = "paperclip:inbox:collapsed-parents";
-export type InboxTab = "mine" | "recent" | "unread" | "blocked" | "all";
 export type InboxCategoryFilter =
   | "everything"
   | "issues_i_touched"
@@ -306,32 +331,6 @@ export function saveCollapsedInboxParentIds(
   }
 }
 
-export function loadDismissedInboxAlerts(): Set<string> {
-  try {
-    const raw = localStorage.getItem(DISMISSED_KEY);
-    if (!raw) return new Set();
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return new Set();
-    return new Set(parsed.filter((value): value is string => typeof value === "string" && value.startsWith("alert:")));
-  } catch {
-    return new Set();
-  }
-}
-
-export function saveDismissedInboxAlerts(ids: Set<string>) {
-  try {
-    localStorage.setItem(DISMISSED_KEY, JSON.stringify([...ids]));
-  } catch {
-    // Ignore localStorage failures.
-  }
-}
-
-export function buildInboxDismissedAtByKey(dismissals: InboxDismissal[]): Map<string, number> {
-  return new Map(
-    dismissals.map((dismissal) => [dismissal.itemKey, normalizeTimestamp(dismissal.dismissedAt)]),
-  );
-}
-
 export function isInboxEntityDismissed(
   dismissedAtByKey: ReadonlyMap<string, number>,
   itemKey: string,
@@ -340,23 +339,6 @@ export function isInboxEntityDismissed(
   const dismissedAt = dismissedAtByKey.get(itemKey);
   if (dismissedAt == null) return false;
   return dismissedAt >= normalizeTimestamp(activityAt);
-}
-
-export function loadReadInboxItems(): Set<string> {
-  try {
-    const raw = localStorage.getItem(READ_ITEMS_KEY);
-    return raw ? new Set(JSON.parse(raw)) : new Set();
-  } catch {
-    return new Set();
-  }
-}
-
-export function saveReadInboxItems(ids: Set<string>) {
-  try {
-    localStorage.setItem(READ_ITEMS_KEY, JSON.stringify([...ids]));
-  } catch {
-    // Ignore localStorage failures.
-  }
 }
 
 export function normalizeInboxIssueColumns(columns: Iterable<string | InboxIssueColumn>): InboxIssueColumn[] {
@@ -669,23 +651,6 @@ export function resolveInboxNestingEnabled(preferenceEnabled: boolean, isMobile:
   return preferenceEnabled && !isMobile;
 }
 
-export function loadLastInboxTab(): InboxTab {
-  try {
-    const raw = localStorage.getItem(INBOX_LAST_TAB_KEY);
-    if (
-      raw === "all"
-      || raw === "unread"
-      || raw === "recent"
-      || raw === "mine"
-      || raw === "blocked"
-    ) return raw;
-    if (raw === "new") return "mine";
-    return "mine";
-  } catch {
-    return "mine";
-  }
-}
-
 export function saveLastInboxTab(tab: InboxTab) {
   try {
     localStorage.setItem(INBOX_LAST_TAB_KEY, tab);
@@ -724,12 +689,6 @@ export function getInboxKeyboardSelectionIndex(
 }
 
 export { latestFailedRunsByAgent as getLatestFailedRunsByAgent } from "@paperclipai/shared";
-
-export function normalizeTimestamp(value: string | Date | null | undefined): number {
-  if (!value) return 0;
-  const timestamp = new Date(value).getTime();
-  return Number.isFinite(timestamp) ? timestamp : 0;
-}
 
 export function issueLastActivityTimestamp(issue: Issue): number {
   const lastActivityAt = normalizeTimestamp(issue.lastActivityAt);
@@ -1174,10 +1133,149 @@ export function getInboxWorkItemKey(item: InboxWorkItem): string {
   return `join:${item.joinRequest.id}`;
 }
 
+export interface ToolActionApprovalBatchEntry {
+  kind: "tool_action_batch";
+  batchKey: string;
+  timestamp: number;
+  approvals: Approval[];
+  meta: ToolActionApprovalMetadata;
+  /** First approval work item in this batch (for stable keyboard nav key alignment). */
+  firstItem: InboxWorkItem;
+  /** Nav index of the first approval in this batch so keyboard selection stays aligned. */
+  firstNavIndex: number;
+}
+
+export type InboxDisplayWorkEntry =
+  | {
+      kind: "single";
+      item: InboxWorkItem;
+      navIndex: number;
+    }
+  | ToolActionApprovalBatchEntry;
+
+function toolActionBatchGroupKey(approval: Approval, meta: ToolActionApprovalMetadata): string {
+  const requesterKey = approval.requestedByAgentId ?? approval.requestedByUserId ?? "unknown";
+  return `${meta.batchKey}:${requesterKey}`;
+}
+
+export interface PinnedToolActionBatch {
+  companyId: string;
+  groupKey: string;
+  batch: ToolActionApprovalBatchEntry;
+}
+
+/**
+ * Group ≥2 actionable `tool_gateway` approvals sharing `(task, app, action, requester)`
+ * into a single collapsible Batch Decision Card, positioned at the most recent item
+ * in the group.
+ *
+ * When `pinnedBatches` contains an active/errored batch snapshot belonging to the
+ * current `(companyId, groupKey)`, that batch stays mounted in its owning group even
+ * if live refetches reduce its pending item count below 2, ensuring mid-batch progress
+ * and per-item errors never disappear — while never leaking across groups or companies.
+ */
+export function groupInboxItemsWithToolActionBatches(
+  items: InboxWorkItem[],
+  startNavIndex = 0,
+  pinnedBatches?: Readonly<Record<string, PinnedToolActionBatch>>,
+  scope?: { groupKey?: string; companyId?: string | null },
+): InboxDisplayWorkEntry[] {
+  const countsByBatchKey = new Map<string, number>();
+  const metaByApprovalId = new Map<string, ToolActionApprovalMetadata>();
+  const groupKeyByApprovalId = new Map<string, string>();
+  const scopedPinnedBatches: ToolActionApprovalBatchEntry[] = [];
+  const pinnedApprovalToBatch = new Map<string, ToolActionApprovalBatchEntry>();
+
+  if (pinnedBatches) {
+    for (const pinned of Object.values(pinnedBatches)) {
+      if (scope?.groupKey !== undefined && pinned.groupKey !== scope.groupKey) continue;
+      if (scope?.companyId !== undefined && pinned.companyId !== scope.companyId) continue;
+      scopedPinnedBatches.push(pinned.batch);
+      for (const approval of pinned.batch.approvals) {
+        pinnedApprovalToBatch.set(approval.id, pinned.batch);
+      }
+    }
+  }
+
+  for (const item of items) {
+    if (item.kind !== "approval") continue;
+    if (!ACTIONABLE_APPROVAL_STATUSES.has(item.approval.status)) continue;
+    const meta = extractToolActionApprovalMetadata(item.approval.payload);
+    if (!meta) continue;
+    const groupKey = toolActionBatchGroupKey(item.approval, meta);
+    metaByApprovalId.set(item.approval.id, meta);
+    groupKeyByApprovalId.set(item.approval.id, groupKey);
+    countsByBatchKey.set(groupKey, (countsByBatchKey.get(groupKey) ?? 0) + 1);
+  }
+
+  const batchByKey = new Map<string, ToolActionApprovalBatchEntry>();
+  const emittedPinnedKeys = new Set<string>();
+  const entries: InboxDisplayWorkEntry[] = [];
+
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i]!;
+    const navIndex = startNavIndex + i;
+    if (item.kind === "approval") {
+      const pinnedMatch = pinnedApprovalToBatch.get(item.approval.id);
+      if (pinnedMatch) {
+        if (!emittedPinnedKeys.has(pinnedMatch.batchKey)) {
+          emittedPinnedKeys.add(pinnedMatch.batchKey);
+          entries.push({
+            ...pinnedMatch,
+            firstNavIndex: navIndex,
+          });
+        }
+        continue;
+      }
+
+      const meta = metaByApprovalId.get(item.approval.id);
+      const groupKey = groupKeyByApprovalId.get(item.approval.id);
+      if (meta && groupKey && (countsByBatchKey.get(groupKey) ?? 0) >= 2) {
+        const existing = batchByKey.get(groupKey);
+        if (existing) {
+          existing.approvals.push(item.approval);
+        } else {
+          const entry: ToolActionApprovalBatchEntry = {
+            kind: "tool_action_batch",
+            batchKey: groupKey,
+            timestamp: item.timestamp,
+            approvals: [item.approval],
+            meta,
+            firstItem: item,
+            firstNavIndex: navIndex,
+          };
+          batchByKey.set(groupKey, entry);
+          entries.push(entry);
+        }
+        continue;
+      }
+    }
+
+    entries.push({
+      kind: "single",
+      item,
+      navIndex,
+    });
+  }
+
+  // Keep any scoped pinned batch whose items have all resolved/left `items` mounted
+  // in its owning group only until dismissed.
+  for (const pinned of scopedPinnedBatches) {
+    if (!emittedPinnedKeys.has(pinned.batchKey)) {
+      emittedPinnedKeys.add(pinned.batchKey);
+      entries.unshift(pinned);
+    }
+  }
+
+  return entries;
+}
+
 export function buildInboxKeyboardNavEntries(
   groupedSections: ReadonlyArray<InboxKeyboardGroupSection>,
   collapsedGroupKeys: ReadonlySet<string>,
   collapsedInboxParents: ReadonlySet<string>,
+  pinnedToolActionBatches?: Readonly<Record<string, PinnedToolActionBatch>>,
+  companyId?: string | null,
 ): InboxKeyboardNavEntry[] {
   const entries: InboxKeyboardNavEntry[] = [];
 
@@ -1210,7 +1308,23 @@ export function buildInboxKeyboardNavEntries(
       }
     };
 
-    for (const item of group.displayItems) {
+    const displayEntries = groupInboxItemsWithToolActionBatches(
+      group.displayItems,
+      0,
+      pinnedToolActionBatches,
+      { groupKey: group.key, companyId },
+    );
+    for (const displayEntry of displayEntries) {
+      if (displayEntry.kind === "tool_action_batch") {
+        entries.push({
+          type: "top",
+          itemKey: `${group.key}:${getInboxWorkItemKey(displayEntry.firstItem)}`,
+          item: displayEntry.firstItem,
+        });
+        continue;
+      }
+
+      const item = displayEntry.item;
       entries.push({
         type: "top",
         itemKey: `${group.key}:${getInboxWorkItemKey(item)}`,
