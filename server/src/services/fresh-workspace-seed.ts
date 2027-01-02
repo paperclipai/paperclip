@@ -9,6 +9,7 @@ import type { ExecutionContinuationEnvelope } from "@paperclipai/shared";
 import { isTaskOwnedLocalWorkspace, readableOwnGitRoot, recoveryGenerationSettled, sourceNeedsWorkspaceRepair,
   workspaceHasOtherWriter } from "./fresh-workspace-continuation.js";
 import { materializeIsolatedTaskDirectory } from "./isolated-task-directory.js";
+import { assertLocalWorkspaceCapacity } from "./local-workspace-capacity.js";
 import { workspaceGitOperationScheduler } from "./workspace-git-operation-scheduler.js";
 
 const execFile = promisify(execFileCallback);
@@ -109,6 +110,7 @@ export async function materializeFreshWorkspaceSeed(input: {
       throw new Error("Fresh workspace seed receipt changed");
     return destination;
   }
+  await assertLocalWorkspaceCapacity(root);
   const staging = await mkdtemp(path.join(root, ".seed-"));
   try {
     await input.beforeCopy?.(input.sourceCwd, destination);
