@@ -20,6 +20,7 @@ import type { Db } from "@paperclipai/db";
 import {
   agentApiKeys,
   agents,
+  boardApiKeys,
   companyMemberships,
   heartbeatRuns,
   instanceUserRoles,
@@ -35,6 +36,7 @@ import { createActivityToastIdentity } from "./activity-toast-identity.js";
 import { recentSubtaskParents } from "./recent-subtask-parents.js";
 import { taskToastEligible } from "./task-toast-eligibility.js";
 import { subscribeCompanyLiveEvents } from "../services/live-events.js";
+import { boardAuthService } from "../services/board-auth.js";
 import { trackIdleWork } from "../services/task-admission.js";
 import { createLiveRunEventRedactor } from "../services/live-run-event-redaction.js";
 
@@ -127,6 +129,15 @@ function isAgentRecordAuthenticable(
   return true;
 }
 
+const liveEventsActiveBoardApiKeyStatement = preparedStatement((db: Db) =>
+  db
+    .select({ id: boardApiKeys.id, expiresAt: boardApiKeys.expiresAt })
+    .from(boardApiKeys)
+    .where(and(eq(boardApiKeys.id, sql.placeholder("boardApiKeyId")), isNull(boardApiKeys.revokedAt)))
+    .limit(1)
+    .prepare("live_events_ws_active_board_api_key"),
+);
+
 const liveEventsActiveMembershipStatement = preparedStatement((db: Db) =>
   db
     .select()
@@ -183,6 +194,7 @@ function getLiveEventRunBindingCache(db: Db): Map<string, CachedRunBinding> {
 interface UpgradeContext {
   actor: AuthorizationActor;
   apiKeyId?: string;
+  boardApiKeyId?: string;
   companyId: string;
   actorType: "board" | "agent";
   actorId: string;
@@ -367,6 +379,45 @@ export async function authorizeUpgrade(
     };
   }
 
+  const boardAuth = boardAuthService(db);
+  const authenticatedBoardKey = await boardAuth.authenticateBoardApiKey(token);
+  if (authenticatedBoardKey) {
+    const { key: boardKey, access } = authenticatedBoardKey;
+    if (boardKey.lockedProfile || boardKey.scopes) return null;
+    if (boardKey.companyId && boardKey.companyId !== companyId) return null;
+    const hasKeyRestriction = Boolean(boardKey.companyId);
+    const companyIds = boardKey.companyId
+      ? access.companyIds.filter((id) => id === boardKey.companyId)
+      : access.companyIds;
+    const memberships = boardKey.companyId
+      ? access.memberships.filter((m) => m.companyId === boardKey.companyId)
+      : access.memberships;
+    const isInstanceAdmin = hasKeyRestriction ? false : access.isInstanceAdmin;
+    if (!isInstanceAdmin && !companyIds.includes(companyId)) return null;
+
+    try {
+      await boardAuth.touchBoardApiKey(boardKey.id);
+    } catch (err) {
+      logger.warn({ err, companyId }, "failed to touch board api key lastUsedAt on websocket upgrade");
+    }
+
+    return {
+      companyId,
+      actorType: "board",
+      actorId: boardKey.userId,
+      boardApiKeyId: boardKey.id,
+      actor: {
+        type: "board",
+        userId: boardKey.userId,
+        companyIds,
+        memberships,
+        ignoreInstanceAdmin: hasKeyRestriction ? true : undefined,
+        keyId: boardKey.id,
+        source: "board_key",
+      },
+    };
+  }
+
   const tokenHash = hashToken(token);
   const key = await agentApiKeyAuthenticationQuery(db, tokenHash)
     .then((rows) => rows[0] ?? null);
@@ -442,6 +493,18 @@ export function setupLiveEventsWebSocketServer(
     const access = authorizationService(db);
     async function visibleEvent(event: LiveEvent, reads: LiveDeliveryReads): Promise<LiveEvent | null> {
       if (event.payload.entityType === "case") return null;
+      if (context!.boardApiKeyId) {
+        const boardApiKeyId = context!.boardApiKeyId;
+        const boardKeyActive = await sharedDeliveryRead(reads, "board-key", async () => {
+          const active = supportsPreparedStatements(db)
+            ? await liveEventsActiveBoardApiKeyStatement(db).execute({ boardApiKeyId })
+            : await db.select({ id: boardApiKeys.id, expiresAt: boardApiKeys.expiresAt }).from(boardApiKeys)
+              .where(and(eq(boardApiKeys.id, boardApiKeyId), isNull(boardApiKeys.revokedAt))).limit(1);
+          const row = active[0];
+          return Boolean(row) && !(row.expiresAt && row.expiresAt.getTime() <= Date.now());
+        });
+        if (!boardKeyActive) return null;
+      }
       if (event.type === "activity.logged" && String(event.payload.action ?? "").startsWith("recent_tasks.")) {
         // Recents receipts are personal: only the owner's connections receive
         // them, with no details, so the owner's other clients refetch the list.
@@ -527,7 +590,8 @@ export function setupLiveEventsWebSocketServer(
           ).then((rows) => rows[0] ?? null),
         );
         if (membership) return true;
-        return context!.actor.source !== "cloud_tenant" && await readInstanceAdmin(db, context!.actorId);
+        return context!.actor.source !== "cloud_tenant" && !context!.actor.ignoreInstanceAdmin
+          && await readInstanceAdmin(db, context!.actorId);
       });
       if (!principalActive) return null;
       const payload = event.payload;
@@ -619,7 +683,16 @@ export function setupLiveEventsWebSocketServer(
         )).every(Boolean)))) return null;
       if (["company_skill", "company_skill_source"].includes(String(payload.entityType)) && typeof payload.entityId === "string") {
         try {
-          const skills = skillAccessService(db, context!.actor);
+          const actor = context!.actor;
+          const liveAdmin = actor.type === "board"
+            && actor.source !== "cloud_tenant"
+            && actor.source !== "local_implicit"
+            && !actor.ignoreInstanceAdmin
+            && !actor.isInstanceAdmin
+            && Array.isArray(actor.companyIds)
+            && !actor.companyIds.includes(event.companyId)
+            && await sharedDeliveryRead(reads, "instance-admin", () => readInstanceAdmin(db, context!.actorId));
+          const skills = skillAccessService(db, liveAdmin ? { ...actor, isInstanceAdmin: true } : actor);
           if (payload.entityType === "company_skill") await skills.assertSkill(event.companyId, payload.entityId);
           else await skills.assertSource(event.companyId, payload.entityId);
         } catch { return null; }
