@@ -1,4 +1,5 @@
 /runner/target/
+/.build-staging/
 /dist-browser/
 /dist-sdk/
 /playwright-report/
