@@ -3404,13 +3404,13 @@ export class DurablePrpControlPlane {
   #checkpointHolds = new Map<
     string,
     {
-      promise: Promise<void>;
+      promise: Promise<boolean>;
       resolve: (outcome: "released" | "aborted") => void;
       releaseOnAuthentication: boolean;
       settled: boolean;
     }
   >();
-  #abortedCheckpointRevisions = new Map<string, number>();
+  #suppressedCheckpointRuns = new Set<string>();
   #sendQueues = new Map<AuthorityConnection, Promise<void>>();
   #recoveredCursor: { runId: string; sourceSeq: number } | null = null;
   #readableStateListeners = new Set<() => void>();
@@ -3954,9 +3954,9 @@ export class DurablePrpControlPlane {
       this.activeRunnerConnectionCount() !== 0 ||
       this.#store.state.connectionCount !== snapshot.connectionCount ||
       this.#store.state.ackedSourceSeq !== snapshot.ackedSourceSeq ||
-      this.#store.state.committedEvents.length !== snapshot.committedEvents.length ||
-      Object.keys(this.#store.state.leases).length !== Object.keys(snapshot.leases).length ||
-      canonicalJson(this.#store.state.identity) !== canonicalJson(snapshot.identity)
+      canonicalJson(this.#store.state.identity) !== canonicalJson(snapshot.identity) ||
+      canonicalJson(this.#store.state.leases) !== canonicalJson(snapshot.leases) ||
+      canonicalJson(this.#store.state.committedEvents) !== canonicalJson(snapshot.committedEvents)
     ) {
       return false;
     }
@@ -3965,12 +3965,21 @@ export class DurablePrpControlPlane {
       const ticketRecord = this.#store.state.tickets[issuedId];
       if (ticketRecord && ticketRecord.usedAt !== null) return false;
     }
+    for (const [credentialId, priorTicket] of Object.entries(snapshot.tickets)) {
+      const currentTicket = this.#store.state.tickets[credentialId];
+      if (currentTicket && currentTicket.usedAt !== priorTicket.usedAt) {
+        return false;
+      }
+    }
     for (const [credentialId, ticketRecord] of Object.entries(this.#store.state.tickets)) {
       if (!(credentialId in snapshot.tickets) && ticketRecord.usedAt !== null) {
         return false;
       }
     }
-    this.#store.commit(structuredClone(snapshot));
+    const candidate = structuredClone(snapshot);
+    if (canonicalJson(this.#store.state) !== canonicalJson(candidate)) {
+      this.#store.commit(candidate);
+    }
     return true;
   }
 
@@ -3992,34 +4001,35 @@ export class DurablePrpControlPlane {
     } else {
       candidate.preparedLaunchConfigurations = structuredClone(priorPreparedConfigurations);
     }
-    this.#store.commit(candidate);
+    if (canonicalJson(candidate) !== canonicalJson(this.#store.state)) {
+      this.#store.commit(candidate);
+    }
+    this.#suppressedCheckpointRuns.delete(targetIdentity.runId);
+    void this.flushCheckpoint().catch(() => undefined);
   }
 
   holdCheckpointPersistenceForRun(
     runId: string,
     options?: { releaseOnAuthentication?: boolean },
   ): { release(): void; abort(abortOptions?: { permanent?: boolean }): void } {
-    if (this.#abortedCheckpointRevisions.get(runId) === Number.POSITIVE_INFINITY) {
-      throw new Error("PRP checkpoint persistence for this run was permanently aborted");
+    if (this.#suppressedCheckpointRuns.has(runId)) {
+      throw new Error("PRP checkpoint persistence for this run is suppressed until pre-activation rollback completes");
     }
     const existing = this.#checkpointHolds.get(runId);
     if (existing && !existing.settled) {
       throw new Error("PRP checkpoint persistence hold is already active for this run");
     }
-    this.#abortedCheckpointRevisions.delete(runId);
     let resolveHold!: (outcome: "released" | "aborted") => void;
     const gate = new Promise<"released" | "aborted">((resolvePromise) => {
       resolveHold = resolvePromise;
     });
-    let flushAfterRelease: Promise<void> | null = null;
-    const abortedRevision = () => this.#abortedCheckpointRevisions.get(runId);
+    let flushAfterRelease: Promise<boolean> | null = null;
     const entry = {
       promise: gate.then((outcome) => {
-        const abortedAt = abortedRevision();
-        if (outcome === "aborted" || (abortedAt !== undefined && this.#store.revision <= abortedAt)) {
-          return;
+        if (outcome === "aborted" || this.#suppressedCheckpointRuns.has(runId)) {
+          return false;
         }
-        flushAfterRelease ??= this.flushCheckpoint();
+        flushAfterRelease ??= this.#flushCheckpointStatus();
         return flushAfterRelease;
       }),
       resolve: resolveHold,
@@ -4039,11 +4049,9 @@ export class DurablePrpControlPlane {
         }
         entry.resolve("released");
       },
-      abort: (abortOptions?: { permanent?: boolean }) => {
-        const cutoff = abortOptions?.permanent ? Number.POSITIVE_INFINITY : this.#store.revision;
-        const priorCutoff = this.#abortedCheckpointRevisions.get(runId) ?? -1;
-        this.#abortedCheckpointRevisions.set(runId, Math.max(priorCutoff, cutoff));
-        if (this.#waitingCheckpoint?.snapshot.runId === runId && this.#waitingCheckpoint.revision <= cutoff) {
+      abort: (_abortOptions?: { permanent?: boolean }) => {
+        this.#suppressedCheckpointRuns.add(runId);
+        if (this.#waitingCheckpoint?.snapshot.runId === runId) {
           this.#waitingCheckpoint = null;
           this.#queuedRevision = -1;
         }
@@ -4058,10 +4066,13 @@ export class DurablePrpControlPlane {
   }
 
   flushCheckpoint(): Promise<void> {
+    return this.#flushCheckpointStatus().then(() => undefined);
+  }
+
+  #flushCheckpointStatus(): Promise<boolean> {
     const currentRunId = checkpointRunId(this.#store.state);
-    const abortedAt = this.#abortedCheckpointRevisions.get(currentRunId);
-    if (abortedAt !== undefined && this.#store.revision <= abortedAt) {
-      return this.#persistenceTail;
+    if (this.#suppressedCheckpointRuns.has(currentRunId)) {
+      return this.#persistenceTail.then(() => false, () => false);
     }
     const activeHold = this.#checkpointHolds.get(currentRunId);
     if (activeHold && !activeHold.settled) {
@@ -4069,7 +4080,7 @@ export class DurablePrpControlPlane {
     }
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
-      return this.#persistenceTail;
+      return this.#persistenceTail.then(() => !this.#suppressedCheckpointRuns.has(currentRunId));
     }
     const snapshot = this.#captureIncrementalCheckpoint();
     const published = this.#capturePublishedState(snapshot);
@@ -4080,16 +4091,16 @@ export class DurablePrpControlPlane {
       waiting.snapshot = snapshot;
       waiting.published = published;
       waiting.revision = revision;
-      return this.#persistenceTail;
+      return this.#persistenceTail.then(() => !this.#suppressedCheckpointRuns.has(snapshot.runId));
     }
     const job = { snapshot, published, revision };
     this.#waitingCheckpoint = job;
     const persist = this.#persistCheckpoint;
+    let persisted = false;
     const pending = this.#persistenceTail.catch(() => undefined).then(async () => {
       if (this.#waitingCheckpoint === job) this.#waitingCheckpoint = null;
       const { snapshot: activeSnapshot, published: activePublished, revision: activeRevision } = job;
-      const activeAbortedAt = this.#abortedCheckpointRevisions.get(activeSnapshot.runId);
-      if (activeAbortedAt !== undefined && activeRevision <= activeAbortedAt) {
+      if (this.#suppressedCheckpointRuns.has(activeSnapshot.runId)) {
         return;
       }
       const checkpoint = buildCheckpointWithDelta(activeSnapshot,
@@ -4101,6 +4112,7 @@ export class DurablePrpControlPlane {
         this.#publishedState = activePublished;
         this.#persistedRevision = activeRevision;
         this.#checkpointPersistenceFailed = false;
+        persisted = true;
         this.#readableStateChanged();
       } catch (error) {
         this.#checkpointPersistenceFailed = true;
@@ -4114,7 +4126,7 @@ export class DurablePrpControlPlane {
       if (this.#persistenceTail === pending) this.#queuedRevision = -1;
       this.disconnectActiveRunner();
     });
-    return pending;
+    return pending.then(() => persisted);
   }
 
   #isPipelinedInPlaceAttachCommandFrame(
@@ -4146,6 +4158,10 @@ export class DurablePrpControlPlane {
     return Boolean(hold && !hold.settled);
   }
 
+  #allowsSendWhenCheckpointSuppressed(value: unknown): boolean {
+    return isRecord(value) && value.kind !== "ack";
+  }
+
   #sendJson(connection: AuthorityConnection, value: unknown): void {
     if (!this.#persistCheckpoint) {
       connection.sendJson(value);
@@ -4175,11 +4191,15 @@ export class DurablePrpControlPlane {
       });
       return;
     }
-    const checkpoint = this.flushCheckpoint();
+    const checkpoint = this.#flushCheckpointStatus();
     let checkpointFailure: unknown = null;
     const sending = (this.#sendQueues.get(connection) ?? Promise.resolve())
       .then(() => checkpoint.catch(error => { checkpointFailure = error ?? new Error("checkpoint_failed"); throw error; }))
-      .then(() => connection.sendJson(frame))
+      .then((persisted) => {
+        if (persisted || this.#allowsSendWhenCheckpointSuppressed(frame)) {
+          connection.sendJson(frame);
+        }
+      })
       .catch(() => {
         if (checkpointFailure !== null && this.#protocolIntegrityError === null) {
           this.#checkpointFlushFailed(connection, checkpointFailure);
@@ -6781,16 +6801,9 @@ export class DurablePrpControlPlane {
         connection.warmTransitionInPlaceVersion === 1 &&
         this.#store.state.stagedRunAttachment === undefined &&
         nextConnection?.mode === "external";
-      const deferredAckEnvelope =
-        canActivateInPlace &&
-        connection.unacknowledgedEvents > 0
-          ? this.#controlEnvelope(
-              connection,
-              `ack_${this.#store.state.ackedSourceSeq}`,
-              "ack",
-              { ackedSourceSeq: this.#store.state.ackedSourceSeq },
-            )
-          : null;
+      const deferredAckEnvelope = canActivateInPlace
+        ? this.#takeDeferredEventAckEnvelope(connection)
+        : null;
       connection.unacknowledgedEvents = 0;
       if (canActivateInPlace) {
         const inPlaceAckEnvelope = this.#controlEnvelope(
@@ -6909,17 +6922,11 @@ export class DurablePrpControlPlane {
         }
       }
     }
-    if (command.type === "run.attach" && connection.unacknowledgedEvents > 0) {
-      connection.unacknowledgedEvents = 0;
-      this.#sendJson(
-        connection,
-        this.#controlEnvelope(
-          connection,
-          `ack_${this.#store.state.ackedSourceSeq}`,
-          "ack",
-          { ackedSourceSeq: this.#store.state.ackedSourceSeq },
-        ),
-      );
+    if (command.type === "run.attach") {
+      const deferredAck = this.#takeDeferredEventAckEnvelope(connection);
+      if (deferredAck !== null) {
+        this.#sendJson(connection, deferredAck);
+      }
     }
     this.#ackTerminalCommandResult(connection, command);
     this.#releaseServingLifecycle(connection, command);
@@ -7008,6 +7015,24 @@ export class DurablePrpControlPlane {
     );
   }
 
+  #takeDeferredEventAckEnvelope(connection: AuthorityConnection): Record<string, unknown> | null {
+    if (
+      connection.unacknowledgedEvents <= 0 ||
+      this.#eventOwner !== connection ||
+      this.#protocolIntegrityError !== null ||
+      connection.replayOnly
+    ) {
+      return null;
+    }
+    connection.unacknowledgedEvents = 0;
+    return this.#controlEnvelope(
+      connection,
+      `ack_${this.#store.state.ackedSourceSeq}`,
+      "ack",
+      { ackedSourceSeq: this.#store.state.ackedSourceSeq },
+    );
+  }
+
   async #acknowledgeDeferredEvents(connection: AuthorityConnection): Promise<void> {
     connection.clearAttachBurstTimer();
     if (connection.unacknowledgedEvents === 0) return;
@@ -7017,20 +7042,26 @@ export class DurablePrpControlPlane {
     ) {
       return;
     }
-    connection.unacknowledgedEvents = 0;
     const identity = this.#identity;
-    if (this.#eventOwner !== connection || this.#protocolIntegrityError !== null || connection.replayOnly) return;
+    if (this.#eventOwner !== connection || this.#protocolIntegrityError !== null || connection.replayOnly) {
+      connection.unacknowledgedEvents = 0;
+      return;
+    }
+    let persisted = false;
     try {
-      await this.flushCheckpoint();
+      persisted = await this.#flushCheckpointStatus();
     } catch (error) {
+      connection.unacknowledgedEvents = 0;
       if (this.#eventOwner === connection && this.#identity === identity) {
         this.#checkpointFlushFailed(connection, error);
       }
       return;
     }
-    if (this.#eventOwner !== connection || this.#identity !== identity || this.#protocolIntegrityError !== null || connection.replayOnly) return;
-    this.#sendJson(connection, this.#controlEnvelope(connection, `ack_${this.#store.state.ackedSourceSeq}`, "ack",
-      { ackedSourceSeq: this.#store.state.ackedSourceSeq }));
+    if (!persisted || this.#identity !== identity) return;
+    const ackEnvelope = this.#takeDeferredEventAckEnvelope(connection);
+    if (ackEnvelope !== null) {
+      this.#sendJson(connection, ackEnvelope);
+    }
   }
 
   #checkpointFlushFailed(connection: AuthorityConnection, error: unknown, sourceSeq?: number): void {

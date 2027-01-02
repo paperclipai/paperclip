@@ -648,6 +648,7 @@ function restorePreActivationResumeDirectory(
     }
   }
   if (snapshot.controlPlaneContents !== null) {
+    mkdirSync(dirname(snapshot.controlPlaneStatePath), { recursive: true, mode: 0o700 });
     atomicPrivateWrite(snapshot.controlPlaneStatePath, snapshot.controlPlaneContents);
   }
   restoreOptionalPrivateFile(snapshot.launchPrepPath, snapshot.launchPrepContents);
@@ -5027,6 +5028,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     claimantRunId?: string; ticket?: string; ticketFlushed?: boolean; deadline?: number;
     parked?: { version: string; digest: string } | null;
     preClaimState?: ReturnType<DurablePrpControlPlane["capturePreClaimState"]>;
+    claimAttempted?: boolean;
+    claimRolledBack?: boolean;
   } | null = null;
   #relaunchedRunnerArtifact: { version: string; digest: string } | null = null;
   #startupDrainTimedOut = false;
@@ -5803,6 +5806,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     episode.claimantRunId = claimantRunId;
     episode.deadline ??= Date.now() + RUNNER_BOOTSTRAP_TICKET_TTL_MS;
     if (episode.claimed) return;
+    episode.claimAttempted = true;
+    episode.claimRolledBack = false;
     if (episode.ticket === undefined && episode.preClaimState === undefined) {
       episode.preClaimState = core.capturePreClaimState();
     }
@@ -5810,6 +5815,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       const issuedTicket = episode.ticket;
       const snapshot = episode.preClaimState;
       if (snapshot !== undefined && core.restoreUnclaimedPreClaimState(snapshot, issuedTicket)) {
+        episode.claimRolledBack = true;
         if (episode.adopted) {
           core.suppressExternalMarkerWrite();
         }
@@ -8427,7 +8433,10 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
           const adoptedClaimRefused =
             this.options.adoptExistingRunner !== undefined &&
             Boolean(this.options.releaseResume?.releasedSource) &&
-            (core === null || core.activeRunnerConnectionCount() === 0);
+            (core === null ||
+              (this.#releaseEpisode?.claimAttempted === true
+                ? this.#releaseEpisode.claimRolledBack === true
+                : core.isUnauthenticatedPreActivationState()));
           const unauthenticatedRotationRefused =
             !adoptedClaimRefused &&
             preResumeSnapshot.sourceIdentity !== null &&
@@ -8970,6 +8979,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
       this.options.relaunchReleasedRunner !== undefined
         ? core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true })
         : null;
+    let relaunchHoldReleased = false;
     const settleRelaunchCheckpointHold = (error?: unknown): "aborted" | "released" | "none" => {
       const hold = relaunchCheckpointHold;
       if (hold === null) return "none";
@@ -8978,6 +8988,7 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
         hold.abort({ permanent: true });
         return "aborted";
       }
+      relaunchHoldReleased = true;
       hold.release();
       return "released";
     };
@@ -9719,7 +9730,8 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
     this.#recoverPendingSemanticInputsWhenReady();
     } catch (resumeError) {
-      if (settleRelaunchCheckpointHold(resumeError) === "released") {
+      settleRelaunchCheckpointHold(resumeError);
+      if (relaunchHoldReleased) {
         await core.flushCheckpoint().catch(() => undefined);
       }
       throw resumeError;
