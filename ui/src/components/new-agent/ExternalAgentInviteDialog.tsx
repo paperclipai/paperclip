@@ -277,8 +277,7 @@ export function ExternalAgentInviteDialog({ companyId, onClose, onBack, initialP
     if (preset === "muse" || preset === "claude_duet") { void experimental.refetch(); return; }
     if (preset === "dot" && !dotIdentityReady) { void cache.invalidateQueries({ queryKey: queryKeys.auth.session }); return; }
     if (pendingApproval && !invitation?.approvalId) { refreshApproval.mutate(); return; }
-    if (unavailable || connectionUnavailable) { void state.refetch(); return; }
-    if (state.error) { void state.refetch(); return; }
+    if (unavailable || connectionUnavailable || otherPairing || state.error) { void state.refetch(); return; }
     if (generate.error || !invitation) { if (preset) generate.mutate(preset); return; }
     if (pairError) { pair.mutate(pair.variables); return; }
     test.mutate();

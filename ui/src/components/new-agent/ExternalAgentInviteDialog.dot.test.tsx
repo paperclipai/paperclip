@@ -423,6 +423,12 @@ describe("Dot invitation", () => {
     if (kind === "no operator") {
       await vi.waitFor(() => expect(document.body.textContent).toContain("Ask the person who started pairing"));
       expect(replaceDotPrompt()).toBeUndefined();
+      mocks.getDotConnection.mockClear();
+      const retry = [...document.querySelectorAll("button")].find(button => button.textContent === "Try again");
+      retry!.click();
+      await flushReact();
+      expect(mocks.retryDot).not.toHaveBeenCalled();
+      expect(mocks.getDotConnection).toHaveBeenCalledOnce();
     } else {
       await vi.waitFor(() => expect(replaceDotPrompt()?.disabled).toBe(false));
     }

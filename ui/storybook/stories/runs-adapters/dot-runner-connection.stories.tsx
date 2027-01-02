@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "@storybook/react-vite";
-import { expect, userEvent, within } from "storybook/test";
+import { expect, userEvent, waitFor, within } from "storybook/test";
 import { DotRunnerConnection } from "@/components/DotRunnerConnection";
 
 /** All connection mutations and pairing codes are synthetic and local. */
@@ -8,20 +8,25 @@ function installFixture(connected: boolean) {
   let binding = connected ? connection("connected") : null;
   window.fetch = async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url, location.origin);
+    if (url.pathname === "/api/workspace-preferences/me" && (init?.method ?? "GET") === "GET") {
+      return Response.json({ userId: "user-board", coordinatorWorkspaceEnabled: false });
+    }
     if (!url.pathname.startsWith("/api/companies/dot-preview/agents/dot-preview/dot-binding")) return original(input, init);
     const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
     if (method === "DELETE") { binding = null; return new Response(null, { status: 204 }); }
     if (method === "POST") {
       if (url.pathname.endsWith("/event-test")) { if (binding) binding = { ...binding, hasPendingChallenge: true }; return Response.json({}); }
       binding = connection("pairing");
-      return Response.json({ bindingId: binding.id, pairingCode: "dot_pair_SYNTHETIC_PREVIEW_CODE", expiresAt: new Date(Date.now() + 600_000).toISOString() });
+      return Response.json({ bindingId: binding.id, pairingCode: "dot_pair_SYNTHETIC_PREVIEW_CODE", expiresAt: binding.pairingExpiresAt });
     }
-    return Response.json({ enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", binding });
+    return Response.json({ enabled: true, canConfigureConnection: true, resourceUrl: "https://paperclip.example/mcp/runner", binding });
   };
   return () => { window.fetch = original; };
 }
 function connection(status: "pairing" | "connected") {
   return { id: "synthetic-dot-binding", status, connected: status === "connected",
+    pairingOperatorId: status === "pairing" ? "user-board" : undefined,
+    pairingExpiresAt: status === "pairing" ? new Date(Date.now() + 600_000).toISOString() : null,
     subscriptionVerified: status === "connected", hasPendingChallenge: false };
 }
 function ConnectionForm() {
@@ -50,12 +55,16 @@ type Story = StoryObj<typeof meta>;
 export const Unpaired: Story = {};
 export const Pairing: Story = { play: async ({ canvasElement }) => {
   const canvas = within(canvasElement);
-  await userEvent.click(await canvas.findByRole("button", { name: "Pair Dot" }));
+  const pair = await canvas.findByRole("button", { name: "Pair Dot" });
+  await waitFor(() => expect(pair).toBeEnabled());
+  await userEvent.click(pair);
   await expect(await canvas.findByRole("button", { name: "Set up with Dot" })).toBeEnabled();
+  await userEvent.click(canvas.getByText("Set up the plugin manually"));
+  await expect(canvas.getByRole("button", { name: "Copy pairing code" })).toBeEnabled();
 } };
 export const Connected: Story = { parameters: { connected: true } };
 export const Revoked: Story = { parameters: { connected: true }, play: async ({ canvasElement }) => {
   const canvas = within(canvasElement);
   await userEvent.click(await canvas.findByRole("button", { name: "Revoke connection" }));
-  await expect(await canvas.findByRole("button", { name: "Pair Dot" })).toBeEnabled();
+  await waitFor(() => expect(canvas.getByRole("button", { name: "Pair Dot" })).toBeEnabled());
 } };

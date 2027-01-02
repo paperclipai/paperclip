@@ -40,7 +40,6 @@ export function DotRunnerConnection({ companyId, agentId }: {
   const identity = useAccountIdentity();
   const [copyBlockedFor, setCopyBlockedFor] = useState<string>();
   const [pairing, setPairing] = useState<RuntimePairing | null>(null);
-  const [failedCheck, setFailedCheck] = useState<string>();
   const path = `/companies/${companyId}/agents/${agentId}/dot-binding`;
   const options = dotConnectionQuery(companyId, agentId, "runtime", identity.userId);
   const key = options.queryKey;
@@ -93,13 +92,10 @@ export function DotRunnerConnection({ companyId, agentId }: {
   if (!agentId) return <p className="text-sm text-muted-foreground">Save the agent, then return here to pair your Dot.</p>;
   const validatePairing = async () => {
     if (!currentPairing || !companyId) return false;
-    const fresh = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
-    if (latestPairing.current !== currentPairing) return false;
-    setFailedCheck(fresh ? undefined : currentPairing.bindingId);
-    if (!fresh) return false;
+    const { data: fresh, isSuccess } = await state.refetch({ cancelRefetch: true });
+    if (!isSuccess || latestPairing.current !== currentPairing) return false;
     if (matchesPairing(currentPairing, fresh)) return true;
     setPairing(null);
-    void client.invalidateQueries({ queryKey: key });
     return false;
   };
   const verification = userId && state.isFetchedAfterMount && !updatesPaused && !revoke.isPending && !pair.isPending
@@ -132,9 +128,6 @@ export function DotRunnerConnection({ companyId, agentId }: {
         side="bottom"
       />
       <p className="text-xs text-muted-foreground">Setup prompt expires {new Date(currentPairing.expiresAt).toLocaleTimeString()}.</p>
-      {failedCheck === currentPairing.bindingId && <p role="status" className="text-sm text-muted-foreground">
-        Couldn’t verify the pairing code. Refresh the connection and try again.
-      </p>}
     </div>}
     {pending && !currentPairing && !cannotPair && <p className="text-sm text-muted-foreground">
       {!pendingOwner ? "Ask the person who started pairing to finish setup."
