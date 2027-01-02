@@ -52,6 +52,7 @@ import {
   reconcileReusedExecutionWorkspaceProjectWorkspaceId,
   recordWorkspaceConfigFreshnessOperation,
   prepareProjectRepositoryWorkspaces,
+  resolveHostExecutionWorkspaceConfig,
   WORKSPACE_CONFIG_FINGERPRINT_METADATA_KEY,
 } from "./workspaces.js";
 import { assertLowTrustExecutionTarget } from "../low-trust-runtime-containment.js";
@@ -1196,10 +1197,16 @@ async function prepareHeartbeatWorkspaceLocked(
       workspaceAcquisition = placement.acquisition;
     }
   }
-  const rawHostExecutionWorkspaceConfig = controllerOnly ? {} :
-    (fresh || useIsolatedTaskDirectory || replacesUnusedFolder || keepsOwnTaskFolder) && !remoteAuthority
-      ? { ...mergedConfig, workspaceStrategy: { type: "project_primary" } }
-      : mergedConfig;
+  const rawHostExecutionWorkspaceConfig = resolveHostExecutionWorkspaceConfig({
+    controllerOnly,
+    fresh,
+    useIsolatedTaskDirectory,
+    replacesUnusedFolder,
+    keepsOwnTaskFolder,
+    remoteAuthority,
+    mergedConfig,
+    reusableExistingExecutionWorkspace,
+  });
   const executionWorkspaceBase = {
     baseCwd: resolvedWorkspace.cwd,
     source: resolvedWorkspace.source,
