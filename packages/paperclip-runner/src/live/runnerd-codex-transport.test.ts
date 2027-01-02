@@ -3277,6 +3277,25 @@ it("passes the configured Codex API key only through the provider process enviro
   expect(environment.PAPERCLIP_API_KEY).toBeUndefined();
 });
 
+it("tags the Codex app-server with its run id so an SSH stop can find it", () => {
+  const environment = createCapabilityRunnerdProviderEnvironment({
+    provider: "codex",
+    options: { provider: "codex", environment: { PATH: "/bin", PAPERCLIP_RUN_ID: "stale-run" } },
+    identity: {
+      runnerInstanceId: "runner-1",
+      environmentLeaseId: "lease-1",
+      runId: "run-1",
+      normalizedSessionId: "session-1",
+      turnId: "turn-1",
+      itemId: "item-1",
+    },
+    codexHome: "/isolated/codex-home",
+    runtimeContextPath: "/isolated/runtime-context.json",
+    hasRuntimeContext: false,
+  });
+  expect(environment.PAPERCLIP_RUN_ID).toBe("run-1");
+});
+
 it("passes only the Anthropic credential to Claude Managed runnerd", () => {
   const environment = createCapabilityRunnerdProviderEnvironment({
     provider: "claude_managed",

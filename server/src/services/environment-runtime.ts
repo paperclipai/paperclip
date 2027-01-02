@@ -53,7 +53,7 @@ import type { NativeWorkspaceFinalizationOwnership } from "./native-runtime/nati
 import { acceptedStopOnlyReceipt, hasStopOnlyCleanup, prepareSandboxStopAndRetain, readStopOnlyCleanup, SANDBOX_ALLOCATION_HOLDER_STATUSES, SANDBOX_STOP_AND_RETAIN_KEY, settleStopOnlyCleanup, stopOnlyCleanupKey } from "./sandbox-stop-and-retain.js";
 import { JsonRpcCallError, readEnvironmentAcquisitionDiagnostic, readEnvironmentCreationCleanupError } from "@paperclipai/plugin-sdk";
 import { preserveEnvironmentSyncOutErrorDiagnostic } from "./environment-sync-out-error.js";
-import { remoteTerminationReceipt } from "./remote-execution-termination.js";
+import { hasRemoteTerminationReceipt, remoteTerminationReceipt } from "./remote-execution-termination.js";
 import { inspectCloudSandboxCleanupAbsence } from "./sandbox-absence-proof.js";
 import { hasNativeWorkspaceExportResume, releaseCompletedNativeWorkspaceExportRetention } from "./native-runtime/native-workspace-export-resume.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -63,7 +63,8 @@ import { legacyControllerBootId } from "./legacy-controller-lease.js";
 import { proveOwnerGone, type LocalOwnerStamp } from "./owner-proof.js";
 import { settleEnvironmentTeardownClaim } from "./environment-teardown-claim-settlement.js";
 import { pendingCleanupMetadataObjectSql } from "./environment-cleanup-state.js";
-import { and, eq, inArray, ne, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNotNull, ne, or, sql } from "drizzle-orm";
+import { inUuidArray } from "../database-id-filter.js";
 import type { Db } from "@paperclipai/db";
 import {
   companySecretBindings,
@@ -108,14 +109,14 @@ import type {
   PluginEnvironmentSyncResult,
   PluginSyncOperation,
 } from "@paperclipai/plugin-sdk";
-import { ensureSshWorkspaceReady, isSshTransportFailure, readSshWorkspacePathRefusal } from "@paperclipai/adapter-utils/ssh";
+import { ensureSshWorkspaceReady, isSshTransportFailure, readSshWorkspacePathRefusal, stopAndVerifySshRun } from "@paperclipai/adapter-utils/ssh";
 import { SshWorkspacePathUnavailableError } from "./ssh-workspace-path-reason.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
   type StartupSpanContext,
 } from "@paperclipai/adapter-utils/acpx-engine/startup-timing";
-import { environmentService, KEPT_SANDBOX_LEASE_POLICIES } from "./environments.js";
+import { environmentService, KEPT_SANDBOX_LEASE_POLICIES, toEnvironment } from "./environments.js";
 import { instanceSettingsService } from "./instance-settings.js";
 import { hasSandboxSnapshotQualification, qualifiedSandboxSnapshotId, usesManagedCloudSandboxImage, type SandboxTemplateIdentity } from "./sandbox-snapshot-qualification.js";
 import { verifyRecoverableNativeHarnessBackup } from "./native-runtime/native-harness-backup-storage.js";
@@ -1403,6 +1404,27 @@ function createLocalEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   };
 }
 
+async function sshRunStopReceipt(db: Db, environment: Environment,
+  lease: Pick<EnvironmentLease, "id" | "companyId" | "heartbeatRunId" | "issueId" | "provider" | "providerLeaseId"
+    | "metadata" | "acquiredAt">) {
+  if (!lease.heartbeatRunId) return undefined;
+  try {
+    const parsed = await resolveEnvironmentDriverConfigForRuntime(db, lease.companyId, environment, {
+      issueId: lease.issueId,
+      heartbeatRunId: lease.heartbeatRunId,
+    });
+    if (parsed.driver !== "ssh") return undefined;
+    const target = lease.metadata ?? {};
+    if (target.host !== parsed.config.host || target.port !== parsed.config.port
+      || target.username !== parsed.config.username) return undefined;
+    const runAgeSec = Math.max(0, Math.ceil((Date.now() - new Date(lease.acquiredAt).getTime()) / 1000)) + 5;
+    if (!await stopAndVerifySshRun(parsed.config, lease.heartbeatRunId, runAgeSec)) return undefined;
+    return remoteTerminationReceipt(lease, { providerLeaseId: lease.providerLeaseId, state: "stopped" });
+  } catch {
+    return undefined;
+  }
+}
+
 function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
   const environmentsSvc = environmentService(db);
 
@@ -1461,7 +1483,9 @@ function createSshEnvironmentDriver(db: Db): EnvironmentRuntimeDriver {
     },
 
     async releaseRunLease(input) {
-      return await environmentsSvc.releaseLease(input.lease.id, input.status);
+      const termination = await sshRunStopReceipt(db, input.environment, input.lease);
+      return await environmentsSvc.releaseLease(input.lease.id, input.status,
+        termination ? { cleanupStatus: "success", remoteExecutionTermination: termination } : undefined);
     },
 
     async realizeWorkspace(input) {
@@ -5611,6 +5635,38 @@ export function environmentRuntimeService(
 
   return {
     getDriver,
+
+    async confirmReleasedSshRunStops(agentIds: string[]): Promise<number> {
+      if (!agentIds.length) return 0;
+      const cancelledRunIds = db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+        .where(and(inUuidArray(heartbeatRuns.agentId, agentIds), eq(heartbeatRuns.status, "cancelled")));
+      const rows = await db.select({ lease: environmentLeases, environment: environments }).from(environmentLeases)
+        .innerJoin(environments, eq(environments.id, environmentLeases.environmentId))
+        .where(and(
+          inArray(environmentLeases.heartbeatRunId, cancelledRunIds),
+          eq(environmentLeases.provider, "ssh"),
+          inArray(environmentLeases.status, ["released", "expired", "failed"]),
+          isNotNull(environmentLeases.releasedAt),
+          sql`${environmentLeases.cleanupStatus} is distinct from 'failed'`,
+        ));
+      let confirmed = 0;
+      for (const { lease, environment } of rows) {
+        if (hasRemoteTerminationReceipt(lease)) continue;
+        const termination = await sshRunStopReceipt(db, toEnvironment(environment), lease);
+        if (!termination) continue;
+        const updated = await writeEnvironmentCleanup(db, tx => tx.update(environmentLeases).set({
+          cleanupStatus: "success",
+          metadata: sql`coalesce(${environmentLeases.metadata}, '{}'::jsonb) || ${JSON.stringify({ remoteExecutionTermination: termination })}::jsonb`,
+          updatedAt: new Date(),
+        }).where(and(eq(environmentLeases.id, lease.id), eq(environmentLeases.status, lease.status),
+          isNotNull(environmentLeases.releasedAt),
+          sql`${environmentLeases.cleanupStatus} is not distinct from ${lease.cleanupStatus}`))
+          .returning({ id: environmentLeases.id }),
+        { companyId: lease.companyId, runId: lease.heartbeatRunId ?? undefined, leaseId: lease.id });
+        confirmed += updated.length;
+      }
+      return confirmed;
+    },
 
     async destroyRemoteWorkspaceLease(input: {
       companyId: string; workspaceId: string; leaseId: string; environmentId: string; providerLeaseId: string;
