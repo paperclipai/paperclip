@@ -24210,6 +24210,7 @@ export function issueRoutes(
               projectWorkspaceId: currentIssue.projectWorkspaceId,
               executionWorkspaceSettings: currentIssue.executionWorkspaceSettings,
               actorUserId: actor.actorId,
+              subjectToCommentHold: true,
             }),
             instanceSettings.getGeneral(),
             createActivityDetailsRedactor(db),

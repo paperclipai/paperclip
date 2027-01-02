@@ -15,7 +15,7 @@ import { deliveredQueuedCommentIds } from "../queued-comment-delivery.js";
 import { logger } from "../../middleware/logger.js";
 import { getServerProcessStartedAt } from "../../server-info.js";
 import { persistActivity } from "../activity-log.js";
-import { QUEUED_RUN_NOT_DISPATCHED, dispatchableSince, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
+import { QUEUED_RUN_NOT_DISPATCHED, queuedRunReadyAt, readQueuedRunExecutionWindow, readUndispatchedQueuedRuns,
   type UndispatchedQueuedRunCursor } from "../queued-run-dispatch-liveness.js";
 import { currentProcessProbe, proveOwnerGone, type OwnerProof, type ProcessProbe } from "../owner-proof.js";
 import { LEGACY_OWNER_REASONS, recordVersionAttestations } from "./owner-gone-attestation.js";
@@ -686,12 +686,12 @@ async function checkQueuedRunsDispatched(db: Db, state: OwnershipReportState, no
   const violations: InvariantViolation[] = [];
   let nextDueAt: Date | null = null;
   for (const run of runs) {
-    const since = dispatchableSince(run);
+    const since = queuedRunReadyAt(run);
     if (since < cutoff) {
       violations.push({ rule: "I7_visible_next_action", kind: "queued_run", recordId: run.runId, companyId: run.companyId,
         runId: run.runId, issueId: run.issueId, reason: QUEUED_RUN_NOT_DISPATCHED });
     } else {
-      // Creation order is stable for paging, but pickup order can differ.
+      // Creation order is stable for paging, but pickup order and hold end can differ.
       const due = new Date(since + QUEUED_RUN_DISPATCH_GRACE_MS);
       if (!nextDueAt || due < nextDueAt) nextDueAt = due;
     }

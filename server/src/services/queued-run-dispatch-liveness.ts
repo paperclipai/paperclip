@@ -4,6 +4,7 @@ import { duetPickupWindow, excludeWaitingMuseRuns } from "../modules/external-ag
 import { availableDuetBindings } from "./external-bot-authority.js";
 import { instanceSettingsService, isTruthyRuntimeEnvValue, resolveWorktreeRunExecutionActivation } from "./instance-settings.js";
 import { maxConcurrentRunsSql } from "./heartbeat/timer-policy.js";
+import { wakeHoldOffByEnv } from "./heartbeat/wake-hold.js";
 
 export const QUEUED_RUN_REDRIVE_AFTER_MS = 60_000;
 export const QUEUED_RUN_REDRIVE_MAX_INTERVAL_MS = 15 * 60_000;
@@ -21,9 +22,11 @@ export type UndispatchedQueuedRun = {
   createdAt: Date;
   /** Work waiting for manual pickup cannot lose a dispatch signal before release. */
   dispatchableAt?: Date | null;
+  /** End of the run's wake hold; dispatch does not start it before this. */
+  holdUntil: Date | null;
 };
 
-export function dispatchableSince(run: UndispatchedQueuedRun) {
+export function dispatchableSince(run: Pick<UndispatchedQueuedRun, "createdAt" | "dispatchableAt">) {
   return Math.max(run.createdAt.getTime(), run.dispatchableAt?.getTime() ?? -Infinity);
 }
 
@@ -46,6 +49,9 @@ export function undispatchedQueuedRunPageQuery(db: Db, companyId: string | undef
     issueId: sql<string | null>`coalesce(${heartbeatRuns.issueId}::text, ${heartbeatRuns.contextSnapshot}->>'issueId')`,
     createdAt: heartbeatRuns.createdAt,
     dispatchableAt: pickup.pickedUpAt,
+    holdUntil: sql<Date | null>`case when jsonb_typeof(${heartbeatRuns.contextSnapshot}->'wakeHoldUntil') = 'string'
+      then (${heartbeatRuns.contextSnapshot}->>'wakeHoldUntil')::timestamptz end`.mapWith((value: string | Date | null) =>
+      value === null || wakeHoldOffByEnv() ? null : value instanceof Date ? value : new Date(value)),
     cursorAt: sql<string>`to_char(${heartbeatRuns.createdAt} at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`,
   }).from(heartbeatRuns)
     .innerJoin(companies, eq(companies.id, heartbeatRuns.companyId))
@@ -105,6 +111,10 @@ export async function readUndispatchedQueuedRuns(db: Db, options: { companyId?: 
 
 export type QueuedRunRedrivePlan = { companyIds: string[]; nextAt: number | null };
 
+export function queuedRunReadyAt(run: Pick<UndispatchedQueuedRun, "createdAt" | "dispatchableAt" | "holdUntil">): number {
+  return Math.max(dispatchableSince(run), run.holdUntil?.getTime() ?? 0);
+}
+
 /** Re-drive deadlines for undispatched queued runs. `refresh` replaces the
  * tracked runs of the companies a dispatch pass just read (or of every company
  * after an instance-wide pass) and keeps the others, so a company-scoped pass
@@ -120,9 +130,10 @@ export function createQueuedRunRedriveSchedule(now: () => number = Date.now) {
       }
       for (const run of runs) {
         const prior = tracked.get(run.runId);
-        const since = dispatchableSince(run);
-        tracked.set(run.runId, prior && dispatchableSince(prior.run) === since ? { ...prior, run }
-          : { run, count: 0, dueAt: since + QUEUED_RUN_REDRIVE_AFTER_MS });
+        const since = queuedRunReadyAt(run);
+        tracked.set(run.runId, prior && queuedRunReadyAt(prior.run) === since ? { ...prior, run }
+          : { run, count: 0, dueAt: run.holdUntil && run.holdUntil.getTime() >= dispatchableSince(run) ? since
+            : since + QUEUED_RUN_REDRIVE_AFTER_MS });
       }
       const companyIds = new Set<string>();
       let nextAt: number | null = null;

@@ -5,6 +5,8 @@ import {
   WEEKLY_RETENTION_PRESETS,
   MONTHLY_RETENTION_PRESETS,
   DEFAULT_BACKUP_RETENTION,
+  DEFAULT_WAKE_HOLD_MINUTES,
+  MAX_WAKE_HOLD_MINUTES,
 } from "../types/instance.js";
 import { feedbackDataSharingPreferenceSchema } from "./feedback.js";
 import { shapeWithoutDefaults } from "./partial.js";
@@ -28,6 +30,9 @@ export const instanceGeneralSettingsSchema = z.object({
     DEFAULT_FEEDBACK_DATA_SHARING_PREFERENCE,
   ),
   backupRetention: backupRetentionPolicySchema.default(DEFAULT_BACKUP_RETENTION),
+  holdBackgroundWakes: z.boolean().default(true),
+  holdCommentWakes: z.boolean().default(true),
+  wakeHoldMinutes: z.number().int().min(1).max(MAX_WAKE_HOLD_MINUTES).default(DEFAULT_WAKE_HOLD_MINUTES),
   // Execution policy. Absent/"any" = unrestricted; "kubernetes" forces the
   // Kubernetes sandbox provider and denies local/ssh execution (cloud_tenant).
   executionMode: z.enum(["kubernetes", "any"]).optional(),
