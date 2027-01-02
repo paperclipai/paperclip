@@ -2222,7 +2222,7 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(overlongDescription.status).toBe(422);
   });
 
-  it("enforces secret-proposal authorization on interaction accept, reject, withdraw, and skip routes", async () => {
+  it("enforces secret-proposal authorization on interaction accept, reject, withdraw, skip, and issue cancellation", async () => {
     const fixture = await seedRun("SEC-AUTH");
     const otherAgentId = randomUUID();
     const otherRunId = randomUUID();
@@ -2376,6 +2376,16 @@ describeEmbeddedPostgres("secret proposal routes", () => {
     expect(withdrawRes.body.status).toBe("cancelled");
     const [withdrawnProposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, fourth.id));
     expect(withdrawnProposal?.status).toBe("withdrawn");
+
+    const pending = await proposeSecret("INTERACTION_AUTH_ON_CLOSE");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() })
+      .where(eq(heartbeatRuns.companyId, fixture.companyId));
+    await db.update(issues).set({ executionRunId: null, checkoutRunId: null }).where(eq(issues.id, fixture.issueId));
+    await request(adminApp).patch(`/api/issues/${fixture.issueId}`).send({ status: "cancelled" }).expect(200);
+    const [proposal] = await db.select().from(companySecretProposals).where(eq(companySecretProposals.id, pending.id));
+    const [interaction] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, pending.interactionId));
+    expect(proposal).toMatchObject({ status: "expired", valueCiphertext: null });
+    expect(interaction).toMatchObject({ status: "expired", resolvedByUserId: adminBoardActor.userId });
   });
 
   it("enforces secret-proposal authorization at the interaction service layer for userId-only callers on secret and binding proposals", async () => {

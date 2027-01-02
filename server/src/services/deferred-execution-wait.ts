@@ -62,19 +62,25 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
   return saved;
 }
 
-export async function releaseDecisionHeldExecution(tx: object, scope: { companyId: string; issueId?: string | null }) {
-  if (!scope.issueId) return;
+export async function releaseDecisionHeldExecution(
+  tx: object,
+  scope: { companyId: string; issueId?: string | null },
+  expectedIssueStatus?: string,
+) {
+  if (!scope.issueId) return expectedIssueStatus === undefined;
   const db = tx as Pick<Db, "select" | "update">;
-  await db.select({ id: issues.id }).from(issues)
+  const [issue] = await db.select({ status: issues.status }).from(issues)
     .where(and(eq(issues.companyId, scope.companyId), eq(issues.id, scope.issueId))).for("update");
+  if (expectedIssueStatus !== undefined && issue?.status !== expectedIssueStatus) return false;
   const held = and(eq(agentWakeupRequests.companyId, scope.companyId), eq(agentWakeupRequests.status, "deferred_issue_execution"),
     sql`${agentWakeupRequests.payload}->>'issueId' = ${scope.issueId}`,
     sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}' = 'decision_pending'`);
   const receipts = await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests).where(held).for("update");
-  if (!receipts.length) return;
+  if (!receipts.length) return true;
   for (const { id } of receipts) await notifyDeferredExecutionWork(tx, { companyId: scope.companyId, requestId: id });
   await db.update(agentWakeupRequests).set({
     payload: sql`${agentWakeupRequests.payload} - 'executionWait'`,
     updatedAt: new Date(),
   }).where(and(held, inArray(agentWakeupRequests.id, receipts.map(receipt => receipt.id))));
+  return true;
 }

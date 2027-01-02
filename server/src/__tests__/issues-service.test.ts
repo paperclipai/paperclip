@@ -1291,6 +1291,34 @@ describeEmbeddedPostgres("issueService.list participantAgentId", () => {
     });
   });
 
+  it("expires pending interactions when an issue reopens before the closing update takes its lock", async () => {
+    const companyId = await seedAssignableAgentCompany();
+    const issue = await svc.create(companyId, { title: "Reopened issue", status: "cancelled", priority: "medium" });
+    const transaction = db.transaction.bind(db);
+    const reopen = vi.spyOn(db, "transaction").mockImplementationOnce(async (run, options) => {
+      await svc.update(issue.id, { status: "todo" });
+      await db.insert(issueThreadInteractions).values({
+        companyId,
+        issueId: issue.id,
+        kind: "request_confirmation",
+        status: "pending",
+        continuationPolicy: "wake_assignee",
+        payload: { version: 1, prompt: "Proceed?" },
+      });
+      return transaction(run, options);
+    });
+
+    try {
+      await expect(svc.update(issue.id, { status: "cancelled", actorUserId: "local-board" }))
+        .resolves.toMatchObject({ status: "cancelled" });
+    } finally {
+      reopen.mockRestore();
+    }
+
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, issue.id));
+    expect(card).toMatchObject({ status: "expired", resolvedByUserId: "local-board" });
+  });
+
   it("expires superseded interactions when human comments are added through the service", async () => {
     const companyId = await seedAssignableAgentCompany();
     const issue = await svc.create(companyId, {

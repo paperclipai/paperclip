@@ -3215,6 +3215,22 @@ describe("issue comment reopen routes", () => {
     );
   });
 
+  it("does not expire interactions again after the issue update commits", async () => {
+    const issue = { ...makeIssue("in_progress"), parentId: "parent-1" };
+    mockIssueService.getById.mockResolvedValue(issue);
+    mockIssueService.update.mockResolvedValue({ ...issue, status: "done" });
+
+    await request(await installActor(createApp()))
+      .patch(`/api/issues/${issue.id}`)
+      .send({ status: "done" })
+      .expect(200);
+
+    await waitForWakeup(() =>
+      expect(mockIssueService.getWakeableParentAfterChildCompletion).toHaveBeenCalledWith(issue.parentId),
+    );
+    expect(mockIssueThreadInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
+  });
+
   it("does not cancel active runs when an issue is marked done", async () => {
     const issue = {
       ...makeIssue("in_progress"),
@@ -3391,6 +3407,7 @@ describe("issue comment reopen routes", () => {
         status: "done",
         actorAgentId: reviewerAgentId,
         actorUserId: null,
+        workspaceSelectionActor: expect.objectContaining({ type: "agent", agentId: reviewerAgentId, source, runId }),
         executionState: expect.objectContaining({
           status: "completed",
           lastDecisionId: expect.any(String),
@@ -3569,6 +3586,7 @@ describe("issue comment reopen routes", () => {
         }),
       );
     });
+    expect(mockIssueThreadInteractionService.expirePendingInteractionsForTerminalIssue).not.toHaveBeenCalled();
     const wakeLogCall = mockLogActivity.mock.calls
       .map((call) => (call as unknown[])[1] as Record<string, unknown> | undefined)
       .find((entry) => entry?.action === "issue.blockers_resolved_wake_emitted");

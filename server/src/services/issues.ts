@@ -15247,9 +15247,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           const { issueThreadInteractionService } = await import("./issue-thread-interactions.js");
           await issueThreadInteractionService(tx).expireConnectionIntentsForOwnershipChange(updated);
         }
-        if (existing.status !== updated.status) {
+        if (receiptExisting.status !== updated.status) {
           if (
-            (existing.status === "done" || existing.status === "cancelled") &&
+            (receiptExisting.status === "done" || receiptExisting.status === "cancelled") &&
             updated.status !== "done" &&
             updated.status !== "cancelled"
           ) {
@@ -15279,7 +15279,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 entityId: workspace.id,
                 details: {
                   sourceIssueId: updated.id,
-                  previousIssueStatus: existing.status,
+                  previousIssueStatus: receiptExisting.status,
                   nextIssueStatus: updated.status,
                   workspaceAction: "left_archived",
                 },
@@ -15312,6 +15312,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
             ).expirePendingInteractionsForTerminalIssue(updated, {
               agentId: actorAgentId ?? null,
               userId: actorUserId ?? null,
+              authorizationActor: workspaceSelectionActor,
             });
             const {
               nativeQuestionCancellationIdentity,

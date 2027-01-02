@@ -4,7 +4,7 @@ import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { PgDialect } from "drizzle-orm/pg-core";
 import { drizzle } from "drizzle-orm/postgres-js";
 import * as schema from "@paperclipai/db/schema/index";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   activityLog,
   agents,
@@ -31,6 +31,7 @@ import {
   issueThreadInteractions,
   issueWorkProducts,
   issues,
+  subscribeDatabaseWork,
   workspaceOperations,
 } from "@paperclipai/db";
 import type { AttentionAudience, AttentionFeedView, AttentionItem, RequestConfirmationToolActionPayload } from "@paperclipai/shared";
@@ -45,6 +46,7 @@ import {
   escalateStaleAudience,
   resolveAttentionStale,
 } from "../services/attention.js";
+import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { expirePendingInteractionsOnClosedIssues } from "../services/closed-issue-interaction-sweep.js";
 import { decisionRetentionService } from "../services/decision-retention.js";
 import { planDocumentMap } from "../services/attention-feed-presentation.js";
@@ -727,6 +729,46 @@ describeEmbeddedPostgres("attention current cards (PAP-749 task 2a)", () => {
     expect(second).toEqual({ issues: 0, expired: 0, failed: 0 });
     expect(await statusOf()).toEqual(afterFirst);
     expect(await sweepEntries()).toHaveLength(3);
+  });
+
+  it.each(["todo", "done"])("skips a cancelled task that changes to %s while the sweep waits", async (status) => {
+    const { companyId, workerId } = await seedCompany();
+    const issueId = await insertIssue({ companyId, status: "cancelled", createdByUserId: SCOTT });
+    const interactionId = status === "todo"
+      ? await insertInteraction({ companyId, issueId, workerId })
+      : await insertInteraction({ companyId, issueId, workerId, kind: "ask_user_questions", ageDays: 1,
+          payload: { version: 1, questions: [{ id: "q", prompt: "Which?", selectionMode: "single", options: [{ id: "a", label: "A" }] }] } });
+    if (status === "done") {
+      await db.insert(issueComments).values({ companyId, issueId, authorUserId: SCOTT, body: "Answered here." });
+    }
+    const [wait] = await db.insert(agentWakeupRequests).values({
+      companyId, agentId: workerId, source: "on_demand", status: "deferred_issue_execution",
+      payload: { issueId, executionWait: { reason: "decision_pending" } },
+    }).returning({ id: agentWakeupRequests.id });
+
+    const notices = vi.fn();
+    onTestFinished(subscribeDatabaseWork(db, DELIVERY_QUEUES.chatTerminalConfirmations, notices));
+    let sweep: ReturnType<typeof expirePendingInteractionsOnClosedIssues> | undefined;
+    let result;
+    try {
+      await db.transaction(async (tx) => {
+        const [{ pid }] = await tx.update(issues).set({ status }).where(eq(issues.id, issueId))
+          .returning({ pid: sql<number>`pg_backend_pid()` });
+        sweep = expirePendingInteractionsOnClosedIssues(db);
+        await expect.poll(async () => (await db.execute(sql`
+          select 1 from pg_stat_activity where datname = current_database() and ${pid} = any(pg_blocking_pids(pid))
+        `)).length, { timeout: 3_000 }).toBeGreaterThan(0);
+      });
+    } finally {
+      result = await sweep;
+    }
+
+    expect(result).toEqual({ issues: 1, expired: 0, failed: 0 });
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.id, interactionId));
+    const [receipt] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wait.id));
+    expect(card.status).toBe("pending");
+    expect(receipt.payload?.executionWait).toEqual({ reason: "decision_pending" });
+    expect(notices).not.toHaveBeenCalled();
   });
 
   it("keeps sweeping and logs what closed when one card on an issue cannot expire", async () => {
