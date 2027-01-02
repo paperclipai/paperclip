@@ -51,6 +51,7 @@ export function managedProviderRouting(
     if (openrouter) env.PAPERCLIP_AI_PROVIDER_OPENROUTER = "1";
     codexConfig = `model_provider = "paperclip"\n[model_providers.paperclip]\nname = "Paperclip connection"\nbase_url = ${JSON.stringify(baseUrl)}\nwire_api = "responses"\nrequires_openai_auth = false\n${route.auth === "none" ? "" : 'env_key = "PAPERCLIP_AI_PROVIDER_KEY"\n'}`;
     if (openrouter) codexConfig += openRouterCodexHeaders();
+    codexConfig += "[features]\napi_key_model_discovery = false\n";
   } else if (harness === "claude_local") {
     env.ANTHROPIC_BASE_URL = baseUrl;
     if (openrouter) env.ANTHROPIC_CUSTOM_HEADERS = openRouterClaudeHeaders();

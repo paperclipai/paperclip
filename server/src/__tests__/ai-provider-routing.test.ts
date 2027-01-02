@@ -10,6 +10,7 @@ import {
 } from "@paperclipai/shared";
 import { loadYouComModels, validateAiApiKey } from "../services/ai-api-key-test.js";
 import { managedProviderRouting } from "../services/ai-provider-routing.js";
+import { parse as parseToml } from "smol-toml";
 
 describe("provider routing", () => {
   it("routes managed OpenRouter accounts to direct and native Pi without OpenCode configuration", () => {
@@ -222,6 +223,10 @@ describe("provider routing", () => {
       PAPERCLIP_AI_PROVIDER_URL: "http://127.0.0.1:11434/v1",
       PAPERCLIP_AI_PROVIDER_AUTH: "none",
     });
+    for (const projected of [codex, localNoAuth]) {
+      const parsed = parseToml(projected.codexConfig) as { features?: Record<string, unknown> };
+      expect(parsed.features?.api_key_model_discovery).toBe(false);
+    }
     const claude = managedProviderRouting(
       routing,
       "claude_local",

@@ -78,7 +78,7 @@ export async function prepareEvalGatewayRuntime(
         'wire_api = "responses"', 'requires_openai_auth = false', 'env_key = "PAPERCLIP_AI_PROVIDER_KEY"',
         // The controller gateway admits no hosted tools, so qualified evals keep
         // Codex's hosted image tool off even though product runs enable it.
-        '[features]', 'shell_snapshot = false', 'image_generation = false', '',
+        '[features]', 'shell_snapshot = false', 'image_generation = false', 'api_key_model_discovery = false', '',
       ].join("\n"), { mode: 0o600, flag: "wx" });
     } else {
       Object.assign(environment, {
