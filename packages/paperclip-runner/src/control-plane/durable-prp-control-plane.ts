@@ -3404,7 +3404,7 @@ export class DurablePrpControlPlane {
   #checkpointHolds = new Map<
     string,
     {
-      promise: Promise<boolean>;
+      promise: Promise<void>;
       resolve: (outcome: "released" | "aborted") => void;
       releaseOnAuthentication: boolean;
       settled: boolean;
@@ -3955,8 +3955,8 @@ export class DurablePrpControlPlane {
       this.#store.state.connectionCount !== snapshot.connectionCount ||
       this.#store.state.ackedSourceSeq !== snapshot.ackedSourceSeq ||
       canonicalJson(this.#store.state.identity) !== canonicalJson(snapshot.identity) ||
-      canonicalJson(this.#store.state.leases) !== canonicalJson(snapshot.leases) ||
-      canonicalJson(this.#store.state.committedEvents) !== canonicalJson(snapshot.committedEvents)
+      JSON.stringify(this.#store.state.leases) !== JSON.stringify(snapshot.leases) ||
+      JSON.stringify(this.#store.state.committedEvents) !== JSON.stringify(snapshot.committedEvents)
     ) {
       return false;
     }
@@ -3977,7 +3977,7 @@ export class DurablePrpControlPlane {
       }
     }
     const candidate = structuredClone(snapshot);
-    if (canonicalJson(this.#store.state) !== canonicalJson(candidate)) {
+    if (JSON.stringify(this.#store.state) !== JSON.stringify(candidate)) {
       this.#store.commit(candidate);
     }
     return true;
@@ -4001,7 +4001,7 @@ export class DurablePrpControlPlane {
     } else {
       candidate.preparedLaunchConfigurations = structuredClone(priorPreparedConfigurations);
     }
-    if (canonicalJson(candidate) !== canonicalJson(this.#store.state)) {
+    if (JSON.stringify(candidate) !== JSON.stringify(this.#store.state)) {
       this.#store.commit(candidate);
     }
     this.#suppressedCheckpointRuns.delete(targetIdentity.runId);
@@ -4023,13 +4023,13 @@ export class DurablePrpControlPlane {
     const gate = new Promise<"released" | "aborted">((resolvePromise) => {
       resolveHold = resolvePromise;
     });
-    let flushAfterRelease: Promise<boolean> | null = null;
+    let flushAfterRelease: Promise<void> | null = null;
     const entry = {
       promise: gate.then((outcome) => {
         if (outcome === "aborted" || this.#suppressedCheckpointRuns.has(runId)) {
-          return false;
+          return;
         }
-        flushAfterRelease ??= this.#flushCheckpointStatus();
+        flushAfterRelease ??= this.flushCheckpoint();
         return flushAfterRelease;
       }),
       resolve: resolveHold,
@@ -4066,13 +4066,9 @@ export class DurablePrpControlPlane {
   }
 
   flushCheckpoint(): Promise<void> {
-    return this.#flushCheckpointStatus().then(() => undefined);
-  }
-
-  #flushCheckpointStatus(): Promise<boolean> {
     const currentRunId = checkpointRunId(this.#store.state);
     if (this.#suppressedCheckpointRuns.has(currentRunId)) {
-      return this.#persistenceTail.then(() => false, () => false);
+      return this.#persistenceTail;
     }
     const activeHold = this.#checkpointHolds.get(currentRunId);
     if (activeHold && !activeHold.settled) {
@@ -4080,7 +4076,7 @@ export class DurablePrpControlPlane {
     }
     if (!this.#persistCheckpoint || this.#persistedRevision === this.#store.revision
       || this.#queuedRevision === this.#store.revision) {
-      return this.#persistenceTail.then(() => !this.#suppressedCheckpointRuns.has(currentRunId));
+      return this.#persistenceTail;
     }
     const snapshot = this.#captureIncrementalCheckpoint();
     const published = this.#capturePublishedState(snapshot);
@@ -4091,12 +4087,11 @@ export class DurablePrpControlPlane {
       waiting.snapshot = snapshot;
       waiting.published = published;
       waiting.revision = revision;
-      return this.#persistenceTail.then(() => !this.#suppressedCheckpointRuns.has(snapshot.runId));
+      return this.#persistenceTail;
     }
     const job = { snapshot, published, revision };
     this.#waitingCheckpoint = job;
     const persist = this.#persistCheckpoint;
-    let persisted = false;
     const pending = this.#persistenceTail.catch(() => undefined).then(async () => {
       if (this.#waitingCheckpoint === job) this.#waitingCheckpoint = null;
       const { snapshot: activeSnapshot, published: activePublished, revision: activeRevision } = job;
@@ -4112,7 +4107,6 @@ export class DurablePrpControlPlane {
         this.#publishedState = activePublished;
         this.#persistedRevision = activeRevision;
         this.#checkpointPersistenceFailed = false;
-        persisted = true;
         this.#readableStateChanged();
       } catch (error) {
         this.#checkpointPersistenceFailed = true;
@@ -4126,7 +4120,17 @@ export class DurablePrpControlPlane {
       if (this.#persistenceTail === pending) this.#queuedRevision = -1;
       this.disconnectActiveRunner();
     });
-    return pending.then(() => persisted);
+    return pending;
+  }
+
+  async #flushCheckpointStatus(): Promise<boolean> {
+    const targetRunId = checkpointRunId(this.#store.state);
+    if (this.#suppressedCheckpointRuns.has(targetRunId)) {
+      await this.#persistenceTail.catch(() => undefined);
+      return false;
+    }
+    await this.flushCheckpoint();
+    return !this.#suppressedCheckpointRuns.has(targetRunId);
   }
 
   #isPipelinedInPlaceAttachCommandFrame(
@@ -6922,11 +6926,8 @@ export class DurablePrpControlPlane {
         }
       }
     }
-    if (command.type === "run.attach") {
-      const deferredAck = this.#takeDeferredEventAckEnvelope(connection);
-      if (deferredAck !== null) {
-        this.#sendJson(connection, deferredAck);
-      }
+    if (command.type === "run.attach" && connection.unacknowledgedEvents > 0) {
+      void this.#acknowledgeDeferredEvents(connection);
     }
     this.#ackTerminalCommandResult(connection, command);
     this.#releaseServingLifecycle(connection, command);
