@@ -210,6 +210,18 @@ and submits the reviewed commit, findings, rationale, and coverage. Paperclip
 validates the result and computes the **Paperclip Review** check. The default
 threshold is 5/5; choose 1–5 or report-only as needed.
 
+To compare the current head with the last assessment, call `read_pull_request`
+with `section: "changes_since_review"`. Start at page 1. While `hasMore` is true,
+increment `page` and include the returned `listId`. If `restarted` is true, replace
+the earlier pages with the new first page and use its `listId`. If an existing
+bot does not offer `listId`, save its GitHub configuration again to refresh its
+reviewed tool schema.
+
+Each page contains up to 10 allowed files. A patch preview ends at a complete
+line within 24 KiB. When `patchTruncated` is true, `patchCharacters` gives the
+original length. GitHub can limit comparisons to 300 files. Always read all
+pages of the current PR files before claiming complete coverage.
+
 Finding categories come from the repository's review policy. Both manual and
 automatic review instructions list the configured categories. `begin_review`
 returns `findingCategories` from the assessment's saved policy snapshot; use

@@ -5518,6 +5518,7 @@ export function createToolGatewayService(
             errorMessage: "The pull request closed or its review target changed.",
           }))
           .execute(session, tool.upstreamToolName ?? "", parameters, invocationId);
+        if (tool.upstreamToolName === "read_pull_request" && params.section === "changes_since_review") return { data };
         return { content: JSON.stringify(data), data };
       } catch (error) {
         if (error instanceof HttpError) {
