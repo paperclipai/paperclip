@@ -360,7 +360,10 @@ function readTransientRetryNotBeforeFromRun(
   run: Pick<typeof heartbeatRuns.$inferSelect, "resultJson">,
 ) {
   const resultJson = parseObject(run.resultJson);
-  const value = resultJson.retryNotBefore ?? resultJson.transientRetryNotBefore;
+  const value =
+    resultJson.retryNotBefore ??
+    resultJson.transientRetryNotBefore ??
+    resultJson.providerQuotaRetryNotBefore;
   if (!(
     typeof value === "string" ||
     typeof value === "number" ||
@@ -370,6 +373,18 @@ function readTransientRetryNotBeforeFromRun(
   }
   const parsed = new Date(value);
   return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function providerQuotaRetryCount(run: {
+  contextSnapshot?: Record<string, unknown> | null;
+}): number {
+  const snapshot = parseObject(run.contextSnapshot);
+  const value =
+    snapshot.providerQuotaRetryAttempt ?? snapshot.providerQuotaRetries;
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
+    return value;
+  }
+  return snapshot.providerQuotaRetryNotBefore ? 1 : 0;
 }
 
 export function readTransientRecoveryContractFromRun(
@@ -383,6 +398,53 @@ export function readTransientRecoveryContractFromRun(
         retryNotBefore: readTransientRetryNotBeforeFromRun(run),
       }
     : null;
+}
+
+function isTemporaryCapacityFailure(run: {
+  error?: string | null;
+  resultJson?: unknown;
+}) {
+  const result = parseObject(run.resultJson);
+  const terminalFailure = parseObject(result.terminalSessionFailure);
+  const text = [
+    run.error,
+    result.errorMessage,
+    result.message,
+    result.error,
+    terminalFailure.title,
+    terminalFailure.details,
+    terminalFailure.message,
+  ]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ");
+  return /(?:model (?:is )?at capacity|at capacity for this model|capacity limit|\bat capacity\b|server\s*overloaded)/i.test(
+    text,
+  );
+}
+
+const PROVIDER_QUOTA_RESET_CUSHION_MS = 60_000;
+
+export function readLimitResetRetryAt(
+  run: Pick<typeof heartbeatRuns.$inferSelect, "errorCode" | "resultJson"> & {
+    error?: string | null;
+  },
+  now: Date,
+): Date | null | undefined {
+  const transient = readTransientRecoveryContractFromRun(run);
+  if (transient?.errorFamily !== "provider_quota") return undefined;
+
+  const retryNotBefore = transient.retryNotBefore;
+  if (retryNotBefore) {
+    return new Date(
+      Math.max(now.getTime() + 1_000, retryNotBefore.getTime() + PROVIDER_QUOTA_RESET_CUSHION_MS),
+    );
+  }
+
+  if (isTemporaryCapacityFailure(run)) {
+    return undefined;
+  }
+
+  return null;
 }
 
 function isSpawnLikeFailureMessage(value: unknown) {
@@ -599,6 +661,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       delayMs?: number;
       preserveWakeContext?: boolean;
       forceFreshSession?: boolean;
+      /** The caller already waited for the quota, so an unknown reset time may retry. */
+      quotaWaitElapsed?: boolean;
     },
   ) {
     if (isProviderInputLimitError(run.errorCode, run.error)) return { outcome: "not_scheduled" as const,
@@ -711,6 +775,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         : interruptedPreparation ? INTERRUPTED_PREPARATION_RETRY_REASON : BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON);
     const wakeReason =
       opts?.wakeReason ?? BOUNDED_TRANSIENT_HEARTBEAT_RETRY_WAKE_REASON;
+    const limitRetryAt =
+      retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON
+        ? readLimitResetRetryAt(run, now)
+        : undefined;
     // Interrupted preparation spent no provider work: its own lane, bounded
     // like the native controller-generation cap (execution-recovery-attempt).
     const interruptedPreparationLane = retryReason === INTERRUPTED_PREPARATION_RETRY_REASON;
@@ -726,6 +794,21 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const consumedAttempts = serverRestartLane
       ? serverRestartAttemptCount(run, now) : executionRetryAttemptCount(run, retryReason);
     const nextAttempt = consumedAttempts + 1;
+    const consumedQuotaAttempts =
+      limitRetryAt !== undefined ? providerQuotaRetryCount(run) : 0;
+    const nextQuotaAttempt = consumedQuotaAttempts + 1;
+    const quotaExhausted = limitRetryAt !== undefined && nextQuotaAttempt > 1;
+    const overallExhausted = nextAttempt > maxAttempts;
+    // A spent budget must still be reported as exhausted, so only suppress the
+    // retry for an unknown reset time while attempts remain.
+    if (limitRetryAt === null && !overallExhausted && !quotaExhausted && !opts?.quotaWaitElapsed) {
+      return {
+        outcome: "not_scheduled" as const,
+        reason:
+          "Limit reset time is ambiguous; automatic fast retry suppressed.",
+        issueId: readNonEmptyString(run.contextSnapshot?.issueId),
+      };
+    }
     // An interrupted preparation never spends failures, but it never revives
     // a chain whose real failures already spent the failure budget either.
     const failureBudgetSpent = interruptedPreparationLane && opts?.maxAttempts == null
@@ -734,32 +817,34 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       ? readNonEmptyString(run.contextSnapshot?.issueId) : null;
     const taskCapSpent = transientIssueId !== null
       && !(await transientRetryWithinTaskCap(db, run.companyId, transientIssueId, now));
-    const computedBaseSchedule = failureBudgetSpent || taskCapSpent ? null
-      : opts?.delayMs != null
-        ? nextAttempt <= maxAttempts
+
+    const retryDelayMs = limitRetryAt
+      ? Math.max(1_000, limitRetryAt.getTime() - now.getTime())
+      : opts?.delayMs;
+    const computedBaseSchedule =
+      failureBudgetSpent || taskCapSpent || quotaExhausted || overallExhausted
+        ? null
+        : retryDelayMs != null
           ? {
               attempt: nextAttempt,
-              baseDelayMs: Math.max(0, Math.floor(opts.delayMs)),
-              delayMs: Math.max(0, Math.floor(opts.delayMs)),
+              baseDelayMs: Math.max(0, Math.floor(retryDelayMs)),
+              delayMs: Math.max(0, Math.floor(retryDelayMs)),
               dueAt: new Date(
-                now.getTime() + Math.max(0, Math.floor(opts.delayMs)),
+                now.getTime() + Math.max(0, Math.floor(retryDelayMs)),
               ),
-              maxAttempts,
+              maxAttempts: quotaExhausted ? 1 : maxAttempts,
             }
-          : null
-        : nextAttempt <= maxAttempts
           // Both lanes start the first continuation at once and back off
           // after that, so a run that keeps taking the server down is slowed.
-          ? interruptedPreparationLane || serverRestartLane
+          : interruptedPreparationLane || serverRestartLane
             ? computeInterruptedPreparationRetrySchedule(nextAttempt, now, opts?.random)
             : computeBoundedTransientHeartbeatRetrySchedule(
               nextAttempt,
               now,
               opts?.random,
-            )
-          : null;
+            );
     const baseSchedule = computedBaseSchedule
-      ? { ...computedBaseSchedule, maxAttempts }
+      ? { ...computedBaseSchedule, maxAttempts: quotaExhausted ? 1 : maxAttempts }
       : null;
     const transientRecovery =
       (retryReason === BOUNDED_TRANSIENT_HEARTBEAT_RETRY_REASON
@@ -781,14 +866,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
     const reportRetryExhausted = async () => {
       const exhaustion = {
         retryReason,
-        scheduledRetryAttempt: consumedAttempts,
-        maxAttempts,
+        scheduledRetryAttempt: quotaExhausted
+          ? consumedQuotaAttempts
+          : consumedAttempts,
+        maxAttempts: quotaExhausted ? 1 : maxAttempts,
       };
       await appendRunEvent(run, {
         eventType: "lifecycle",
         stream: "system",
         level: "warn",
-        message: `Bounded retry exhausted after ${consumedAttempts} scheduled attempts; no further automatic retry will be queued`,
+        message: `Bounded retry exhausted after ${exhaustion.scheduledRetryAttempt} scheduled attempts; no further automatic retry will be queued`,
         payload: exhaustion,
         retryExhaustion: exhaustion,
       });
@@ -814,8 +901,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       }
       return {
         outcome: "retry_exhausted" as const,
-        attempt: nextAttempt,
-        maxAttempts,
+        attempt: quotaExhausted ? nextQuotaAttempt : nextAttempt,
+        maxAttempts: quotaExhausted ? 1 : maxAttempts,
       };
     };
     if (!baseSchedule) return reportRetryExhausted();
@@ -983,11 +1070,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
-        ...(transientRecovery?.errorFamily === "provider_quota" &&
-        transientRetryNotBefore
+        ...(transientRecovery?.errorFamily === "provider_quota" && limitRetryAt !== undefined
           ? {
-              providerQuotaRetryNotBefore:
-                transientRetryNotBefore.toISOString(),
+              providerQuotaRetryAttempt: nextQuotaAttempt,
+              ...(transientRetryNotBefore
+                ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+                : {}),
             }
           : {}),
         ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),
@@ -1387,11 +1475,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
                         transientRetryNotBefore.toISOString(),
                     }
                   : {}),
-                ...(transientRecovery?.errorFamily === "provider_quota" &&
-                transientRetryNotBefore
+                ...(transientRecovery?.errorFamily === "provider_quota" && limitRetryAt !== undefined
                   ? {
-                      providerQuotaRetryNotBefore:
-                        transientRetryNotBefore.toISOString(),
+                      providerQuotaRetryAttempt: nextQuotaAttempt,
+                      ...(transientRetryNotBefore
+                        ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+                        : {}),
                     }
                   : {}),
                 ...(codexTransientFallbackMode
@@ -1646,11 +1735,12 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         ...(transientRetryNotBefore
           ? { transientRetryNotBefore: transientRetryNotBefore.toISOString() }
           : {}),
-        ...(transientRecovery?.errorFamily === "provider_quota" &&
-        transientRetryNotBefore
+        ...(transientRecovery?.errorFamily === "provider_quota" && limitRetryAt !== undefined
           ? {
-              providerQuotaRetryNotBefore:
-                transientRetryNotBefore.toISOString(),
+              providerQuotaRetryAttempt: nextQuotaAttempt,
+              ...(transientRetryNotBefore
+                ? { providerQuotaRetryNotBefore: transientRetryNotBefore.toISOString() }
+                : {}),
             }
           : {}),
         ...(codexTransientFallbackMode ? { codexTransientFallbackMode } : {}),

@@ -824,6 +824,7 @@ export function createHeartbeatScheduling(
             targetAgent,
             {
               now: input.now,
+              quotaWaitElapsed: true,
               ...(isProviderQuotaReviewMonitor
                 ? {
                     retryReason:

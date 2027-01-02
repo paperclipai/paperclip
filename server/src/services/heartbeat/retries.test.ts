@@ -8,6 +8,16 @@ import {
 } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+
+const guardedDbs = vi.hoisted(() => new WeakSet<object>());
+vi.mock("../recovery/task-automatic-attempts.js", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../recovery/task-automatic-attempts.js")>();
+  return {
+    ...original,
+    transientRetryWithinTaskCap: vi.fn(async (...args: Parameters<typeof original.transientRetryWithinTaskCap>) =>
+      guardedDbs.has(args[0] as object) ? true : original.transientRetryWithinTaskCap(...args)),
+  };
+});
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { HttpError } from "../../errors.js";
@@ -66,7 +76,9 @@ function callbacks() {
 // These tests must never query: only the injected lifecycle callbacks may run.
 function guardedDatabase() {
   const access = vi.fn(() => { throw new Error("Unexpected retry database access"); });
-  return { db: new Proxy({}, { get: access }) as Db, access };
+  const db = new Proxy({}, { get: access }) as Db;
+  guardedDbs.add(db);
+  return { db, access };
 }
 
 function unitRun(): Run {
@@ -321,6 +333,255 @@ describe("heartbeat retry module callbacks", () => {
     expect(deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(run);
     expect(deps.finalizeAgentStatus).toHaveBeenCalledWith("agent", "cancelled", null, { wasFirstHeartbeat: true });
     expect(deps.finalizeAgentStatus).toHaveBeenCalledAfter(deps.releaseIssueExecutionAndPromote);
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  describe("readLimitResetRetryAt", () => {
+    it("returns undefined when run is not a provider quota failure", () => {
+      const now = new Date("2026-11-06T14:00:00.000Z");
+      expect(extracted.readLimitResetRetryAt({ errorCode: null, resultJson: null }, now)).toBeUndefined();
+      expect(extracted.readLimitResetRetryAt({ errorCode: "other_error", resultJson: { errorMessage: "timeout" } }, now)).toBeUndefined();
+    });
+
+    it("returns null when provider quota failure has no retryNotBefore", () => {
+      const now = new Date("2026-11-06T14:00:00.000Z");
+      expect(extracted.readLimitResetRetryAt({ errorCode: "provider_quota", resultJson: null }, now)).toBeNull();
+      expect(extracted.readLimitResetRetryAt({ errorCode: null, resultJson: { errorFamily: "provider_quota" } }, now)).toBeNull();
+    });
+
+    it("returns undefined for temporary model capacity failures without retryNotBefore", () => {
+      const now = new Date("2026-11-06T14:00:00.000Z");
+      expect(
+        extracted.readLimitResetRetryAt(
+          {
+            errorCode: "provider_quota",
+            resultJson: {
+              errorFamily: "provider_quota",
+              errorMessage:
+                "The requested model is at capacity. Please try again later.",
+            },
+          },
+          now,
+        ),
+      ).toBeUndefined();
+      expect(
+        extracted.readLimitResetRetryAt(
+          {
+            errorCode: "provider_quota",
+            error: "Selected model is at capacity. Please try a different model.",
+            resultJson: { errorFamily: "provider_quota" },
+          },
+          now,
+        ),
+      ).toBeUndefined();
+      expect(
+        extracted.readLimitResetRetryAt(
+          {
+            errorCode: "provider_quota",
+            resultJson: {
+              errorFamily: "provider_quota",
+              terminalSessionFailure: {
+                title: "We're at capacity for this model. Try again soon.",
+              },
+            },
+          },
+          now,
+        ),
+      ).toBeUndefined();
+    });
+
+    it.each(["retryNotBefore", "transientRetryNotBefore", "providerQuotaRetryNotBefore"])(
+      "returns %s plus a one-minute cushion when present", (field) => {
+        const now = new Date("2026-11-06T14:30:00.000Z");
+        const structured = new Date("2026-11-06T15:00:00.000Z");
+        const run = {
+          errorCode: "provider_quota",
+          resultJson: { errorFamily: "provider_quota", [field]: structured.toISOString() },
+        };
+        expect(extracted.readLimitResetRetryAt(run, now)).toEqual(new Date("2026-11-06T15:01:00.000Z"));
+      },
+    );
+
+    it("keeps the cushion when the reset passed less than a minute ago", () => {
+      const now = new Date("2026-11-06T15:00:30.000Z");
+      const run = {
+        errorCode: "provider_quota",
+        resultJson: { errorFamily: "provider_quota", retryNotBefore: "2026-11-06T15:00:00.000Z" },
+      };
+      expect(extracted.readLimitResetRetryAt(run, now)).toEqual(new Date("2026-11-06T15:01:00.000Z"));
+    });
+
+    it("ensures retry date is in the future when retryNotBefore was in the past", () => {
+      const now = new Date("2026-11-06T15:30:00.000Z");
+      const past = new Date("2026-11-06T15:00:00.000Z");
+      const run = {
+        errorCode: "provider_quota",
+        resultJson: { errorFamily: "provider_quota", retryNotBefore: past.toISOString() },
+      };
+      expect(extracted.readLimitResetRetryAt(run, now)).toEqual(new Date("2026-11-06T15:30:01.000Z"));
+    });
+  });
+
+  it("suppresses automatic fast retry when limit reset time is ambiguous", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = { ...unitRun(), errorCode: "provider_quota", resultJson: { errorFamily: "provider_quota" } };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toEqual({
+      outcome: "not_scheduled",
+      reason: "Limit reset time is ambiguous; automatic fast retry suppressed.",
+      issueId: "issue",
+    });
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("reports exhaustion when the reset time is ambiguous but the failure budget is spent", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota" },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 2,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("reports exhaustion when the reset time is ambiguous but the quota retry is spent", async () => {
+    const database = guardedDatabase();
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota" },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      contextSnapshot: { issueId: "issue", providerQuotaRetryAttempt: 1 },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, callbacks()).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 2, maxAttempts: 1 });
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("preserves bounded retries for temporary capacity failures", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    deps.getAgentInvokability = vi.fn<HeartbeatRetryDependencies["getAgentInvokability"]>(async () => ({
+      invokable: false,
+      reason: "paused",
+      message: "agent is paused",
+      details: {},
+      invalidOrgChain: false,
+    }));
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: {
+        errorFamily: "provider_quota",
+        errorMessage: "The requested model is at capacity. Please try again later.",
+      },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "codex_local" } as Agent,
+    );
+    expect(retry).toEqual({
+      outcome: "not_scheduled",
+      reason: "Scheduled retry suppressed because the agent is not invokable",
+      errorCode: "agent_not_invokable",
+      issueId: "issue",
+    });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      payload: expect.objectContaining({ scheduledRetryAttempt: 1, maxAttempts: 2 }),
+    }));
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("schedules quota retry when earlier transient retry occurred without blocking", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    deps.getAgentInvokability = vi.fn<HeartbeatRetryDependencies["getAgentInvokability"]>(async () => ({
+      invokable: false,
+      reason: "paused",
+      message: "agent is paused",
+      details: {},
+      invalidOrgChain: false,
+    }));
+    const resetAt = new Date("2026-11-06T15:00:00.000Z");
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: resetAt.toISOString() },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 1, maxTurnContinuations: 0 } },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent, { now: new Date("2026-11-06T14:30:00.000Z") },
+    );
+    expect(retry).toEqual({
+      outcome: "not_scheduled",
+      reason: "Scheduled retry suppressed because the agent is not invokable",
+      errorCode: "agent_not_invokable",
+      issueId: "issue",
+    });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      payload: expect.objectContaining({ scheduledRetryAttempt: 2, maxAttempts: 2 }),
+    }));
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("caps limit reset retries at 1 attempt and reports exhaustion on attempt 2", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: "2026-11-06T15:00:00.000Z" },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      contextSnapshot: {
+        issueId: "issue",
+        providerQuotaRetryAttempt: 1,
+        providerQuotaRetryNotBefore: "2026-11-06T15:00:00.000Z",
+      },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 2, maxAttempts: 1 });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      retryExhaustion: { retryReason: "transient_failure", scheduledRetryAttempt: 1, maxAttempts: 1 },
+    }));
+    expect(database.access).not.toHaveBeenCalled();
+  });
+
+  it("preserves overall failure budget when overall attempts are spent", async () => {
+    const database = guardedDatabase();
+    const deps = callbacks();
+    const run = {
+      ...unitRun(),
+      errorCode: "provider_quota",
+      resultJson: { errorFamily: "provider_quota", retryNotBefore: "2026-11-06T15:00:00.000Z" },
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 2,
+      contextSnapshot: { issueId: "issue", executionRetryAccounting: { version: 1, failureRetries: 2, maxTurnContinuations: 0 } },
+    };
+    const retry = await extracted.createHeartbeatRetries(database.db, deps).scheduleBoundedRetryForRun(
+      run, { adapterType: "claude_local" } as Agent,
+    );
+    expect(retry).toMatchObject({ outcome: "retry_exhausted", attempt: 3, maxAttempts: 2 });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(run, expect.objectContaining({
+      retryExhaustion: { retryReason: "transient_failure", scheduledRetryAttempt: 2, maxAttempts: 2 },
+    }));
     expect(database.access).not.toHaveBeenCalled();
   });
 
@@ -1277,6 +1538,168 @@ describePostgres("heartbeat retry module database wiring", () => {
     } });
     expect(await deps.getRun(foreign.run.id)).toMatchObject({ status: "scheduled_retry", scheduledRetryAt: foreign.dueAt });
     expect(await retries.retryScheduledRetryNow({ issueId: selected.issue.id, now })).toMatchObject({ outcome: "already_promoted" });
+  });
+
+  it("schedules a single retry one minute after reset for a limit reset error", async () => {
+    const { run, agent } = await fixture();
+    const testNow = new Date("2026-10-08T14:00:00Z");
+    const [failed] = await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "provider_quota",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        errorFamily: "provider_quota",
+        retryNotBefore: "2026-10-08T15:00:00.000Z",
+      },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, agent, { now: testNow });
+    expect(result.outcome).toBe("scheduled");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      scheduledRetryAt: new Date("2026-10-08T15:01:00.000Z"),
+    });
+  });
+
+  it("schedules quota retry when earlier transient retry occurred in database", async () => {
+    const { run, agent } = await fixture();
+    const testNow = new Date("2026-10-08T14:00:00Z");
+    const [failed] = await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "provider_quota",
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      contextSnapshot: {
+        issueId: run.issueId,
+        executionRetryAccounting: { version: 1, failureRetries: 1, maxTurnContinuations: 0 },
+      },
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        errorFamily: "provider_quota",
+        retryNotBefore: "2026-10-08T15:00:00.000Z",
+      },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const result = await boundRetries().retries.scheduleBoundedRetryForRun(failed!, agent, { now: testNow });
+    expect(result.outcome).toBe("scheduled");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 2,
+      scheduledRetryAt: new Date("2026-10-08T15:01:00.000Z"),
+    });
+    expect((successor?.contextSnapshot as Record<string, unknown> | null)?.providerQuotaRetryAttempt).toBe(1);
+  });
+
+  it.each([undefined, "2026-10-08T15:00:00.000Z"])(
+    "counts a quota retry and exhausts it when the reset time becomes known (initial reset: %s)",
+    async (retryNotBefore) => {
+      const { run, agent, issue } = await fixture();
+      const testNow = new Date("2026-10-08T14:00:00Z");
+      const [failed] = await db.update(heartbeatRuns).set({
+        errorCode: "provider_quota",
+        resultJson: { ...run.resultJson, errorFamily: "provider_quota", ...(retryNotBefore ? { retryNotBefore } : {}) },
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+      const { retries } = boundRetries();
+      const result = await retries.scheduleBoundedRetryForRun(failed!, agent, { now: testNow, quotaWaitElapsed: true });
+      expect(result.outcome).toBe("scheduled");
+      const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+      expect(successor!.contextSnapshot).toMatchObject({ providerQuotaRetryAttempt: 1 });
+      const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
+      expect(wake!.payload).toMatchObject({ providerQuotaRetryAttempt: 1 });
+      if (retryNotBefore) {
+        expect(successor!.contextSnapshot).toHaveProperty("providerQuotaRetryNotBefore", retryNotBefore);
+      } else {
+        expect(successor!.contextSnapshot).not.toHaveProperty("providerQuotaRetryNotBefore");
+      }
+      const [retried] = await db.update(heartbeatRuns).set({
+        status: "failed", finishedAt: testNow, errorCode: "provider_quota",
+        resultJson: { ...run.resultJson, errorFamily: "provider_quota", retryNotBefore: "2026-10-08T16:00:00.000Z" },
+      }).where(eq(heartbeatRuns.id, successor!.id)).returning();
+      await db.update(issues).set({ executionRunId: successor!.id, checkoutRunId: successor!.id }).where(eq(issues.id, issue.id));
+      expect(await retries.scheduleBoundedRetryForRun(retried!, agent, { now: testNow }))
+        .toMatchObject({ outcome: "retry_exhausted", attempt: 2, maxAttempts: 1 });
+      expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, successor!.id))).toEqual([]);
+    },
+  );
+
+  it("schedules standard bounded retry for temporary model capacity failure and preserves quota retry for successor usage-limit failure", async () => {
+    const { run, agent, issue } = await fixture();
+    const testNow = new Date("2026-10-08T14:00:00Z");
+    const [failed] = await db.update(heartbeatRuns).set({
+      status: "failed",
+      errorCode: "provider_quota",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        errorFamily: "provider_quota",
+        errorMessage: "The requested model is at capacity. Please try again later.",
+      },
+    }).where(eq(heartbeatRuns.id, run.id)).returning();
+    const { retries, deps } = boundRetries();
+    const result = await retries.scheduleBoundedRetryForRun(failed!, agent, { now: testNow, random: () => 0 });
+    expect(result.outcome).toBe("scheduled");
+    const [successor] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+    expect(successor).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 1,
+      scheduledRetryAt: new Date(testNow.getTime() + 24_000),
+    });
+    expect(successor!.contextSnapshot).not.toHaveProperty("providerQuotaRetryAttempt");
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor!.wakeupRequestId!));
+    expect(wake!.payload).not.toHaveProperty("providerQuotaRetryAttempt");
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(failed, expect.objectContaining({
+      eventType: "lifecycle",
+      payload: expect.not.objectContaining({ providerQuotaRetryAttempt: expect.anything() }),
+    }));
+
+    const [retried] = await db.update(heartbeatRuns).set({
+      status: "failed",
+      finishedAt: testNow,
+      errorCode: "provider_quota",
+      resultJson: { ...run.resultJson, errorFamily: "provider_quota", retryNotBefore: "2026-10-08T15:00:00.000Z" },
+    }).where(eq(heartbeatRuns.id, successor!.id)).returning();
+    await db.update(issues).set({ executionRunId: successor!.id, checkoutRunId: successor!.id }).where(eq(issues.id, issue.id));
+
+    const result2 = await retries.scheduleBoundedRetryForRun(retried!, agent, { now: testNow });
+    expect(result2.outcome).toBe("scheduled");
+    const [successor2] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, successor!.id));
+    expect(successor2).toMatchObject({
+      status: "scheduled_retry",
+      scheduledRetryReason: "transient_failure",
+      scheduledRetryAttempt: 2,
+      scheduledRetryAt: new Date("2026-10-08T15:01:00.000Z"),
+    });
+    expect(successor2!.contextSnapshot).toMatchObject({
+      providerQuotaRetryAttempt: 1,
+      providerQuotaRetryNotBefore: "2026-10-08T15:00:00.000Z",
+    });
+    const [wake2] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, successor2!.wakeupRequestId!));
+    expect(wake2!.payload).toMatchObject({
+      providerQuotaRetryAttempt: 1,
+      providerQuotaRetryNotBefore: "2026-10-08T15:00:00.000Z",
+    });
+    expect(deps.appendRunEvent).toHaveBeenCalledWith(retried, expect.objectContaining({
+      eventType: "lifecycle",
+      payload: expect.objectContaining({
+        providerQuotaRetryAttempt: 1,
+        providerQuotaRetryNotBefore: "2026-10-08T15:00:00.000Z",
+      }),
+    }));
+
+    const [retried2] = await db.update(heartbeatRuns).set({
+      status: "failed",
+      finishedAt: testNow,
+      errorCode: "provider_quota",
+      resultJson: { ...run.resultJson, errorFamily: "provider_quota", retryNotBefore: "2026-10-08T16:00:00.000Z" },
+    }).where(eq(heartbeatRuns.id, successor2!.id)).returning();
+    await db.update(issues).set({ executionRunId: successor2!.id, checkoutRunId: successor2!.id }).where(eq(issues.id, issue.id));
+
+    expect(await retries.scheduleBoundedRetryForRun(retried2!, agent, { now: testNow }))
+      .toMatchObject({ outcome: "retry_exhausted", attempt: 2, maxAttempts: 1 });
+    expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, successor2!.id))).toEqual([]);
   });
 
   it("drops stale retained executionPolicy from retry contextSnapshot so updated agent trustPreset applies", async () => {
