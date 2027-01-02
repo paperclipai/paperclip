@@ -281,22 +281,12 @@ describe("ReviewQueueCard provenance and polish", () => {
   });
 
   it("preserves destructive warning and expiry timestamp on /apps/review while omitting the generic Runs once hint", async () => {
-    const item = makeItem({ riskLevel: "destructive" });
-    api.listActionRequests.mockResolvedValue({ actionRequests: [item] });
-    api.listInteractions.mockResolvedValue([
-      makeInteraction({
-        risk: "destructive",
-        expiresAt: "2027-01-10T18:00:00.000Z",
-      }),
-    ]);
+    api.listActionRequests.mockResolvedValue({ actionRequests: [makeItem({ riskLevel: "destructive" })] });
+    api.listInteractions.mockResolvedValue([makeInteraction({ risk: "destructive", expiresAt: "2027-01-10T18:00:00.000Z" })]);
 
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     await act(async () => {
-      root.render(
-        <QueryClientProvider client={queryClient}>
-          <ReviewQueueCard layout="decisions" />
-        </QueryClientProvider>,
-      );
+      root.render(<QueryClientProvider client={queryClient}><ReviewQueueCard layout="decisions" /></QueryClientProvider>);
     });
     await vi.waitFor(() => {
       expect(container.querySelector('[aria-busy="true"]')).toBeNull();

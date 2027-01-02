@@ -6,7 +6,7 @@ describe("resolveReviewBrandKey", () => {
   it("prefers application metadata sourceTemplateKey / galleryKey over connection config", () => {
     expect(
       resolveReviewBrandKey(
-        { config: { sourceTemplateKey: "slack" }, transportConfig: null },
+        { config: { sourceTemplateKey: "slack" }, transportConfig: {} },
         { applicationKey: "app-gallery:linear:abc", metadata: { sourceTemplateKey: "github" }, name: "Custom Bot" },
       ),
     ).toBe("github");
@@ -15,15 +15,15 @@ describe("resolveReviewBrandKey", () => {
   it("extracts slug from app-gallery applicationKey and skips generic link key", () => {
     expect(
       resolveReviewBrandKey(
-        { config: null, transportConfig: null },
-        { applicationKey: "app-gallery:notion:workspace-1", metadata: null, name: "Workspace Notion" },
+        { config: {}, transportConfig: {} },
+        { applicationKey: "app-gallery:notion:workspace-1", metadata: {}, name: "Workspace Notion" },
       ),
     ).toBe("notion");
 
     expect(
       resolveReviewBrandKey(
-        { config: { sourceTemplateKey: "buffer" }, transportConfig: null },
-        { applicationKey: "app-gallery:link:custom-mcp", metadata: null, name: "Buffer for the organization" },
+        { config: { sourceTemplateKey: "buffer" }, transportConfig: {} },
+        { applicationKey: "app-gallery:link:custom-mcp", metadata: {}, name: "Buffer for the organization" },
       ),
     ).toBe("buffer");
   });
@@ -31,15 +31,15 @@ describe("resolveReviewBrandKey", () => {
   it("maps plugin ai-router applicationKey and falls back to application name", () => {
     expect(
       resolveReviewBrandKey(
-        { config: null, transportConfig: null },
-        { applicationKey: "plugin:openrouter:ai-router", metadata: null, name: "OpenRouter" },
+        { config: {}, transportConfig: {} },
+        { applicationKey: "plugin:openrouter:ai-router", metadata: {}, name: "OpenRouter" },
       ),
     ).toBe(aiConnectionRouterSlug("openrouter"));
 
     expect(
       resolveReviewBrandKey(
         undefined,
-        { applicationKey: null, metadata: null, name: "Internal Billing" },
+        { applicationKey: null, metadata: {}, name: "Internal Billing" },
       ),
     ).toBe("Internal Billing");
 

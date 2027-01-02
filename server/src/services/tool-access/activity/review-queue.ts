@@ -60,8 +60,8 @@ function resolveResponsibleUserId(
   );
 }
 export function resolveReviewBrandKey(
-  connection: Pick<typeof toolConnections.$inferSelect, "config" | "transportConfig"> | undefined,
-  application: Pick<typeof toolApplications.$inferSelect, "applicationKey" | "metadata" | "name"> | undefined,
+  connection: { config?: Record<string, unknown> | null; transportConfig?: Record<string, unknown> | null } | undefined,
+  application: { applicationKey?: string | null; metadata?: Record<string, unknown> | null; name?: string | null } | undefined,
 ): string | null {
   const appSource = application ? connectionSourceSlug(application)?.trim() : null;
   if (appSource) return appSource;
