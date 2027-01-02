@@ -46,6 +46,18 @@ describe("managed bundled plugin selection", () => {
   ])("uses the canonical Cloud floor and preserves explicit selection: $env / $selected", ({ env, selected, expected }) => {
     expect(resolveManagedBundledPluginKeys(selected, env)).toEqual(expected);
   });
+  it("resolves the optional kosa8 sandbox provider without making it a self-hosted default", () => {
+    expect(resolveBundledPluginInstalls(["kosa8"], {
+      catalogRoot: CATALOG_ROOT,
+      env: {},
+      enforceCatalogRoot: true,
+    })).toEqual([{
+      key: "kosa8",
+      pluginKey: "paperclip.kosa8-sandbox-provider",
+      localPath: path.join(CATALOG_ROOT, "sandbox-providers/kosa8"),
+    }]);
+    expect(SELF_HOSTED_AUTO_INSTALL_KEYS).not.toContain("kosa8");
+  });
 });
 
 describe("resolveBundledPluginInstalls", () => {

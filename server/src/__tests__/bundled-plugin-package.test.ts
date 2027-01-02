@@ -7,12 +7,14 @@ import { BUNDLED_PLUGIN_CATALOG, resolveBundledPluginInstalls } from "../service
 import { readDistributionPluginCatalog } from "../services/distribution-plugin-catalog.js";
 import { pluginManifestValidator } from "../services/plugin-manifest-validator.js";
 
+const manifests = { boxd, createos, cloudflare, daytona, e2b, "exe-dev": exe_dev, kosa8, kubernetes, modal, novita };
 import boxd from "../../../packages/plugins/sandbox-providers/boxd/src/manifest.js";
 import createos from "../../../packages/plugins/sandbox-providers/createos/src/manifest.js";
 import cloudflare from "../../../packages/plugins/sandbox-providers/cloudflare/src/manifest.js";
 import daytona from "../../../packages/plugins/sandbox-providers/daytona/src/manifest.js";
 import e2b from "../../../packages/plugins/sandbox-providers/e2b/src/manifest.js";
 import exe_dev from "../../../packages/plugins/sandbox-providers/exe-dev/src/manifest.js";
+import kosa8 from "../../../packages/plugins/sandbox-providers/kosa8/src/manifest.js";
 import kubernetes from "../../../packages/plugins/sandbox-providers/kubernetes/src/manifest.js";
 import modal from "../../../packages/plugins/sandbox-providers/modal/src/manifest.js";
 import novita from "../../../packages/plugins/sandbox-providers/novita/src/manifest.js";
