@@ -14,6 +14,8 @@ import {
 } from "@paperclipai/db";
 import {
   agentAvatarUrl,
+  aiConnectionRouterSlug,
+  connectionSourceSlug,
   deriveAgentUrlKey,
   resolveAgentAppearance,
   type ToolActionRequestListItem,
@@ -57,6 +59,30 @@ function resolveResponsibleUserId(
     null
   );
 }
+export function resolveReviewBrandKey(
+  connection: { config?: Record<string, unknown> | null; transportConfig?: Record<string, unknown> | null } | undefined,
+  application: { applicationKey?: string | null; metadata?: Record<string, unknown> | null; name?: string | null } | undefined,
+): string | null {
+  const appSource = application ? connectionSourceSlug(application)?.trim() : null;
+  if (appSource) return appSource;
+  const appKey = application?.applicationKey?.trim();
+  if (appKey) {
+    const router = appKey.match(/^plugin:(.+):ai-router$/);
+    if (router) return aiConnectionRouterSlug(router[1]!) ?? null;
+    const galleryPrefix = "app-gallery:";
+    if (appKey.startsWith(galleryPrefix)) {
+      const slug = appKey.slice(galleryPrefix.length).split(":")[0]?.trim() || null;
+      if (slug && slug !== "link") return slug;
+    } else {
+      return appKey;
+    }
+  }
+  const connSource = connection ? connectionSourceSlug(connection)?.trim() : null;
+  if (connSource) return connSource;
+  const appName = application?.name?.trim();
+  return appName || null;
+}
+
 /** Pending requests stay hidden until signing completes; invalid signatures are cancelled. */
 export function createToolActionReviewQueue(db: Db) {
   return {
@@ -399,6 +425,7 @@ export function createToolActionReviewQueue(db: Db) {
           connectionId: connection?.id ?? invocation?.connectionId ?? null,
           connectionName: connection?.name ?? null,
           applicationName: application?.name ?? null,
+          brandKey: resolveReviewBrandKey(connection, application),
           riskLevel: catalogEntry?.riskLevel ?? null,
           requestedByAgentId: request.requestedByAgentId ?? null,
           requestedByAgent: agent
