@@ -14355,6 +14355,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         workflowControlledAssignment?: boolean;
         expectedPersonalProjectResponsibleUserId?: string;
         companyGuard?: string;
+        updateGuard?: SQL;
         workspaceSelectionActor?: AuthorizationActor;
         expectedExecutionPolicy?: typeof issues.$inferInsert.executionPolicy;
         expectedExecutionStageId?: string;
@@ -14392,10 +14393,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       // call is not a boundary: `issues.company_id` can change between
       // that check and this write, so the predicate must carry the
       // company itself.
-      const idPredicate =
-        data.companyGuard !== undefined
-          ? and(eq(issues.id, id), eq(issues.companyId, data.companyGuard))
-          : eq(issues.id, id);
+      const idPredicate = and(
+        eq(issues.id, id),
+        data.companyGuard !== undefined ? eq(issues.companyId, data.companyGuard) : undefined,
+        data.updateGuard,
+      );
       const existing = await dbOrTx
         .select()
         .from(issues)
@@ -14468,6 +14470,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         workflowControlledAssignment,
         expectedPersonalProjectResponsibleUserId,
         companyGuard,
+        updateGuard,
         workspaceSelectionActor,
         expectedExecutionPolicy,
         expectedExecutionStageId,

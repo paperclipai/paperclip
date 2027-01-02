@@ -2849,6 +2849,13 @@ export function recoveryService(
   }
 
   async function reconcileUnassignedBlockingIssues(opts?: { companyId?: string }) {
+    const unassignedAndIdle = and(
+      inArray(issues.status, ["todo", "blocked"]),
+      isNull(issues.assigneeAgentId),
+      isNull(issues.assigneeUserId),
+      isNull(issues.executionRunId),
+      isNull(issues.checkoutRunId),
+    );
     const candidates = await db
       .select({
         id: issues.id,
@@ -2864,9 +2871,7 @@ export function recoveryService(
           eq(issueRelations.type, "blocks"),
           eq(issueRelations.companyId, issues.companyId),
           opts?.companyId ? eq(issues.companyId, opts.companyId) : undefined,
-          inArray(issues.status, ["todo", "blocked"]),
-          isNull(issues.assigneeAgentId),
-          isNull(issues.assigneeUserId),
+          unassignedAndIdle,
           sql`${issues.createdByAgentId} is not null`,
           sql`exists (
             select 1
@@ -2905,6 +2910,8 @@ export function recoveryService(
       const relations = await issuesSvc.getRelationSummaries(candidate.id);
       const blockingLinks = formatIssueLinksForComment(relations.blocks);
       const updated = await issuesSvc.update(candidate.id, {
+        companyGuard: candidate.companyId,
+        updateGuard: and(unassignedAndIdle, eq(issues.createdByAgentId, creatorAgent.id)),
         assigneeAgentId: creatorAgent.id,
         assigneeUserId: null,
       });
