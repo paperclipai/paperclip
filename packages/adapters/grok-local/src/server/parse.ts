@@ -98,6 +98,23 @@ export function parseGrokJsonl(stdout: string): ParsedGrokJsonl {
   };
 }
 
+const GROK_PROVIDER_QUOTA_RE =
+  /(?:usage\s+balance\s+exhausted|status\s+402\b(?:\s+payment\s+required)?|["']?http_status["']?\s*:\s*402\b|\b402\s+payment\s+required\b|usage\s+limit\s+(?:reached|exceeded)|quota\s+(?:limit\s+)?exceeded|insufficient\s+(?:credits|balance)|out\s+of\s+credits)/i;
+
+function readErrorHttpStatus(event: Record<string, unknown>): number | null {
+  for (const record of [
+    event,
+    parseObject(event.error),
+    parseObject(event.detail),
+    parseObject(event.data),
+  ]) {
+    for (const candidate of [record.http_status, record.httpStatus, record.status]) {
+      if (typeof candidate === "number" && Number.isInteger(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 export function isGrokUnknownSessionError(stdout: string, stderr: string): boolean {
   const haystack = `${stdout}\n${stderr}`
     .split(/\r?\n/)
@@ -106,4 +123,28 @@ export function isGrokUnknownSessionError(stdout: string, stderr: string): boole
     .join("\n");
 
   return /unknown\s+session|session(?:\s+.*)?\s+not\s+found|resume\s+.*\s+not\s+found|invalid\s+session/i.test(haystack);
+}
+
+export function isGrokProviderQuotaError(input: {
+  stdout?: string | null;
+  stderr?: string | null;
+  errorMessage?: string | null;
+}): boolean {
+  for (const rawLine of (input.stdout ?? "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const event = parseJson(line);
+    if (!event || asString(event.type, "").trim() !== "error") continue;
+    if (readErrorHttpStatus(event) === 402) return true;
+    const text = errorText(event.error ?? event.message ?? event.detail ?? event.data).trim();
+    if (text && GROK_PROVIDER_QUOTA_RE.test(text)) return true;
+  }
+
+  const haystack = [input.errorMessage ?? "", input.stderr ?? ""]
+    .join("\n")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join("\n");
+  return GROK_PROVIDER_QUOTA_RE.test(haystack);
 }
