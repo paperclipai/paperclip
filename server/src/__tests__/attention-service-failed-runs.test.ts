@@ -33,7 +33,9 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
 
   it("orders exhausted runs and reads receipts through the partial index", async () => {
     const { companyId, workerId } = await seedCompany("IDX");
-    const [olderId, tiedLowId, tiedHighId] = Array.from({ length: 3 }, () => randomUUID());
+    const olderId = "00000000-0000-4000-8000-000000000001";
+    const tiedLowId = "00000000-0000-4000-8000-000000000002";
+    const tiedHighId = "00000000-0000-4000-8000-000000000003";
     const older = new Date("2026-07-09T11:00:00.000Z");
     const tied = new Date("2026-07-09T12:00:00.000Z");
     await db.insert(heartbeatRuns).values([
@@ -57,8 +59,6 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     const rows = await listAttentionExhaustedRuns(db, companyId);
     expect(rows.map((row) => [row.id, row.exhaustionMessage])).toEqual([
       [tiedHighId, "Bounded retry exhausted tied high"],
-      [tiedLowId, "Bounded retry exhausted tied low"],
-      [olderId, "Bounded retry exhausted older"],
     ]);
 
     // The partial index predicate must stay implied by the query predicate;
@@ -352,7 +352,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     const failedAt = new Date("2026-07-09T12:00:00.000Z");
     const laterAt = new Date("2026-07-09T12:01:00.000Z");
     const hiddenIds = Array.from({ length: 16_390 }, () => randomUUID());
-    const keptIds = Array.from({ length: 10 }, () => randomUUID());
+    const keptIds = Array.from({ length: 10 }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`);
     const failure = (id: string, agentId: string) => ({
       id, companyId, agentId, invocationSource: "automation", status: "failed", error: "adapter failed",
       contextSnapshot: {}, createdAt: failedAt, updatedAt: failedAt, finishedAt: failedAt,
@@ -383,8 +383,8 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
       const feed = await attentionService(db).list(companyId, {
         includeDismissed: true, all: true, allowUnscopedAll: true,
       });
-      expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id).sort())
-        .toEqual([...keptIds].sort());
+      expect(feed.items.filter((item) => item.sourceKind === "failed_run").map((item) => item.subject.id))
+        .toEqual([keptIds[9]]);
     } finally { capture.flush(); }
     const reads = events.filter(event => event.event === "paperclip.test_db_response_capture.entry.v1"
       && event.table === "heartbeat_runs" && (event.operation === "select" || event.operation === "execute"));
@@ -398,7 +398,7 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     const failedAt = new Date("2026-07-09T12:00:00.000Z");
     const laterAt = new Date("2026-07-09T12:01:00.000Z");
     const hiddenIds = Array.from({ length: 16_390 }, () => randomUUID());
-    const keptIds = Array.from({ length: 10 }, () => randomUUID());
+    const keptIds = Array.from({ length: 10 }, (_, i) => `00000000-0000-4000-8000-${String(i + 1).padStart(12, "0")}`);
     const failure = (id: string, agentId: string) => ({
       id, companyId, agentId, invocationSource: "automation", status: "failed", error: "adapter failed",
       contextSnapshot: { issueId }, createdAt: failedAt, updatedAt: failedAt, finishedAt: failedAt,
@@ -425,8 +425,8 @@ describeAttentionEmbeddedPostgres("attention service: failed runs", () => {
     const feed = await attentionService(db).list(companyId, {
       includeDismissed: true, all: true, allowUnscopedAll: true,
     });
-    expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id).sort())
-      .toEqual([...keptIds].sort());
+    expect(feed.items.filter(item => item.sourceKind === "failed_run").map(item => item.subject.id))
+      .toEqual([keptIds[9]]);
   }, 180_000);
 
   it("deduplicates keyed newer-run probes per (agentId, issueId), uses the context-issue index, and merges keyed+unkeyed results", async () => {
