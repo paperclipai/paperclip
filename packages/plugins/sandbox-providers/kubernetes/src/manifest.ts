@@ -39,15 +39,15 @@ const manifest: PaperclipPluginManifestV1 = {
           },
           namespacePrefix: {
             type: "string",
-            description: "Prefix for the per-company tenant namespace (default: paperclip-).",
+            description: "Prefix for the per-company tenant namespace (default: paperclip-). Leave blank to use the default.",
           },
           companySlug: {
             type: "string",
-            description: "Override the auto-derived company slug used in the tenant namespace name.",
+            description: "Override the auto-derived company slug used in the tenant namespace name. Leave blank to derive it from the company id.",
           },
           imageRegistry: {
             type: "string",
-            description: "Override the default registry for agent runtime images (default: ghcr.io/paperclipai).",
+            description: "Registry path prefix for agent runtime images, as host[:port][/path] with no scheme (for example ghcr.io/myorg or registry.example.com:5000/team). Default: ghcr.io/paperclipai.",
           },
           imageAllowList: {
             type: "array",

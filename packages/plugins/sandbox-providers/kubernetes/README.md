@@ -62,13 +62,13 @@ Common optional fields:
 |---|---|---|
 | `backend` | `"sandbox-cr"` | `sandbox-cr` (alpha, requires agent-sandbox controller) or `job` (stable, one-shot entrypoint). |
 | `adapterType` | `"claude_local"` | One of the supported adapter types (claude_local, codex_local, gemini_local, cursor_local, opencode_local, pi_local). Determines runtime image + env keys + egress allow-list. |
-| `namespacePrefix` | `"paperclip-"` | Prefix for the per-company tenant namespace. |
+| `namespacePrefix` | `"paperclip-"` (blank = default) | Prefix for the per-company tenant namespace. |
 | `companySlug` | derived from companyId | Override the auto-derived company slug. |
-| `imageRegistry` | (none) | Override the default registry for agent runtime images. |
+| `imageRegistry` | (none) | Registry path prefix for agent runtime images: `host[:port][/path]`, no scheme (e.g. `ghcr.io/myorg`). |
 | `imageAllowList` | `[]` | Glob patterns of allowed `target.imageOverride` values. Empty = no override permitted. |
 | `imagePullSecrets` | `[]` | Names of pre-created Docker image pull secrets in the tenant namespace. |
 | `egressAllowFqdns` | `[]` | Additional FQDNs (beyond adapter defaults like `api.anthropic.com`). |
-| `egressAllowCidrs` | `[]` | Additional CIDRs to allow egress to. |
+| `egressAllowCidrs` | `[]` | Additional CIDRs to allow egress to. In `standard` mode, setting any CIDR also turns off the automatic public-IPv4 (TCP 80/443) fallback that lets adapters reach their FQDNs, so list the CIDRs of every endpoint the adapter needs. |
 | `egressMode` | `"standard"` | `standard` (NetworkPolicy + CIDRs) or `cilium` (CiliumNetworkPolicy + FQDN allow-list). |
 | `runtimeClassName` | (none) | e.g. `kata-fc` for Firecracker-backed microVMs. Cluster must have the RuntimeClass installed. |
 | `serviceAccountAnnotations` | `{}` | Annotations applied to per-tenant ServiceAccount (e.g. IRSA `eks.amazonaws.com/role-arn`). |
