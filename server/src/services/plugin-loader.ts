@@ -149,6 +149,10 @@ const SANDBOX_PROVIDER_CREDENTIAL_ENV_PASSTHROUGH: Record<
   { driverKey: string; envVars: readonly string[] }
 > = {
   "@paperclipai/plugin-boxd": { driverKey: "boxd", envVars: ["BOXD_API_KEY"] },
+  "@paperclipai/plugin-codewire": {
+    driverKey: "codewire",
+    envVars: ["CODEWIRE_API_KEY", "CODEWIRE_ORGANIZATION_ID", "CODEWIRE_ORG_ID", "CODEWIRE_API_URL", "CODEWIRE_SERVER_URL"],
+  },
   "@paperclipai/plugin-createos": { driverKey: "createos", envVars: ["CREATEOS_API_KEY"] },
   "@paperclipai/plugin-daytona": { driverKey: "daytona", envVars: ["DAYTONA_API_KEY"] },
   "@paperclipai/plugin-e2b": { driverKey: "e2b", envVars: ["E2B_API_KEY"] },

@@ -266,6 +266,34 @@ describe("buildPluginWorkerEnv", () => {
     });
   });
 
+  it.each([
+    { packagePath: null, packageName: "@paperclipai/plugin-codewire", driverKey: "codewire", allowed: true },
+    { packagePath: "/app/packages/plugins/sandbox-providers/codewire", packageName: "@paperclipai/plugin-codewire", driverKey: "codewire", allowed: true },
+    { packagePath: "/home/operator/plugins/fake-codewire", packageName: "@paperclipai/plugin-codewire", driverKey: "codewire", allowed: false },
+    { packagePath: null, packageName: "@acme/plugin-codewire", driverKey: "codewire", allowed: false },
+    { packagePath: null, packageName: "@paperclipai/plugin-codewire", driverKey: "daytona", allowed: false },
+  ])("confines the codewire fallback credentials to its trusted worker: $packageName / $packagePath / $driverKey", ({ allowed, driverKey, ...installation }) => {
+    const env = buildPluginWorkerEnv({
+      ...installation,
+      manifest: {
+        capabilities: ["environment.drivers.register"],
+        environmentDrivers: [{ driverKey }],
+      },
+      trustedLocalPluginRoots: ["/app/packages/plugins"],
+      instanceInfo,
+      processEnv: {
+        CODEWIRE_API_KEY: "codewire-token",
+        CODEWIRE_ORGANIZATION_ID: "org-123",
+        DAYTONA_API_KEY: "daytona-token",
+      },
+    });
+    expect(env).toEqual({
+      PAPERCLIP_DEPLOYMENT_MODE: "authenticated",
+      PAPERCLIP_DEPLOYMENT_EXPOSURE: "public",
+      ...(allowed ? { CODEWIRE_API_KEY: "codewire-token", CODEWIRE_ORGANIZATION_ID: "org-123" } : {}),
+    });
+  });
+
   it("passes a first-party sandbox provider's documented credential env var to its own worker", () => {
     const env = buildPluginWorkerEnv({
       manifest: {

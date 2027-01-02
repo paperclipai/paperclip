@@ -14,6 +14,7 @@ packages:
   - ../../packages/plugins/sandbox-providers/boxd
   - ../../packages/plugins/sandbox-providers/cloudflare
   - ../../packages/plugins/sandbox-providers/cloudflare/bridge-template
+  - ../../packages/plugins/sandbox-providers/codewire
   - ../../packages/plugins/sandbox-providers/createos
   - ../../packages/plugins/sandbox-providers/e2b
   - ../../packages/plugins/sandbox-providers/exe-dev
