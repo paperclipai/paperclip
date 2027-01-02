@@ -13,6 +13,10 @@ import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { createDeliveryWorkCoordinator } from "../services/delivery-work-coordinator.js";
 import { idleWorkSnapshot } from "../services/task-admission.js";
 import { currentControllerBootId } from "../services/controller-process-identity.js";
+import {
+  proveControllerInstance, registerControllerInstanceLeaseWork, resetControllerInstanceLeaseForTests,
+  tickControllerInstanceLease,
+} from "../services/controller-instance-lease.js";
 
 const external = resolveExternalTestDatabaseUrl("PAPERCLIP_PLUGIN_SCHEDULE_TEST_DATABASE_URL");
 const support = external ? { supported: true } : await getEmbeddedPostgresTestSupport();
@@ -523,6 +527,106 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     expect(allRuns).toHaveLength(1);
     expect(allRuns[0]!.status).toBe("succeeded");
     expect(allRuns[0]!.logs).toContain(`[controller:${currentControllerBootId()}]`);
+  });
+
+  function startLeaseChecks() {
+    const bootId = currentControllerBootId();
+    const leases = createDeliveryWorkCoordinator({
+      owner: db, canRun: () => false, onError: error => errors.push(error),
+    });
+    const onLost = vi.fn();
+    registerControllerInstanceLeaseWork(db, leases, {
+      onLost, hasLocalWork: () => scheduler?.hasUnsettledJobs() ?? false,
+    });
+    const expireLease = () => db.update(controllerInstances).set({ leaseExpiresAt: sql`now()` })
+      .where(eq(controllerInstances.bootId, bootId));
+    async function dispose() {
+      resetControllerInstanceLeaseForTests();
+      vi.unstubAllEnvs();
+      await leases.stop();
+      await db.delete(controllerInstances).where(eq(controllerInstances.bootId, bootId));
+    }
+    return { bootId, onLost, expireLease, dispose };
+  }
+
+  it.each(["before", "after"])("keeps its controller lease when registered %s a plugin settlement failure", async timing => {
+    await db.execute(sql`create function plugin_settlement_failure() returns trigger language plpgsql as $$ begin if new.status in ('succeeded', 'failed') then raise exception 'settlement unavailable'; end if; return new; end $$`);
+    await db.execute(sql`create trigger plugin_settlement_failure before update on plugin_job_runs for each row execute function plugin_settlement_failure()`);
+    let checks = timing === "before" ? startLeaseChecks() : undefined;
+    try {
+      await due();
+      await start();
+      await vi.waitFor(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(errors.length).toBeGreaterThan(0);
+        expect(scheduler!.diagnostics().activeJobCount).toBe(0);
+      }, { timeout: 5000 });
+      errors.length = 0;
+      expect(rpc).toHaveBeenCalledOnce();
+      expect((await runs())[0].status).toBe("running");
+      checks ??= startLeaseChecks();
+      await tickControllerInstanceLease();
+      vi.setSystemTime(Date.now() + 11 * 60_000);
+      await checks.expireLease();
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, checks.bootId, null)).toBe("live");
+      await db.execute(sql`drop trigger plugin_settlement_failure on plugin_job_runs`);
+      await scheduler!.tick();
+      expect((await runs())[0].status).toBe("succeeded");
+      expect(rpc).toHaveBeenCalledOnce();
+      await checks.expireLease();
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, checks.bootId, null)).toBe("expired");
+    } finally {
+      await db.execute(sql`drop trigger if exists plugin_settlement_failure on plugin_job_runs`);
+      await checks?.dispose();
+    }
+  });
+
+  it.each(["settled", "fenced"])("keeps its controller lease past the stamp window until %s", async outcome => {
+    vi.stubEnv("PAPERCLIP_CONTROLLER_LEASE_TTL_MS", "4000");
+    const { bootId, onLost, expireLease, dispose } = startLeaseChecks();
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    rpc.mockReturnValueOnce(gate);
+    try {
+      await due("long-running");
+      await start();
+      await vi.waitFor(() => expect(rpc).toHaveBeenCalledOnce());
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, bootId, null)).toBe("live");
+
+      vi.setSystemTime(Date.now() + 9_000);
+      await expireLease();
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, bootId, null)).toBe("live");
+
+      if (outcome === "fenced") {
+        await db.update(controllerInstances).set({ fencedAt: sql`now()`, leaseExpiresAt: sql`now()` })
+          .where(eq(controllerInstances.bootId, bootId));
+        await tickControllerInstanceLease();
+        await tickControllerInstanceLease();
+        expect(onLost).toHaveBeenCalledExactlyOnceWith("fenced");
+        expect(await proveControllerInstance(db, bootId, null)).toBe("fenced");
+        return;
+      }
+
+      release();
+      await vi.waitFor(() => expect(scheduler!.diagnostics().activeJobCount).toBe(0));
+      const peerJob = await job("peer", "");
+      const orphanJob = await job("orphan", "");
+      await db.insert(pluginJobRuns).values([
+        { jobId: peerJob.id, pluginId, trigger: "manual", status: "running", logs: [`[controller:${randomUUID()}]`] },
+        { jobId: orphanJob.id, pluginId, trigger: "manual", status: "queued", logs: [`[controller:${bootId}]`] },
+      ]);
+      await expireLease();
+      await tickControllerInstanceLease();
+      expect(await proveControllerInstance(db, bootId, null)).toBe("expired");
+      expect(onLost).not.toHaveBeenCalled();
+    } finally {
+      release();
+      await dispose();
+    }
   });
 
   it("recovers a stranded running job run from a stopped/fenced controller and dispatches the due tick", async () => {

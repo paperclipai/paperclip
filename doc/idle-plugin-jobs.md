@@ -36,6 +36,9 @@ including a worker becoming available without a database mutation.
 - Claims recheck the definition under a job-row lock and reject outstanding
   queued, pending, or running records. Manual and scheduled dispatch share this
   boundary. Worker RPC calls run outside transactions.
+- With controller leases enabled, the scheduler keeps its controller's lease
+  active while it runs a job or retains a result for settlement. A stored
+  run row alone cannot keep the lease active.
 - Active calls consume concurrency slots and remain tracked until settlement.
   Their completion requests a coalesced refresh for waiting work. Slow calls do not
   prevent other available slots from being used.
@@ -66,10 +69,12 @@ other app replicas do not emit these local signals. The row lock prevents an
 overlapping claim, but does not establish a supported multi-replica wake protocol.
 
 A process crash after a plugin call but before durable completion leaves an
-unresolved run. The scheduler does not assume that an unknown external effect is
-safe to repeat. Such a run remains outstanding until explicit lifecycle/operator
-reconciliation. During a live process, failed completion writes retain their
-exact result and retry. This does not invent exactly-once external execution.
+unresolved run. When the scheduler checks a runnable cron job, it can mark a
+stranded run as failed if its controller stopped or was fenced. Runs with
+missing or expired ownership records have an additional timeout. A due job
+can then run again. Plugins must account for external effects that may have
+already occurred. A live worker retries a failed completion write with the
+result it already has.
 
 Plugin definitions remain instance-scoped, as on the base branch. The separate
 company-scoped job proposal is not implemented here. Plugin configuration and

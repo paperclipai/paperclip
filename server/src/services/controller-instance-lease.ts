@@ -85,6 +85,7 @@ type LeaseState = {
   onLost: (reason: "fenced" | "lease_lost") => void;
   now: () => number;
   renew: (stampedRecently: boolean) => Promise<RenewResult>;
+  hasLocalWork?: () => boolean;
   lastStampAt: number;
   /** Start of the first renewal attempt in the current failing streak. */
   failingSince: number | null;
@@ -232,13 +233,15 @@ export function registerControllerInstanceLeaseWork(db: Db, coordinator: ReturnT
     onLost?: (reason: "fenced" | "lease_lost") => void;
     now?: () => number;
     renew?: (stampedRecently: boolean) => Promise<RenewResult>;
+    hasLocalWork?: () => boolean;
     peerMetadata?: Partial<ControllerPeerMetadata>;
   } = {}) {
   registeredDb = db;
   const current: LeaseState = {
     onLost: options.onLost ?? exitOnLostLease, now: options.now ?? (() => performance.now()),
     renew: options.renew ?? renewInDatabase(db, options.peerMetadata), lastStampAt: Number.NEGATIVE_INFINITY, failingSince: null,
-    active: false, epoch: null, stopped: false,
+    hasLocalWork: options.hasLocalWork,
+    active: options.hasLocalWork?.() ?? false, epoch: null, stopped: false,
     sawOtherWorkDuringTick: false, coordinatorRunActive: false, workerHandle: null, ownRunEndGeneration: null, settleRecheckAt: null,
     unsubscribe: () => {}, wake: () => {}, reschedule: () => {},
     lastStampWallAt: Number.NEGATIVE_INFINITY, lastTickAt: Number.NEGATIVE_INFINITY, stampSeq: 0,
@@ -347,7 +350,10 @@ export async function tickControllerInstanceLease(): Promise<void> {
       )
     : effectiveRenewTimeoutMs();
   let result: RenewResult | "failed";
-  try { result = await withTimeout(current.renew(stampedRecently), attemptTimeoutMs); } catch (error) {
+  try {
+    const holdsWork = stampedRecently || current.hasLocalWork?.() === true;
+    result = await withTimeout(current.renew(holdsWork), attemptTimeoutMs);
+  } catch (error) {
     logger.warn({ err: error }, "controller instance lease renewal failed");
     result = "failed";
   }
