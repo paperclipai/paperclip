@@ -28,6 +28,7 @@ import {
   overrideAdapterExecutionTargetRemoteCwd,
 } from "@paperclipai/adapter-utils/execution-target";
 import { discoverOpenCodeModels, ensureOpenCodeModelConfiguredAndAvailable, requireOpenCodeModelId } from "./models.js";
+import { detectOpenCodeCliGenerationOnTarget, isOpenCodeModelUnavailableText, openCodeRunArgs } from "./cli-version.js";
 import { openCodeErrorStatusCodes, parseOpenCodeJsonl } from "./parse.js";
 import { SANDBOX_INSTALL_COMMAND } from "../index.js";
 import { prepareOpenCodeRuntimeConfig, prepareManagedOpenCodeRemoteHomes } from "./runtime-config.js";
@@ -323,7 +324,7 @@ export async function testEnvironment(
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (/ProviderModelNotFoundError/i.test(errMsg)) {
+        if (isOpenCodeModelUnavailableText(errMsg)) {
           checks.push({
             code: "opencode_hello_probe_model_unavailable",
             level: "warn",
@@ -352,7 +353,7 @@ export async function testEnvironment(
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (/ProviderModelNotFoundError/i.test(errMsg)) {
+        if (isOpenCodeModelUnavailableText(errMsg)) {
           checks.push({
             code: "opencode_hello_probe_model_unavailable",
             level: "warn",
@@ -407,9 +408,14 @@ export async function testEnvironment(
       const variant = asString(config.variant, "").trim();
       const probeModel = configuredModel;
 
-      const args = ["run", "--format", "json"];
-      args.push("--model", probeModel);
-      if (variant) args.push("--variant", variant);
+      const cliGeneration = await detectOpenCodeCliGenerationOnTarget({
+        runId,
+        target: runtimeTarget,
+        command,
+        cwd: runtimeCwd,
+        env: setupEnv,
+      });
+      const args = openCodeRunArgs(cliGeneration, { model: probeModel, variant });
       if (extraArgs.length > 0) args.push(...extraArgs);
 
       // Sandbox bridges still add cold-start and transport overhead, but the
@@ -428,7 +434,7 @@ export async function testEnvironment(
           args,
           {
             cwd: runtimeCwd,
-            env: setupEnv,
+            env: cliGeneration === 2 ? { ...setupEnv, PWD: runtimeCwd } : setupEnv,
             timeoutSec: helloProbeTimeoutSec,
             graceSec: 5,
             stdin: "Respond with hello.",
@@ -464,7 +470,7 @@ export async function testEnvironment(
                   hint: "Run `opencode run --format json` manually and prompt `Respond with hello` to inspect output.",
                 }),
           });
-        } else if (/ProviderModelNotFoundError/i.test(authEvidence)) {
+        } else if (isOpenCodeModelUnavailableText(authEvidence)) {
           checks.push({
             code: "opencode_hello_probe_model_unavailable",
             level: "warn",
