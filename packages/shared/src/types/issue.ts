@@ -258,6 +258,7 @@ export interface DocumentRevision {
   changeSummary: string | null;
   createdByAgentId: string | null;
   createdByUserId: string | null;
+  contributorUserIds?: string[] | null;
   /** Writer provenance; reading a revision does not grant access to the run. */
   createdByRunId?: string | null;
   createdAt: Date;
@@ -1738,6 +1739,7 @@ export interface RequestConfirmationSecretProposalPayload {
   sourceSecretLabel: string;
   proposedKey?: string | null;
   proposedDescription?: string | null;
+  selfEnvVarName?: string | null;
   configPath?: string | null;
   targetAgentId?: string | null;
   targetAgentName?: string | null;

@@ -33,6 +33,7 @@ import {
   museQueueWaitsByAgent, unacceptedExpirySql, type MuseQueueWait,
 } from "../modules/external-agents/index.js";
 import { isAcknowledgedLegacyUserStop } from "./run-cancellation.js";
+import { pendingRunRetryAt } from "./task-retry-eligibility.js";
 import { RUNNER_REVISION_MISMATCH_CODE } from "./runner-revision-mismatch.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import {
@@ -733,9 +734,8 @@ export function projectExecution(
   const detail = coordinator?.failureDetail ?? {};
   const successorRunId = text(detail.successorRunId) ?? retrySuccessorRunId ?? null;
   const projection: ExecutionProjection = {
-    // A live run is always stoppable by the board (POST /heartbeat-runs/:id/cancel);
-    // a failed native run is stoppable only while its retry is still pending.
-    canStop: run.status === "running" || run.status === "queued" || (
+    canStop: run.status === "running" || run.status === "queued" ||
+      (run.status === "scheduled_retry" && !run.startedAt) || (
       run.runtimeMode === "native" && run.status === "failed" && run.driverKind !== "grok_bot_mcp" && !!run.nativeIssueId
       && coordinator?.runId === run.id && coordinator.issueId === run.nativeIssueId && coordinator.resultId === null
       && coordinator.phase === "retryable_failure"),
@@ -748,9 +748,7 @@ export function projectExecution(
         run.lastOutputAt ??
         run.startedAt
       )?.toISOString() ?? null,
-    retryAt:
-      (coordinator?.nextAttemptAt ?? run.scheduledRetryAt)?.toISOString() ??
-      null,
+    retryAt: (coordinator?.nextAttemptAt ?? pendingRunRetryAt(run))?.toISOString() ?? null,
     attempt: coordinator?.attempt ?? executionFailureRetryCount(run) + 1,
     maxAttempts: 3,
     recoveryOwner: null,

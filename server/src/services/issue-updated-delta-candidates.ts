@@ -251,14 +251,15 @@ export type PriorityRankedRow = RankedCandidateRow & {
 };
 
 export type PrioritySeedRaw = {
-  row_kind: "seed" | "inline" | "overflow";
+  row_kind: "seed" | "inline" | "overflow" | "meta";
   seed_cnt: number;
-  max_rank: number;
+  max_rank: number | null;
   remaining_cnt: number;
   comments_complete: boolean;
   logs_complete: boolean;
   comment_watermark_us: string | bigint | null;
   log_watermark_us: string | bigint | null;
+  has_other_priority?: boolean | null;
   priority_rank: number;
   id: string;
   updated_at_us: string | bigint;

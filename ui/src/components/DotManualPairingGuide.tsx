@@ -1,40 +1,15 @@
-import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
-import { dotInvitationsApi } from "../api/dotInvitations";
-import { dotConnectionKey } from "../lib/dot-connection-query";
-import { dotTestExpired, dotVerificationPrompt, dotVerificationTarget, type DotVerification, type DotVerificationTarget } from "../lib/dot-setup-prompt";
+import type { DotVerification } from "../lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { CopyText } from "./CopyText";
+import { DotConnectionPrompt } from "./DotConnectionPrompt";
 
-function VerificationPrompt({ target }: { target: DotVerificationTarget }) {
-  const client = useQueryClient();
-  const [blocked, setBlocked] = useState(false);
-  const { companyId, agentId, userId, bindingId, generation } = target;
-  return <div className="mt-3 space-y-2">
-    <AgentSetupPrompt
-      label="Copy verification prompt"
-      title="Verify task updates"
-      description="Send this to your Dot with the connected plugin attached."
-      agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
-      prompt={dotVerificationPrompt(target)}
-      validatePrompt={async () => {
-        const state = await dotInvitationsApi.connection(companyId, agentId, undefined, true).catch(() => undefined);
-        const current = dotVerificationTarget(state, companyId, agentId, userId);
-        if (current === "reconnect" || dotTestExpired(state?.binding)) {
-          await client.invalidateQueries({ queryKey: dotConnectionKey(companyId, agentId, userId) });
-          return false;
-        }
-        const matches = current !== "operator_required" && current?.bindingId === bindingId && current.generation === generation;
-        setBlocked(!matches);
-        return matches;
-      }}
-    />
-    {blocked && <p role="status">Couldn’t verify this connection. Refresh the connection before copying.</p>}
-  </div>;
-}
+export type DotManualPairingCode = {
+  code: string;
+  validate: () => Promise<boolean>;
+};
 
-export function DotManualPairingGuide({ resourceUrl, connected, verification }: {
-  resourceUrl: string; connected: boolean; verification?: DotVerification;
+export function DotManualPairingGuide({ resourceUrl, connected, verification, pairingCode }: {
+  resourceUrl: string; connected: boolean; verification?: DotVerification; pairingCode?: DotManualPairingCode;
 }) {
   if (verification === "operator_required") {
     return <p className="text-sm text-muted-foreground">Ask the person who paired this Dot to finish verification in their ChatGPT conversation.</p>;
@@ -53,15 +28,29 @@ export function DotManualPairingGuide({ resourceUrl, connected, verification }: 
           Choose <strong>OAuth</strong> and verify that <strong>Client Identifier Metadata Document (CIMD)</strong> is selected under <strong>Advanced OAuth settings</strong>.
         </li>
         <li>
-          Connect the plugin. Enter the one-use code from the setup prompt preview on Paperclip’s authorization page.
+          Connect the plugin. {pairingCode ? "Enter this one-use code on Paperclip’s authorization page." : "Enter the one-use code from the setup prompt preview on Paperclip’s authorization page."}
+          {pairingCode && <div className="my-2"><AgentSetupPrompt
+            prompt={pairingCode.code}
+            validatePrompt={pairingCode.validate}
+            label="Copy pairing code"
+            title="One-use pairing code"
+            description="Review the company, agent, and permissions before allowing access."
+            agent={{ name: "Dot", src: "/brands/adapters/openai-dot.svg" }}
+            copyLabels={{
+              preview: "Pairing code", button: "Copy code", copiedAnnouncement: "Pairing code copied.",
+              helper: "Use the code on Paperclip’s authorization page.",
+              failed: "Could not copy automatically. Select and copy the code above, or try again.",
+            }}
+          /></div>}
           Review the company, agent, and permissions before choosing <strong>Allow agent connection</strong>.
         </li>
       </ol>}
       <p className="mt-3 text-muted-foreground">
-        Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it.
+        {connected ? "Open your Dot conversation and attach the plugin if needed. If you sent the setup prompt, ask Dot to finish it."
+          : pairingCode ? "After you allow access, return here for the prompt to finish setup in Dot." : "After you allow access, return here for the verification prompt."}
         {verification && " Otherwise, send this prompt to verify task updates."}
       </p>
-      {connected && verification && <VerificationPrompt key={`${verification.bindingId}:${verification.generation}`} target={verification} />}
+      {connected && verification && <DotConnectionPrompt purpose="verify" key={`${verification.bindingId}:${verification.generation}`} target={verification} className="mt-3" />}
     </details>
   );
 }

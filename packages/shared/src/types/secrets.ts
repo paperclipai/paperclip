@@ -405,6 +405,8 @@ export interface SecretProposalView {
   proposedName: string | null;
   proposedKey: string | null;
   proposedDescription: string | null;
+  /** Optional env var name to grant the proposing agent itself in the same approval. */
+  selfEnvVarName?: string | null;
   valueFingerprintSha256: string | null;
   valueLength: number | null;
 

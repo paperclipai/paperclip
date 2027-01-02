@@ -77,18 +77,31 @@ export function isSameEditingSession(earlier: Date | string, later: Date | strin
   return toTimestamp(later) - toTimestamp(earlier) <= EDITING_SESSION_GAP_MS;
 }
 
-export interface DocumentRevisionGroup {
-  latest: DocumentRevision;
-  revisions: DocumentRevision[];
+interface RevisionAuthorship {
+  createdAt: Date | string;
+  createdByUserId: string | null;
+  createdByAgentId: string | null;
+  changeSummary: string | null;
+  contributorUserIds?: string[] | null;
 }
 
-export function groupDocumentRevisions(
-  revisions: readonly DocumentRevision[],
+export interface DocumentRevisionGroup<T> {
+  latest: T;
+  revisions: T[];
+}
+
+export function editorIdsOf(revisions: readonly RevisionAuthorship[]): string[] {
+  return [...new Set([...revisions].reverse().flatMap(({ contributorUserIds, createdByUserId }) =>
+    contributorUserIds?.length ? contributorUserIds : createdByUserId ?? []))];
+}
+
+export function groupDocumentRevisions<T extends RevisionAuthorship>(
+  revisions: readonly T[],
   askedAt: readonly (Date | string)[] = [],
-): DocumentRevisionGroup[] {
-  const isPlainEdit = (revision: DocumentRevision) => Boolean(revision.createdByUserId) && !revision.createdByAgentId && !revision.changeSummary;
+): DocumentRevisionGroup<T>[] {
+  const isPlainEdit = (revision: T) => Boolean(revision.createdByUserId) && !revision.createdByAgentId && !revision.changeSummary;
   const questions = askedAt.map(toTimestamp);
-  const groups: DocumentRevisionGroup[] = [];
+  const groups: DocumentRevisionGroup<T>[] = [];
   for (const revision of revisions) {
     const group = groups.at(-1);
     const next = group?.revisions.at(-1);

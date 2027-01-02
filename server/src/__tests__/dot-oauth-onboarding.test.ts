@@ -31,6 +31,7 @@ import { createPublicMcpExecutor, type ApiDispatch } from "../services/public-mc
 import { accessService } from "../services/access.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { uncollectedDuetRunSql } from "../modules/external-agents/index.js";
+import { pickUpDuetRun } from "../modules/external-agents/duet-pickup.js";
 import { observeDuetReceipt } from "../modules/external-agents/duet-receipt-access.js";
 import { availableDuetBindings } from "../services/external-bot-authority.js";
 import { agentHarnessVerificationService } from "../services/agent-harness-verification.js";
@@ -345,6 +346,58 @@ describe("Dot onboarding with an operator-issued pairing capability", () => {
     await db.delete(companyMemberships).where(and(eq(companyMemberships.companyId, companyId),
       eq(companyMemberships.principalType, "user"), eq(companyMemberships.principalId, person)));
     await expect(people()).rejects.toMatchObject({ code: "access_denied" });
+  });
+
+  it("collects one Duet run when pickup retries change UUID casing", async () => {
+    const f = await fixture(undefined, "ready", "claude_duet");
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.pairing.bindingId;
+    const principal = await f.oauth.authenticate((await connect(f)).access_token);
+    const issueId = randomUUID(), runId = "ab" + randomUUID().slice(2);
+    const upper = runId.toUpperCase();
+    const pickupDb = createDb(temp.connectionString);
+    const resume = vi.fn(async (_companyId: string, _agentId: string) => []);
+    const broker = dotRunnerBroker(pickupDb, { heartbeat: { wakeup: vi.fn(), cancelRun: vi.fn(), resumeQueuedRunsForAgent: resume } });
+    const tools = createDotRunnerMcpTools(pickupDb);
+    const pickup = (id: string) => tools.callTool(principal, "paperclip_duet_pick_up", { runId: id });
+    const updates: unknown[] = [];
+    const unsubscribe = subscribeCompanyLiveEvents(companyId, event => {
+      if (event.type === "heartbeat.run.progress" && event.payload.executionProjectionChanged) updates.push(event.payload);
+    });
+    try {
+      await tools.callTool(principal, "paperclip_duet_connect", { companyId, agentId });
+      await db.insert(issues).values({ id: issueId, companyId, title: "Manual pickup", assigneeAgentId: agentId });
+      await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, issueId, status: "queued" });
+      await expect(db.transaction(async tx => {
+        await pickUpDuetRun(tx as unknown as typeof db, principal, upper);
+        throw new Error("roll back pickup");
+      })).rejects.toThrow("roll back pickup");
+      expect(updates).toEqual([]);
+      expect((await broker.mailbox(principal)).pendingPickup).toEqual({ runId });
+      const first = await pickup(upper);
+      expect(first.result).toMatchObject({ runId, status: "queued", assignment: null });
+      expect((await broker.mailbox(principal)).pendingPickup).toBeNull();
+      const eligible = await listUndispatchedQueuedRuns(db, { companyId, pageSize: 2 });
+      expect(eligible.map(row => row.runId)).toEqual([runId]);
+      expect(await pickup(runId)).toEqual(first);
+      const other = await fixture(undefined, "ready", "claude_duet");
+      const foreign = await other.oauth.authenticate((await connect(other)).access_token);
+      await tools.callTool(foreign, "paperclip_duet_connect", { companyId: other.company.id, agentId: other.agent.id });
+      await expect(tools.callTool(foreign, "paperclip_duet_pick_up", { runId: upper })).rejects.toMatchObject({ code: "access_denied" });
+      await db.update(heartbeatRuns).set({ status: "succeeded" }).where(and(eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.id, runId)));
+      expect((await pickup("Ab" + runId.slice(2))).result).toMatchObject({ runId, status: "succeeded", assignment: null });
+      await broker.revoke(companyId, agentId, f.userId, undefined, bindingId, "claude_duet");
+      await expect(pickup(upper)).rejects.toMatchObject({ code: "access_denied" });
+      expect(resume).toHaveBeenCalledExactlyOnceWith(companyId, agentId);
+      expect(updates).toEqual([{ issueId, agentId, runId, executionProjectionChanged: true }]);
+      expect(await db.select().from(dotMailboxItems).where(and(eq(dotMailboxItems.companyId, companyId),
+        eq(dotMailboxItems.bindingId, bindingId), eq(dotMailboxItems.kind, "pickup"))))
+        .toMatchObject([{ sourceEventId: `duet-pickup:${runId}`, references: { runId } }]);
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId, companyId),
+        eq(activityLog.action, "duet.work_collected")))).toMatchObject([{ actorId: agentId, details: { bindingId, runId } }]);
+    } finally {
+      unsubscribe();
+      await pickupDb.$client.end({ timeout: 1 });
+    }
   });
 
   it("parks uncollected Duet runs across restart and starts dispatch and I7 deadlines on pickup", async () => {

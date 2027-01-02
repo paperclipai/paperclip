@@ -19,6 +19,32 @@ const DEFAULT_STARTING_RUN_TIMEOUT_MS = 5_000;
 export const STARTING_RUN_NOT_FOUND_MESSAGE =
   "Could not find a starting run to stop yet. Try Stop again if the agent starts.";
 
+export function refreshIssueAfterStop(client: QueryClient, refs: readonly string[]) {
+  return Promise.all([...new Set(refs)].flatMap(ref => [
+    client.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
+    client.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
+    client.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
+    client.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
+  ]));
+}
+
+export function scheduledRetryStopTarget(
+  executionRunId: string | null,
+  assigneeId: string | null,
+  scheduled: Issue["scheduledRetry"],
+  recent: readonly RunForIssue[],
+  alternate: RunForIssue[] | RecentIssueRunWindow | undefined,
+) {
+  if (!executionRunId || !assigneeId || (scheduled && (
+    scheduled.runId !== executionRunId || scheduled.status !== "scheduled_retry" || scheduled.agentId !== assigneeId
+  ))) return null;
+  const run = recent.find(row => row.runId === executionRunId);
+  if (run?.status !== "scheduled_retry" || run.startedAt || run.agentId !== assigneeId || !run.execution?.canStop) return null;
+  const other = Array.isArray(alternate) ? alternate : knownRecentIssueRuns(alternate);
+  if (other.some(row => row.runId === executionRunId && row.status !== "scheduled_retry")) return null;
+  return { id: executionRunId, agentId: assigneeId };
+}
+
 export function resolveInterruptibleIssueRun(
   activeRun: ActiveRunForIssue | null | undefined,
   liveRuns: readonly LiveRunForIssue[] | undefined,

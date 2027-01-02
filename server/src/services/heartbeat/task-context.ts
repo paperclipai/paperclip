@@ -145,7 +145,7 @@ export async function prepareHeartbeatTaskContext(db: Db, input: HeartbeatTaskCo
   const targetIssueId = readNonEmptyString(context.issueId);
   const wakeCommentsPromise =
     input.preloaded?.wakeCommentsPromise ??
-    readHeartbeatWakeComments(db, agent.companyId, targetIssueId, commentIds);
+    readHeartbeatWakeComments(db, agent.companyId, targetIssueId, commentIds, run.id);
   const issueRedactionValuesPromise =
     input.preloaded?.redactionValuesPromise ??
     (issueRef

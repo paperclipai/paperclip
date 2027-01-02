@@ -269,6 +269,14 @@ describeEmbeddedPostgres("applyPendingMigrations", () => {
       indexName: "muse_mailbox_offer_idx", migrationFile: "0608_fantastic_darkhawk.sql",
       predicates: ["kind = 'assignment'"], columns: ["(assignment_id, id)"],
     },
+    {
+      indexName: "agent_wakeup_requests_external_work_key_idx", migrationFile: "0611_external_work_receipt_keys.sql",
+      predicates: ["'muse-work:%'", "'dot-work:%'"], columns: ["(company_id, lower(idempotency_key), agent_id)"],
+    },
+    {
+      indexName: "issues_external_intake_key_idx", migrationFile: "0611_external_work_receipt_keys.sql",
+      predicates: ["'dot-intake:%'"], columns: ["(company_id, lower(origin_id))"],
+    },
   ])("builds $indexName concurrently outside a transaction and is idempotent", async ({ indexName, migrationFile, predicates, columns }) => {
     const connectionString = await createTempDatabase();
     const sql = postgres(connectionString, { max: 1, onnotice: () => {} });

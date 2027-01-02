@@ -1,14 +1,15 @@
 import { useEffect, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { hashKey, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api/client";
 import { describeError } from "../api/errors";
 import { useAccountIdentity } from "../api/companies-query";
 import { dotInvitationsApi, type DotConnection, type DotPairing } from "../api/dotInvitations";
 import { Button } from "./ui/button";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
-import { buildDotSetupPrompt, dotChatPrompt, dotReconnect, dotSubscriptionRenewal, dotTestExpired, dotVerificationTarget } from "../lib/dot-setup-prompt";
+import { buildDotSetupPrompt, dotChatPrompt, dotExpiredSubscriptionHelp, dotReconnect, dotSubscriptionRenewal, dotSubscriptionRenewalTarget, dotTestExpired, dotVerificationTarget } from "../lib/dot-setup-prompt";
 import { AgentSetupPrompt } from "./AgentSetupPrompt";
 import { DotManualPairingGuide } from "./DotManualPairingGuide";
+import { DotConnectionPrompt } from "./DotConnectionPrompt";
 import { QueryErrorState, useQueryView } from "./QueryView";
 
 function idleChatBinding(connection: DotConnection | undefined, userId: string) {
@@ -46,14 +47,17 @@ export function DotRunnerConnection({ companyId, agentId }: {
   });
   const test = useMutation({ mutationFn: () => api.post(path + "/event-test", {}),
     onSuccess: () => { void client.invalidateQueries({ queryKey: key }); } });
-  const revoke = useMutation({ mutationFn: (expectedBindingId: string) => api.delete(`${path}?${new URLSearchParams({ expectedBindingId })}`),
-    onError: () => client.invalidateQueries({ queryKey: key }),
-    onSuccess: async (_result, expectedBindingId) => {
-      await client.cancelQueries({ queryKey: key });
-      client.setQueryData(key, previous => previous?.binding?.id === expectedBindingId ? { ...previous, binding: null } : previous);
+  const revoke = useMutation({
+    mutationFn: ({ path, expectedBindingId }: { path: string; expectedBindingId: string; queryKey: typeof key }) =>
+      api.delete(`${path}?${new URLSearchParams({ expectedBindingId })}`),
+    onError: (_error, { queryKey }) => client.invalidateQueries({ queryKey }),
+    onSuccess: async (_result, { expectedBindingId, queryKey }) => {
+      await client.cancelQueries({ queryKey });
+      client.setQueryData<typeof state.data>(queryKey, previous => previous?.binding?.id === expectedBindingId ? { ...previous, binding: null } : previous);
       setPairing(current => current?.bindingId === expectedBindingId ? null : current);
-      await client.invalidateQueries({ queryKey: key });
-    } });
+      await client.invalidateQueries({ queryKey });
+    },
+  });
   useEffect(() => {
     if (!pairing) return;
     const timer = window.setTimeout(() => setPairing(null), Math.max(0, Date.parse(pairing.expiresAt) - Date.now()));
@@ -62,6 +66,7 @@ export function DotRunnerConnection({ companyId, agentId }: {
   if (!agentId) return <p className="text-sm text-muted-foreground">Save the agent, then return here to pair your Dot.</p>;
   const mutationError = pair.error ?? test.error ?? revoke.error;
   const b = state.data?.binding;
+  const revoked = b === null && identity.current && revoke.isSuccess && hashKey(revoke.variables.queryKey) === hashKey(key);
   const updatesPaused = stateView.kind === "stale" || stateView.kind === "error";
   const resourceUrl = state.data?.resourceUrl;
   const pending = b?.status === "pairing";
@@ -72,6 +77,8 @@ export function DotRunnerConnection({ companyId, agentId }: {
   const userId = identity.current && identity.userId;
   const verification = userId && state.isFetchedAfterMount && !updatesPaused && !revoke.isPending && !pair.isPending
     ? dotVerificationTarget(state.data, companyId, agentId, userId) : undefined;
+  const renewal = userId && state.isFetchedAfterMount && state.isSuccess && !updatesPaused && !revoke.isPending && !pair.isPending
+    ? dotSubscriptionRenewalTarget(state.data, companyId, agentId, userId) : undefined;
   const reconnect = verification === "reconnect";
   const chat = userId && !updatesPaused && !revoke.isPending && !pair.isPending && idleChatBinding(state.data, userId);
   return <div className="space-y-3">
@@ -81,7 +88,10 @@ export function DotRunnerConnection({ companyId, agentId }: {
     {b && updatesPaused && <p role="status" className="text-sm text-muted-foreground">Connection updates paused. Refresh to check the latest status.</p>}
     {reconnect ? <p role="alert" className="text-sm text-destructive">{dotReconnect}</p>
       : b && !updatesPaused && <p className="text-sm">Connection: {b.subscriptionExpired ? "paired" : b.status}. Event subscription: {b.subscriptionVerified ? "verified" : b.subscriptionExpired ? "expired" : "required"}.</p>}
-    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">Dot cannot start new work. Event subscriptions last up to 24 hours. {dotSubscriptionRenewal}</p>}
+    {b?.subscriptionExpired && !updatesPaused && <p role="status" className="text-sm text-muted-foreground">
+      Dot cannot start new work. Event subscriptions last up to 24 hours. {renewal ? "Send the renewal prompt to your connected Dot." : dotExpiredSubscriptionHelp}
+    </p>}
+    {renewal && <DotConnectionPrompt purpose="renew" key={JSON.stringify(renewal)} target={renewal} />}
     {b?.assignment && <p className="text-sm">Assignment: {b.assignment.status === "offered" ? "waiting for Dot to accept" : "accepted by Dot"}.</p>}
     {b?.assignment?.attentionRequired && <p className="text-sm text-destructive" role="alert">Dot has not reported useful activity for 15 minutes. Inspect the Dot before assigning replacement work; Paperclip cannot confirm its external stop.</p>}
     {pairing && resourceUrl && setupPrompt && <div className="space-y-2">
@@ -135,8 +145,18 @@ export function DotRunnerConnection({ companyId, agentId }: {
       {pending && !setupPrompt && <Button type="button" variant="outline" disabled={cannotPair} onClick={() => pair.mutate(b.id)}>Create a new prompt</Button>}
       {b?.subscriptionVerified && !updatesPaused && !reconnect && <Button type="button" variant="outline" disabled={test.isPending || b.hasPendingChallenge} onClick={() => test.mutate()}>Test event delivery</Button>}
       <Button type="button" variant="outline" onClick={() => { setCopyBlockedFor(undefined); void state.refetch(); }}>Refresh connection</Button>
-      {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate(b.id)}>Revoke connection</Button>}
+      {b && <Button type="button" variant="outline" disabled={revoke.isPending || pair.isPending} onClick={() => revoke.mutate({ path, expectedBindingId: b.id, queryKey: key })}>Revoke connection</Button>}
     </div>
+    {revoked && <p role="status" className="text-sm text-muted-foreground">
+      Paperclip revoked this connection. Use ChatGPT cleanup below to pause any scheduled tasks for it.
+    </p>}
+    <details className="text-sm">
+      <summary className="cursor-pointer font-medium">ChatGPT cleanup</summary>
+      <div className="mt-3 space-y-2 text-muted-foreground">
+        <p>Revoking a Dot connection in Paperclip removes its Paperclip access and event subscription. ChatGPT manages its own scheduled tasks, which can stay active even after you disconnect the private plugin.</p>
+        <p>In the <a href="https://chatgpt.com/" target="_blank" rel="noreferrer" className="underline">ChatGPT</a> account used for the disconnected pairing, go to <strong>Settings → Notifications → Manage tasks</strong>. Pause its mailbox listener and renewal tasks if present. Check each task’s name and details to identify the disconnected pairing. Leave tasks for other pairings running.</p>
+      </div>
+    </details>
     {b?.hasPendingChallenge && !b.subscriptionExpired && !reconnect && <p className="text-sm text-muted-foreground">Waiting for Dot to read and confirm the harmless mailbox challenge.</p>}
     {stateView.kind === "error" && (
       <QueryErrorState

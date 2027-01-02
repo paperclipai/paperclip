@@ -1,12 +1,19 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import {
+  agents,
+  chatConversations,
+  chatEndpoints,
   companies,
   createDb,
   issueComments,
   issues,
+  projects,
+  toolApplications,
+  toolConnections,
 } from "@paperclipai/db";
 import { beforeAll, expect, it } from "vitest";
+import { loadIdleExternalChatIssueIds } from "../services/attention-feed-presentation.js";
 import { selectPriorityCandidatePage } from "../services/issue-updated-candidates.js";
 import { issueService } from "../services/issues.js";
 import { captureClientQueries, explainGenericPlanTree } from "./helpers/query-plan.js";
@@ -306,6 +313,233 @@ describeEmbeddedPostgres("issue priority candidates scale and key-walk bounds", 
       const histBurstBuffers =
         Number(histBurstDeltaTree["Shared Hit Blocks"] ?? 0) + Number(histBurstDeltaTree["Shared Read Blocks"] ?? 0);
       expect(histBurstBuffers).toBeLessThan(4_800);
+    } finally {
+      await planDb.$client.end({ timeout: 1 });
+    }
+  }, 120_000);
+
+  it("pre-resolves waiting external chat issues without per-row TOAST detoasts or redundant non-standard priority queries", async () => {
+    const companyId = randomUUID();
+    const userId = `prio-idle-chat-${randomUUID()}`;
+    const agentId = randomUUID();
+    const projectId = randomUUID();
+    const customProjectId = randomUUID();
+    const appId = randomUUID();
+    const connId = randomUUID();
+    const endpointId = randomUUID();
+    const toastPad = randomBytes(9_000).toString("hex");
+
+    await ctx.db.insert(companies).values({
+      id: companyId,
+      name: "Waiting Chat Scale Co",
+      issuePrefix: `WC${companyId.slice(0, 5).toUpperCase()}`,
+    });
+    await ctx.db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "Slack Bot",
+      role: "engineer",
+      status: "active",
+      adapterType: "process",
+    });
+    await ctx.db.insert(projects).values([
+      { id: projectId, companyId, name: "Focused Project", status: "in_progress" },
+      { id: customProjectId, companyId, name: "Custom Priority Project", status: "in_progress" },
+    ]);
+    await ctx.db.insert(toolApplications).values({
+      id: appId,
+      companyId,
+      applicationKey: `chat:slack:${endpointId}`,
+      name: "Slack",
+      type: "chat",
+      status: "active",
+    });
+    await ctx.db.insert(toolConnections).values({
+      id: connId,
+      companyId,
+      applicationId: appId,
+      name: "Slack",
+      uid: `slack-${endpointId}`,
+      connectionPurpose: "channel",
+      transport: "chat_sdk",
+      status: "active",
+      enabled: true,
+    });
+    await ctx.db.insert(chatEndpoints).values({
+      id: endpointId,
+      companyId,
+      connectionId: connId,
+      provider: "slack",
+      publicId: randomUUID(),
+      assignedAgentId: agentId,
+      status: "active",
+      providerAccountId: "T-SCALE",
+    });
+
+    await ctx.db.execute(sql`
+      INSERT INTO issues (
+        id, company_id, project_id, title, status, priority, scope, visibility,
+        assignee_agent_id, created_by_user_id, execution_state, created_at, updated_at
+      )
+      SELECT
+        gen_random_uuid(),
+        ${companyId}::uuid,
+        CASE
+          WHEN g IN (1499, 1500) THEN ${projectId}::uuid
+          WHEN g = 1498 THEN ${customProjectId}::uuid
+          ELSE NULL
+        END,
+        'Review Scale #' || g,
+        CASE
+          WHEN g <= 1000 THEN 'in_review'
+          WHEN g <= 1497 THEN 'blocked'
+          ELSE 'todo'
+        END,
+        CASE
+          WHEN g = 1498 THEN 'p0_custom'
+          WHEN g % 4 = 0 THEN 'critical'
+          WHEN g % 4 = 1 THEN 'high'
+          WHEN g % 4 = 2 THEN 'medium'
+          ELSE 'low'
+        END,
+        'board',
+        'open',
+        CASE WHEN g <= 1000 THEN ${agentId}::uuid ELSE NULL END,
+        ${userId},
+        CASE
+          WHEN g <= 1000 THEN jsonb_build_object('pad', ${toastPad}::text, 'notes', 'review')
+          ELSE NULL
+        END,
+        TIMESTAMP WITH TIME ZONE '2026-10-01T00:00:00Z' + (g * interval '1 second'),
+        TIMESTAMP WITH TIME ZONE '2026-10-10T00:00:00Z' + (g * interval '1 second')
+      FROM generate_series(1, 1500) AS g
+    `);
+
+    const reviewCandidates = await ctx.db
+      .select({ id: issues.id })
+      .from(issues)
+      .where(sql`${issues.companyId} = ${companyId} AND ${issues.status} = 'in_review'`)
+      .orderBy(issues.updatedAt)
+      .limit(40);
+    const waitingIds = new Set(reviewCandidates.slice(0, 12).map((row) => row.id));
+    await ctx.db.insert(chatConversations).values(
+      reviewCandidates.map((row, idx) => ({
+        companyId,
+        endpointId,
+        issueId: row.id,
+        externalConversationId: `C-${idx}`,
+        externalThreadId: `T-${idx}`,
+        externalLabel: `#chan-${idx}`,
+        isDirectMessage: true,
+        state: idx < 12 ? "waiting" : "active",
+      })),
+    );
+    await ctx.db.execute(sql`ANALYZE issues, chat_conversations, chat_endpoints`);
+
+    const planDb = createDb(ctx.connectionString, { maxConnections: 1 });
+    try {
+      const svc = issueService(planDb);
+      const readCondition = sql<boolean>`true`;
+
+      // 1) loadIdleExternalChatIssueIds must probe only the 12 waiting conversations, not all 1,000 TOASTed in_review rows.
+      const idleCaptured = await captureClientQueries(planDb, () =>
+        loadIdleExternalChatIssueIds(planDb, companyId),
+      );
+      expect(new Set(idleCaptured.result)).toEqual(waitingIds);
+      expect(idleCaptured.queries).toHaveLength(1);
+      const idleGenericTree = await explainGenericPlanTree(planDb, idleCaptured.queries[0]!);
+      const idleGenericBuffers =
+        Number(idleGenericTree["Shared Hit Blocks"] ?? 0) +
+        Number(idleGenericTree["Shared Read Blocks"] ?? 0);
+      expect(idleGenericBuffers).toBeLessThan(800);
+
+      // 2) Unfiltered & in_review list/count omit the 12 idle waiting issues without embedding 90 correlated SubPlans.
+      const inReviewCaptured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          readCondition,
+          status: "in_review",
+          listProjection: "index",
+          includeRoutineExecutions: true,
+          limit: 500,
+          offset: 0,
+        }),
+      );
+      expect(inReviewCaptured.result).toHaveLength(500);
+      for (const row of inReviewCaptured.result) {
+        expect(waitingIds.has(row.id)).toBe(false);
+      }
+      const inReviewSeedQ = inReviewCaptured.queries.find((q) => q.query.includes("seed_top"))!;
+      expect(inReviewSeedQ.query).not.toContain("issue_thread_interactions");
+      const inReviewSeedTree = await explainGenericPlanTree(planDb, inReviewSeedQ);
+      const inReviewSeedBuffers =
+        Number(inReviewSeedTree["Shared Hit Blocks"] ?? 0) +
+        Number(inReviewSeedTree["Shared Read Blocks"] ?? 0);
+      expect(inReviewSeedBuffers).toBeLessThan(3_500);
+      expect(await svc.count(companyId, { readCondition, status: "in_review" })).toBe(1000 - 12);
+
+      // 3) Non-in_review status and unassigned (`assigneeAgentId: "null"`) skip waiting-chat lookup completely.
+      const blockedCaptured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          readCondition,
+          status: "blocked",
+          listProjection: "index",
+          includeRoutineExecutions: true,
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(blockedCaptured.queries.some((q) => q.query.includes("_waiting_external_chat_issues"))).toBe(false);
+      expect(blockedCaptured.queries.find((q) => q.query.includes("seed_top"))!.query).not.toContain(
+        "issue_thread_interactions",
+      );
+
+      const unassignedCaptured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          readCondition,
+          assigneeAgentId: "null",
+          listProjection: "index",
+          includeRoutineExecutions: true,
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(unassignedCaptured.queries.some((q) => q.query.includes("_waiting_external_chat_issues"))).toBe(false);
+
+      // 4) Narrow `< pageWindow` project view skips the 2nd OTHER_PRIORITY_BUCKET_CONDITION query when no custom priorities exist,
+      // while preserving exact parity when a non-standard priority row exists.
+      const projectCaptured = await captureClientQueries(planDb, () =>
+        svc.list(companyId, {
+          readCondition,
+          projectId,
+          listProjection: "rows",
+          includeRoutineExecutions: true,
+          limit: 50,
+          offset: 0,
+        }),
+      );
+      expect(projectCaptured.result).toHaveLength(2);
+      expect(
+        projectCaptured.queries.filter((q) => q.query.includes("narrow_limited AS MATERIALIZED")),
+      ).toHaveLength(0);
+      const projectIdleQ = projectCaptured.queries.find((q) =>
+        q.query.includes("_waiting_external_chat_issues"),
+      )!;
+      const projectIdleTree = await explainGenericPlanTree(planDb, projectIdleQ);
+      const projectIdleBuffers =
+        Number(projectIdleTree["Shared Hit Blocks"] ?? 0) +
+        Number(projectIdleTree["Shared Read Blocks"] ?? 0);
+      expect(projectIdleBuffers).toBeLessThan(150);
+
+      const customProjectList = await svc.list(companyId, {
+        readCondition,
+        projectId: customProjectId,
+        listProjection: "rows",
+        includeRoutineExecutions: true,
+        limit: 50,
+        offset: 0,
+      });
+      expect(customProjectList).toHaveLength(1);
+      expect(customProjectList[0]?.priority).toBe("p0_custom");
     } finally {
       await planDb.$client.end({ timeout: 1 });
     }

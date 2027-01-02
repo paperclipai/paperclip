@@ -32,6 +32,7 @@ import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, n
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity } from "./activity-log.js";
+import { attentionNeutralWakeupUpdate } from "./attention-live-invalidation.js";
 import { activeIssueInteractionCondition } from "./issue-question-context.js";
 
 import { hasHermesGatewayTerminalStopProof } from "@paperclipai/hermes-paperclip-adapter/gateway/server";
@@ -693,9 +694,9 @@ export async function admitExplicitNativeContinuation(input: {
     ...(queuedInterrupt ? { queuedCommentInterruptId: input.queuedCommentInterruptId } : {}),
     ...(queuedRequest ? { queuedCommentRequestId: input.queuedCommentRequestId } : {}), runId: input.successorRunId,
     previousRunId: previous.id, recordedAt: new Date().toISOString() };
-  if (input.queuedCommentInterruptId) await db.update(agentWakeupRequests).set({
+  if (input.queuedCommentInterruptId) await db.update(agentWakeupRequests).set(attentionNeutralWakeupUpdate({
     payload: sql`jsonb_set(${agentWakeupRequests.payload}, '{queuedCommentInterrupt,continuation}', ${JSON.stringify(authorization)}::jsonb)`,
-  }).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId),
+  })).where(and(eq(agentWakeupRequests.companyId, companyId), eq(agentWakeupRequests.id, input.queuedCommentInterruptId),
     eq(agentWakeupRequests.agentId, agentId), eq(agentWakeupRequests.status, "deferred_issue_execution")));
   if (cancelledStartupIds.size) await db.transaction(async tx => {
     await notifyExecutionRunWork(tx, { companyId, agentId });

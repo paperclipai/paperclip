@@ -1684,6 +1684,7 @@ async function assertLinkedSecretProposalActorAllowed(
     kind: string;
     targetId: string | null;
     proposedByAgentId: string;
+    selfEnvVarName?: string | null;
   },
   actor: InteractionActor,
   mode: "resolve" | "withdraw",
@@ -1729,6 +1730,7 @@ async function lockLinkedSecretProposal(
       kind: companySecretProposals.kind,
       targetId: companySecretProposals.targetId,
       proposedByAgentId: companySecretProposals.proposedByAgentId,
+      selfEnvVarName: companySecretProposals.selfEnvVarName,
       status: companySecretProposals.status,
     })
     .from(companySecretProposals)
@@ -5849,7 +5851,9 @@ export function issueThreadInteractionService(
         const proposalAlreadyExecuted =
           proposal.status === "approved" &&
           (proposal.kind === "secret"
-            ? Boolean(proposal.createdSecretId)
+            ? Boolean(proposal.createdSecretId) &&
+              (!proposal.selfEnvVarName ||
+                proposal.appliedBindingConfigPath === `env.${proposal.selfEnvVarName}`)
             : proposal.appliedBindingConfigPath ===
               secretProposalPayload.configPath);
         const executionStatus = proposalAlreadyExecuted

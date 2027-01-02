@@ -1,4 +1,5 @@
 import { inTextArray, inUuidArray, isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { externalChatRetryOwnerId } from "../../modules/external-agents/index.js";
 import { preparedStatement } from "../prepared-statements.js";
 import { executionRecoveryWait, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
@@ -1964,6 +1965,13 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         const [current] = await tx.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.id, runId),
           eq(heartbeatRuns.companyId, run!.companyId))).for("update");
         if (!current || (options.expectedStatus && current.status !== options.expectedStatus)) return false;
+        const ownerId = attribution.cancelledByActorType === "user" && await externalChatRetryOwnerId(tx, current);
+        if (ownerId) {
+          throw conflict("This attempt ended before Stop arrived. If a retry is pending, use Stop on that attempt.", {
+            code: "chat_retry_stop_target_changed", runId,
+            ...(ownerId !== runId ? { retryRunId: ownerId } : {}),
+          });
+        }
         run = current;
         if (options.cancellationRequestId) {
           run = await claimCancellationRequest(tx as unknown as Db, runId, run!.companyId, options.cancellationRequestId,

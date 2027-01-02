@@ -312,6 +312,11 @@ export const queryKeys = {
     history: (companyId: string, recordId: string, filters?: object) =>
       ["records", companyId, "history", recordId, filters ?? {}] as const,
     forIssue: (issueId: string) => ["records", "for-issue", issueId] as const,
+    documentAnnotations: (
+      recordId: string,
+      key: "notes",
+      status: "open" | "resolved" | "all" = "all",
+    ) => ["records", "document-annotations", recordId, key, status] as const,
   },
   mcpApps: {
     views: (issueId: string) => ["mcp-app-views", issueId] as const,
@@ -827,6 +832,8 @@ export const queryKeys = {
   heartbeats: (companyId: string, agentId?: string) =>
     ["heartbeats", companyId, agentId] as const,
   runDetail: (runId: string) => ["heartbeat-run", runId] as const,
+  runReplacementCheck: (runId: string, companyId: string, agentId: string) =>
+    ["run-replacement-check", companyId, agentId, runId] as const,
   providerTraceMetadata: (companyId: string, runIds: readonly string[]) =>
     ["provider-trace-metadata", companyId, [...runIds].sort()] as const,
   runWorkspaceOperations: (runId: string) =>

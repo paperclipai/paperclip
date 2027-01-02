@@ -1306,23 +1306,44 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(offlineManager.call).not.toHaveBeenCalled();
   });
 
-  it("treats a sandbox plugin errored by activation timeouts as restarting while it re-activates", async () => {
+  it.each([
+    { recovery: "in_flight", lastError: "Activation timed out after 4 retries: initialize" },
+    { recovery: "cooldown", lastError: "Activation timed out after 4 retries: initialize" },
+    { recovery: "unavailable", lastError: "Activation timed out after 4 retries: initialize" },
+    { recovery: "unavailable", lastError: "Activation failed: invalid manifest" },
+  ] as const)("classifies fresh sandbox lease refusal during $recovery ($lastError)", async ({ recovery, lastError }) => {
     const { companyId, environment, runId, pluginId } = await seedReusablePluginSandboxLease();
     const input = { companyId, environment, issueId: null, heartbeatRunId: runId, persistedExecutionWorkspace: null };
-    await db.update(plugins).set({ status: "error", lastError: "Activation timed out after 4 retries: Worker initialize failed" })
-      .where(eq(plugins.id, pluginId));
-    const requestActivationTimeoutRecovery = vi.fn(() => true);
+    await db.update(plugins).set({ status: "error", lastError }).where(eq(plugins.id, pluginId));
+    const requestActivationTimeoutRecovery = vi.fn(() => recovery);
     const manager = { isRunning: () => false, call: vi.fn(), requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
     const refusal = await environmentRuntimeService(db, { pluginWorkerManager: manager, pluginWorkerReadyTimeoutMs: 0 })
       .acquireRunLease(input).catch(error => error);
-    expect(refusal).toBeInstanceOf(PluginWorkerUnavailableError);
-    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId, status: "error" }));
+    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId, status: "error", lastError }));
+    if (recovery === "unavailable") {
+      expect(refusal).not.toBeInstanceOf(PluginWorkerUnavailableError);
+      expect(refusal.message).toContain("but that plugin is currently error");
+    } else {
+      expect(refusal).toBeInstanceOf(PluginWorkerUnavailableError);
+      expect(refusal.code).toBe("plugin_worker_unavailable");
+    }
+    expect(manager.call).not.toHaveBeenCalled();
+  });
 
-    requestActivationTimeoutRecovery.mockReturnValue(false);
-    const terminal = await environmentRuntimeService(db, { pluginWorkerManager: manager, pluginWorkerReadyTimeoutMs: 0 })
-      .acquireRunLease(input).catch(error => error);
-    expect(terminal).not.toBeInstanceOf(PluginWorkerUnavailableError);
-    expect((terminal as Error).message).toContain("but that plugin is currently error");
+  it.each([true, false])("keeps lease cleanup on hold during activation cooldown (pinned: %s)", async pinned => {
+    const { pluginId, environment, reusableLease } = await seedReusablePluginSandboxLease();
+    await db.update(plugins).set({ status: "error", lastError: "Activation timed out after 4 retries: initialize" })
+      .where(eq(plugins.id, pluginId));
+    await db.update(environmentLeases).set({
+      status: "pending_cleanup",
+      metadata: { ...reusableLease.metadata, ...(pinned ? { creationOperationId: randomUUID() } : {}) },
+    }).where(eq(environmentLeases.id, reusableLease.id));
+    const lease = (await environmentService(db).getLeaseById(reusableLease.id))!;
+    const requestActivationTimeoutRecovery = vi.fn(() => "cooldown");
+    const manager = { isRunning: () => false, call: vi.fn(), requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
+    const service = environmentRuntimeService(db, { pluginWorkerManager: manager });
+    await expect(service.retryPendingSandboxTeardown({ environment, lease })).rejects.toThrow("is not_ready");
+    expect(requestActivationTimeoutRecovery).toHaveBeenCalledWith(expect.objectContaining({ id: pluginId }));
     expect(manager.call).not.toHaveBeenCalled();
   });
 
@@ -4719,17 +4740,25 @@ describeEmbeddedPostgres("environmentRuntimeService", () => {
     expect(call).toHaveBeenCalledOnce();
   });
 
-  it.each(["ready", "error"] as const)("refuses an exact resume as a retryable stopped worker while the %s plugin re-activates", async status => {
+  it.each([
+    { status: "ready", recovery: "unavailable" },
+    { status: "error", recovery: "in_flight" },
+    { status: "error", recovery: "cooldown" },
+  ] as const)("checks exact resume readiness for a $status sandbox plugin ($recovery)", async ({ status, recovery }) => {
     const seeded = await seedReusablePluginSandboxLease("paperclip_runner");
     const lease = (await environmentService(db).getLeaseById(seeded.reusableLease.id))!;
     await db.update(plugins).set({ status, lastError: status === "error" ? "Activation timed out after 4 retries: initialize" : null })
       .where(eq(plugins.id, seeded.pluginId));
     const call = vi.fn();
-    const requestActivationTimeoutRecovery = vi.fn(() => true);
+    const requestActivationTimeoutRecovery = vi.fn(() => recovery);
     const workerManager = { isRunning: () => false, call, getWorker: () => undefined, requestActivationTimeoutRecovery } as unknown as PluginWorkerManager;
     const error = await environmentRuntimeService(db, { pluginWorkerManager: workerManager, pluginWorkerResumeWaitMs: 50, pluginWorkerReadyPollMs: 5 })
       .resumeRunLease({ environment: seeded.environment, lease }).catch(caught => caught);
-    expect(error).toBeInstanceOf(PluginWorkerUnavailableError);
+    if (recovery === "cooldown") {
+      expect(error.message).toContain("cannot be resumed by its verified provider");
+    } else {
+      expect(error).toBeInstanceOf(PluginWorkerUnavailableError);
+    }
     expect(call).not.toHaveBeenCalled();
     expect(requestActivationTimeoutRecovery).toHaveBeenCalledTimes(status === "error" ? 1 : 0);
   });

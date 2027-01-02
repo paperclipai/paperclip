@@ -2,6 +2,7 @@ import { useRef, useState, type PointerEvent as ReactPointerEvent } from "react"
 import { NodeViewWrapper, type NodeViewProps } from "@tiptap/react";
 import { AlignCenter, AlignLeft, AlignRight, Captions, Maximize2, Trash2 } from "lucide-react";
 import { withArtifactThumbnailSize } from "@/components/artifacts/thumbnail-url";
+import { RecordUnresolvedImagePlaceholder } from "@/components/records/RecordUnresolvedImagePlaceholder";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -113,7 +114,13 @@ export function MediaView(props: NodeViewProps) {
       data-selected={selected || undefined}
     >
       <span ref={frameRef} className="document-media-frame" style={width ? { width } : undefined}>
-        {isImage ? (
+        {source === null ? (
+          <RecordUnresolvedImagePlaceholder
+            src={String(node.attrs.src)}
+            alt={String(node.attrs.alt ?? "")}
+            title={node.attrs.title ?? undefined}
+          />
+        ) : isImage ? (
           <img
             ref={imageRef}
             src={withArtifactThumbnailSize(source, previewWidth) ?? undefined}
@@ -130,7 +137,7 @@ export function MediaView(props: NodeViewProps) {
         ) : (
           <video src={source} title={node.attrs.title ?? undefined} controls preload="none" />
         )}
-        {isImage && openImage ? (
+        {isImage && source !== null && openImage ? (
           <Button
             ref={openButtonRef}
             type="button"

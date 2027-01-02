@@ -1,7 +1,7 @@
 import { useQueryView } from "@/components/QueryView";
 import { useMemo, useState } from "react";
 import { keepPreviousData, useInfiniteQuery } from "@tanstack/react-query";
-import { ChevronRight } from "lucide-react";
+import { ChevronRight, Plus } from "lucide-react";
 import {
   TASK_GROUPS,
   TASK_GROUP_LABELS,
@@ -12,6 +12,7 @@ import {
   type TaskGroup,
 } from "@paperclipai/shared";
 import { projectsApi } from "@/api/projects";
+import { useOptionalDialogActions } from "@/context/DialogContext";
 import { useCoordinatorWorkspaceEnabled } from "@/hooks/useCoordinatorWorkspaceEnabled";
 import { useCompanyAgentMap } from "@/hooks/useCompanyAgentMap";
 import { queryKeys } from "@/lib/queryKeys";
@@ -144,6 +145,7 @@ export function CoordinatorProjectTasksPanel({
   conversationIssueId?: string | null;
 }) {
   const { userId } = useCoordinatorWorkspaceEnabled();
+  const dialogActions = useOptionalDialogActions();
   const [query, setQuery] = useState("");
   const serverSearch = query.trim();
   const needle = serverSearch.toLocaleLowerCase();
@@ -199,6 +201,20 @@ export function CoordinatorProjectTasksPanel({
   return (
     <section className="space-y-3" aria-label="Project tasks">
       <div className="flex items-center justify-end gap-2">
+        {dialogActions ? (
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon-sm"
+            className="text-muted-foreground hover:bg-muted-highlight hover:text-foreground dark:hover:bg-muted-highlight"
+            aria-label="Add new task in this project"
+            title="Add new task in this project"
+            data-testid="project-tasks-new-task"
+            onClick={() => dialogActions.openNewIssue({ projectId })}
+          >
+            <Plus aria-hidden />
+          </Button>
+        ) : null}
         <ToolbarSearch
           expandable
           query={query}

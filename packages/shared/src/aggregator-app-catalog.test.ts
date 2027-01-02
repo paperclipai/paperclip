@@ -66,6 +66,7 @@ describe("public aggregator app catalog", () => {
     ["polygon", "polygon-io"],
     ["urlscanio", "urlscan"],
     ["higgsfield_mcp", "higgsfield"],
+    ["twitter", "x"],
   ])("maps aggregator toolkit variant %s onto native connector identity %s so Browse hides duplicates", (variant, nativeSlug) => {
     expect(aggregatorAppIdentity(variant)).toBe(aggregatorAppIdentity(nativeSlug));
   });

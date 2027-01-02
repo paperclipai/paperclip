@@ -37,9 +37,10 @@ import { measureRunTransaction } from "./execution-transaction-timing.js";
 import { readNativeMonitorSource } from "./native-runtime/native-monitor-delivery.js";
 import { readNativeContinuationSource } from "./native-runtime/native-continuation-delivery.js";
 import { measureRunPhase } from "./execution-preparation-timing.js";
-import { automaticReadRecoveryCleanupCondition, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
+import { automaticReadRecoveryCleanupCondition, buildUnreadActivityFromWatermarksCondition, buildUserTouchWatermarkExprs, directHumanCommentCondition, humanCreatedIssueCondition, pendingUserRequestCondition, pendingUserRequestRowCondition, touchedByUserCondition, userParticipationActivityCondition } from "./issue-participation.js";
 import { ISSUE_LOCAL_INBOX_ACTIVITY_ACTIONS, inboxArchiveReactivatedCondition } from "./issue-participation-candidates.js";
 import { selectIssueListCandidatePage } from "./issue-list-candidates.js";
+import { countUnreadParticipationCandidates } from "./issue-unread-participation-ctes.js";
 import {
   ISSUE_BATCH_CHUNK_CONCURRENCY,
   mapWithConcurrency,
@@ -79,6 +80,7 @@ import { agentRunWritesRevoked, assertAgentRunWriteAllowed } from "../agent-run-
 import { assertHandedOffRunTaskOwnership } from "../run-task-ownership.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { isDatabaseTransaction } from "./membership-read-cache.js";
+import { loadIdleExternalChatIssueIds, scopedNonIdleSlackIssueCondition } from "./attention-feed-presentation.js";
 import { externalConversationStateSql, nonIdleSlackIssueCondition, resumeSlackConversation } from "./slack-conversation-state.js";
 import { documentService } from "./documents.js";
 import { emitArtifactCreatedAfterCommit, emitTaskCreatedAfterCommit, emitTaskStatusTransitionAfterCommit, emitChatStartedIfFirstOwnerTurn } from "./product-telemetry.js";
@@ -3376,19 +3378,6 @@ function myLastReadAtExpr(companyId: string, userId: string) {
   `;
 }
 
-function myLastTouchAtExpr(companyId: string, userId: string, facts?: UnreadCommentFacts) {
-  const myLastCommentAt = facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId);
-  const myLastReadAt = facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId);
-  return sql<Date | null>`
-    GREATEST(
-      COALESCE(${myLastCommentAt}, to_timestamp(0)),
-      COALESCE(${myLastReadAt}, to_timestamp(0)),
-      COALESCE(CASE WHEN ${issues.createdByUserId} = ${userId} AND ${humanCreatedIssueCondition()} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0)),
-      COALESCE(CASE WHEN ${issues.assigneeUserId} = ${userId} THEN ${issues.createdAt} ELSE NULL END, to_timestamp(0))
-    )
-  `;
-}
-
 function issueLatestCommentAtExpr(companyId: string) {
   return sql<Date | null>`
     (
@@ -3451,24 +3440,18 @@ export function unreadForUserCondition(
         facts ? sql<boolean>`${facts.lastCommentAt} is not null` : undefined,
         options,
       );
-  const myLastTouchAt = myLastTouchAtExpr(companyId, userId, facts);
-  const myLastRequestReadAt = sql`GREATEST(
-    COALESCE(${facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId)}, to_timestamp(0)),
-    COALESCE(${facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId)}, to_timestamp(0))
-  )`;
-  const unreadActivityCondition = sql<boolean>`(${facts ? sql`${facts.lastExternalCommentAt} > ${myLastTouchAt}` : sql`EXISTS (
-        SELECT 1
-        FROM ${issueComments}
-        WHERE ${issueComments.issueId} = ${issues.id}
-          AND ${issueComments.companyId} = ${companyId}
-          AND ${issueComments.deletedAt} IS NULL
-          AND (
-            ${issueComments.authorUserId} IS NULL
-            OR ${issueComments.authorUserId} <> ${userId}
-          )
-          AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`} OR ${pendingUserRequestCondition(companyId, userId, myLastRequestReadAt)}
-      OR ${withdrawnForUserCondition(companyId, userId, myLastRequestReadAt)})`;
+  const { myLastTouchAt, myLastRequestReadAt } = buildUserTouchWatermarkExprs({
+    userId,
+    lastCommentAt: facts?.lastCommentAt ?? myLastCommentAtExpr(companyId, userId),
+    lastReadAt: facts?.lastReadAt ?? myLastReadAtExpr(companyId, userId),
+  });
+  const unreadActivityCondition = buildUnreadActivityFromWatermarksCondition({
+    companyId,
+    userId,
+    myLastTouchAt,
+    myLastRequestReadAt,
+    lastExternalCommentAt: facts?.lastExternalCommentAt,
+  });
   if (!touchedCondition) return unreadActivityCondition;
   return sql<boolean>`(
       ${touchedCondition}
@@ -3502,23 +3485,6 @@ export function mineParticipationIssueIds(db: Db, companyId: string, userId: str
       .where(pendingUserRequestRowCondition(companyId, userId)),
   ).as("mine_participation_sources");
   return db.selectDistinct({ id: participationSources.id }).from(participationSources).as("mine_participants");
-}
-
-/**
- * A different person withdrew a request on this task that was for this user
- * after they last read it (PAP-749 plan §6, Rule 12): the task shows unread in
- * their Mine list. Reads the receipt on the activity entry; no extra state.
- */
-function withdrawnForUserCondition(companyId: string, userId: string, readAt: SQL) {
-  return sql<boolean>`EXISTS (
-    SELECT 1
-    FROM ${activityLog}
-    WHERE ${activityLog.companyId} = ${companyId}
-      AND (${activityLog.details} ->> 'handledForUserId') = ${userId}
-      AND ${activityLog.details} -> 'receipt' ->> 'outcome' = 'withdrawn'
-      AND ${activityLog.details} -> 'receipt' ->> 'issueId' = ${issues.id}::text
-      AND ${activityLog.createdAt} > ${readAt}
-  )`;
 }
 
 export function inboxVisibleForUserCondition(companyId: string, userId: string) {
@@ -8248,16 +8214,65 @@ function creationVisibilityCondition(companyId: string, filters?: IssueFilters) 
     : boardScopeCondition;
 }
 
-function issueListVisibilityConditions(companyId: string, filters?: IssueFilters): SQL[] {
+function shouldOmitAmbientIdleSlackIssues(
+  filters: IssueFilters | undefined,
+  scopes: readonly string[],
+  statuses = parseStatusFilter(filters?.status),
+  assigneeAgentFilter?: string | null,
+): boolean {
+  if (assigneeAgentFilter === null) return false;
+  if (statuses.length > 0 && !statuses.includes("in_review")) return false;
+  return (
+    !filters?.q?.trim() &&
+    !filters?.issueIds &&
+    filters?.channelIds === undefined &&
+    !scopes.includes("channel") &&
+    !scopes.includes("chat") &&
+    !filters?.parentId &&
+    !filters?.parentIds &&
+    !filters?.descendantOf &&
+    !filters?.touchedByUserId &&
+    !filters?.unreadForUserId &&
+    !filters?.inboxArchivedByUserId &&
+    filters?.inboxArchive?.mode !== "archived"
+  );
+}
+
+function buildIdleSlackScalarPreFilter(
+  filters: IssueFilters | undefined,
+  assigneeAgentFilter: string | null | undefined,
+): SQL | undefined {
+  const parts: SQL[] = [];
+  if (assigneeAgentFilter) parts.push(eq(issues.assigneeAgentId, assigneeAgentFilter));
+  if (filters?.assigneeUserId) parts.push(eq(issues.assigneeUserId, filters.assigneeUserId));
+  if (filters?.projectId) parts.push(eq(issues.projectId, filters.projectId));
+  if (filters?.workspaceId) {
+    parts.push(
+      or(
+        eq(issues.executionWorkspaceId, filters.workspaceId),
+        eq(issues.projectWorkspaceId, filters.workspaceId),
+      )!,
+    );
+  }
+  if (filters?.executionWorkspaceId) {
+    parts.push(eq(issues.executionWorkspaceId, filters.executionWorkspaceId));
+  }
+  if (filters?.originKind) parts.push(eq(issues.originKind, filters.originKind));
+  if (filters?.originId) parts.push(eq(issues.originId, filters.originId));
+  return parts.length > 0 ? and(...parts) : undefined;
+}
+
+function issueListVisibilityConditions(
+  companyId: string,
+  filters?: IssueFilters,
+  options?: { deferAmbientIdleSlackFilter?: boolean },
+): SQL[] {
   const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
   const conditions = [eq(issues.companyId, companyId), visibleIssueCondition()];
   if (scopeCondition) conditions.push(scopeCondition);
   // Explicit child navigation includes waiting chat tasks, just like
   // readable-child counts. Ambient lists still omit idle conversations.
-  if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined
-    && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId
-    && !filters?.parentIds && !filters?.descendantOf && !filters?.touchedByUserId
-    && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId && filters?.inboxArchive?.mode !== "archived") {
+  if (!options?.deferAmbientIdleSlackFilter && shouldOmitAmbientIdleSlackIssues(filters, scopes)) {
     conditions.push(nonIdleSlackIssueCondition());
   }
   if (filters?.afterId) conditions.push(gt(issues.id, filters.afterId));
@@ -10448,6 +10463,21 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
     clearCheckoutRunIfTerminal,
     addStopRelayCommentIfNeeded,
 
+    resolveNativeSearchIdleExternalChatIssueIds: async (
+      companyId: string,
+      filters: { includeChannelScope: boolean; statuses: string[] },
+    ): Promise<readonly string[] | undefined> => {
+      const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
+      const visibilityFilters: IssueFilters = { scope };
+      const { scopes } = surfaceScopeCondition({ ...visibilityFilters, companyId });
+      if (!shouldOmitAmbientIdleSlackIssues(visibilityFilters, scopes, filters.statuses)) {
+        return [];
+      }
+      return typeof (db as { execute?: unknown }).execute === "function"
+        ? await loadIdleExternalChatIssueIds(db, companyId)
+        : undefined;
+    },
+
     listNativeSearchBatch: async (companyId: string, filters: {
       readCondition: SQL<boolean>;
       includeChannelScope: boolean;
@@ -10455,13 +10485,31 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       afterId: string | null;
       query: string;
       limit: number;
+      idleExternalChatIssueIds?: readonly string[];
     }) => {
       const scope = filters.includeChannelScope ? ["board", "agent", "channel"] as const : undefined;
-      const conditions = issueListVisibilityConditions(companyId, {
+      const visibilityFilters: IssueFilters = {
         scope,
         afterId: filters.afterId ?? undefined,
         readCondition: filters.readCondition,
+      };
+      const { scopes } = surfaceScopeCondition({ ...visibilityFilters, companyId });
+      const conditions = issueListVisibilityConditions(companyId, visibilityFilters, {
+        deferAmbientIdleSlackFilter: true,
       });
+      if (shouldOmitAmbientIdleSlackIssues(visibilityFilters, scopes, filters.statuses)) {
+        const resolvedIdleIds =
+          filters.idleExternalChatIssueIds !== undefined
+            ? filters.idleExternalChatIssueIds
+            : typeof (db as { execute?: unknown }).execute === "function"
+              ? await loadIdleExternalChatIssueIds(db, companyId)
+              : undefined;
+        const nonIdleCondition =
+          resolvedIdleIds !== undefined
+            ? scopedNonIdleSlackIssueCondition(resolvedIdleIds)
+            : nonIdleSlackIssueCondition();
+        if (nonIdleCondition) conditions.push(nonIdleCondition);
+      }
       // PostgreSQL's C collation can fold ASCII. Keep non-ASCII rows as
       // candidates so the caller can apply the existing JavaScript case fold.
       const words = searchWords(filters.query).slice(0, 20);
@@ -10559,7 +10607,9 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         );
       }
 
-      const conditions = issueListVisibilityConditions(companyId, filters);
+      const conditions = issueListVisibilityConditions(companyId, filters, {
+        deferAmbientIdleSlackFilter: true,
+      });
       if (filters?.issueIds) {
         if (filters.issueIds.length === 0) return [];
         conditions.push(inArray(issues.id, filters.issueIds));
@@ -10679,12 +10729,11 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           inboxVisibleForUserCondition(companyId, inboxArchivedByUserId),
         );
       }
-      if (unreadForUserId) {
-        conditions.push(
-          unreadForUserCondition(companyId, unreadForUserId, undefined, {
-            alreadyTouched: participationCandidates && participationUserId === unreadForUserId,
-          }),
-        );
+      const participationUnreadOnly = Boolean(
+        participationCandidates && unreadForUserId && participationUserId === unreadForUserId,
+      );
+      if (unreadForUserId && !participationUnreadOnly) {
+        conditions.push(unreadForUserCondition(companyId, unreadForUserId));
       }
       if (filters?.projectId)
         conditions.push(eq(issues.projectId, filters.projectId));
@@ -10789,6 +10838,27 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
           sortDir: filters?.sortDir,
         }),
       ];
+      const { scopes: listScopes } = surfaceScopeCondition({ ...filters, companyId });
+      if (shouldOmitAmbientIdleSlackIssues(filters, listScopes, statuses, assigneeAgentFilter)) {
+        const shouldPreResolveIdleSlack =
+          typeof (db as { execute?: unknown }).execute === "function" &&
+          !participationCandidates &&
+          !agentParticipationCandidates &&
+          !createdFromCandidates &&
+          !hasSearch &&
+          !(filters?.projectId && filters?.sortField === "updated" && filters?.sortDir !== "asc");
+        if (shouldPreResolveIdleSlack) {
+          const issueCondition = buildIdleSlackScalarPreFilter(filters, assigneeAgentFilter);
+          const nonIdleCondition = scopedNonIdleSlackIssueCondition(
+            await timePhase("candidates", () =>
+              loadIdleExternalChatIssueIds(db, companyId, { issueCondition }),
+            ),
+          );
+          if (nonIdleCondition) conditions.push(nonIdleCondition);
+        } else {
+          conditions.push(nonIdleSlackIssueCondition());
+        }
+      }
       const paginate = <Q extends { limit(limit: number): Q; offset(offset: number): Q }>(query: Q) =>
         offset > 0
           ? limit === undefined ? query.offset(offset) : query.limit(limit).offset(offset)
@@ -10812,6 +10882,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         participantAgentId: filters?.participantAgentId,
         createdFromIssueId: filters?.createdFromIssueId,
         touchedByUserId: participationUserId,
+        unreadOnly: participationUnreadOnly,
         inboxArchivedByUserId,
         hasSearch,
         taskSearch,
@@ -11269,9 +11340,17 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       if (creationCondition) conditions.push(creationCondition);
       const { scopes, condition: scopeCondition } = surfaceScopeCondition({ ...filters, companyId });
       if (scopeCondition) conditions.push(scopeCondition);
-      if (!filters?.q?.trim() && !filters?.issueIds && filters?.channelIds === undefined && !scopes.includes("channel") && !scopes.includes("chat") && !filters?.parentId && !filters?.parentIds && !filters?.touchedByUserId && !filters?.unreadForUserId && !filters?.inboxArchivedByUserId) {
-        conditions.push(nonIdleSlackIssueCondition());
-      }
+      const ambientIdleSlackFilter =
+        !filters?.q?.trim() &&
+        !filters?.issueIds &&
+        filters?.channelIds === undefined &&
+        !scopes.includes("channel") &&
+        !scopes.includes("chat") &&
+        !filters?.parentId &&
+        !filters?.parentIds &&
+        !filters?.touchedByUserId &&
+        !filters?.unreadForUserId &&
+        !filters?.inboxArchivedByUserId;
       const displayStatuses = parseStatusFilter(filters?.displayStatus);
       if (displayStatuses.length) conditions.push(inArray(issueDisplayStatusSql(), displayStatuses));
       const statuses = parseStatusFilter(filters?.status);
@@ -11283,6 +11362,20 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
         filters?.assigneeAgentId,
       );
       assertValidAssigneeAgentFilter(assigneeAgentFilter);
+      if (
+        ambientIdleSlackFilter &&
+        assigneeAgentFilter !== null &&
+        (statuses.length === 0 || statuses.includes("in_review"))
+      ) {
+        const issueCondition = buildIdleSlackScalarPreFilter(filters, assigneeAgentFilter);
+        const nonIdleCondition =
+          typeof (db as { execute?: unknown }).execute === "function"
+            ? scopedNonIdleSlackIssueCondition(
+                await loadIdleExternalChatIssueIds(db, companyId, { issueCondition }),
+              )
+            : nonIdleSlackIssueCondition();
+        if (nonIdleCondition) conditions.push(nonIdleCondition);
+      }
       if (assigneeAgentFilter === null) {
         conditions.push(isNull(issues.assigneeAgentId));
       } else if (assigneeAgentFilter) {
@@ -11331,23 +11424,22 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       userId: string,
       status?: string | readonly string[],
     ) => {
-      const conditions = [
+      const conditions: SQL[] = [
         eq(issues.companyId, companyId),
         visibleIssueCondition(),
         nonPluginOperationIssueCondition(),
-        unreadForUserCondition(companyId, userId),
       ];
       const statuses = parseStatusFilter(status);
       if (statuses.length === 1) {
-        conditions.push(eq(issues.status, statuses[0]));
+        conditions.push(eq(issues.status, statuses[0]!));
       } else if (statuses.length > 1) {
         conditions.push(inArray(issues.status, statuses));
       }
-      const [row] = await db
-        .select({ count: sql<number>`count(*)` })
-        .from(issues)
-        .where(and(...conditions));
-      return Number(row?.count ?? 0);
+      return countUnreadParticipationCandidates(db, {
+        companyId,
+        touchedByUserId: userId,
+        baseConditions: conditions,
+      });
     },
 
     markRead: async (
