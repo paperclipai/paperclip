@@ -35,13 +35,15 @@ export function parseTaskSearch(text: string) {
     text: match[1] ?? match[2]!, quoted: match[1] !== undefined,
   }));
   const meaningful = parsed.filter((term) => term.quoted || !FILLER.has(term.text));
+  const phraseTerms = meaningful.length > 0 ? meaningful : parsed;
+  const required = phraseTerms.filter((term) => term.quoted || /[\p{L}\p{N}]/u.test(term.text));
   const uniqueTerms = new Map<string, { text: string; quoted: boolean }>();
-  for (const term of meaningful.length > 0 ? meaningful : parsed) {
+  for (const term of required.length > 0 ? required : phraseTerms) {
     uniqueTerms.set(term.text, { ...term, quoted: term.quoted || uniqueTerms.get(term.text)?.quoted === true });
   }
   const terms = [...uniqueTerms.values()].slice(0, COMPANY_SEARCH_MAX_TOKENS);
   const tokens = terms.map((term) => term.text);
-  const phrase = tokens.join(" ");
+  const phrase = required.length > 0 ? phraseTerms.map((term) => term.text).join(" ") : tokens.join(" ");
   // A copied/typed task identifier is navigation, never a fuzzy number match.
   const identifier = /^([a-z][a-z0-9]*)[- ](\d+)$/i.exec(normalizedQuery) ?? /^([a-z]+)(\d+)$/i.exec(normalizedQuery);
   const identifierQuery = identifier ? `${identifier[1]}-${identifier[2]}` : normalizedQuery;

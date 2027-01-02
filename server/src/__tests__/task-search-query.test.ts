@@ -62,4 +62,14 @@ describe("task search query intent", () => {
     ).sql;
     expect(directScoreSql).toMatch(/issues\.title ILIKE \$\d+ AND issues\.title ~\* \$\d+/);
   });
+
+  it.each([
+    ["alpha - beta - gamma", ["alpha", "beta", "gamma"], "alpha - beta - gamma"],
+    ["Billing - API refusals", ["billing", "api", "refusals"], "billing - api refusals"],
+    ["- -- -", ["-", "--"], "- --"],
+  ] as const)("drops a lone separator from required terms for %s", (query, tokens, phrase) => {
+    const result = parseTaskSearch(query);
+    expect(result.tokens).toEqual(tokens);
+    expect(result.phrase).toBe(phrase);
+  });
 });
