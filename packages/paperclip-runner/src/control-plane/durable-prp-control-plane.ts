@@ -1421,16 +1421,16 @@ function warmTransitionReceipt(
   ) {
     throw new Error("Warm run transition binding is invalid.");
   }
-  const { status: _status, result: _result, ...wire } = command;
   const body = {
     schema: "paperclip.runner.warm-transition.v1" as const,
     oldIdentity: structuredClone(identity),
     newIdentity: structuredClone(boundary.identity),
     commandId: command.commandId,
     controllerSeq: command.controllerSeq,
-    // Rust's closed Command representation serializes these optional fields.
+    // Rust's closed Command representation serializes these optional fields
+    // from the sanitized wire command it received.
     commandFingerprint: controllerDigest({
-      ...wire,
+      ...wireCommand(command),
       deadlineAt: null,
       precondition: null,
     }),
@@ -2597,6 +2597,19 @@ function sanitizeUnpairedSurrogatesJsonValue<T>(value: T): T {
   return JSON.parse(
     json.replace(/(?<!\\)((?:\\\\)*)\\ud[89a-f][0-9a-f]{2}/gi, "$1\\ufffd"),
   ) as T;
+}
+
+function wireCommand(
+  command: DurableRecoveryCoreCommand,
+): Omit<DurableRecoveryCoreCommand, "status" | "result"> {
+  const { status: _status, result: _result, ...wire } = command;
+  // Sanitize unpaired UTF-16 surrogates only on the delivered wire copy so
+  // Rust serde_json on runnerd never rejects a command frame while persisted
+  // command/attachment digests and replay checks remain exact.
+  return {
+    ...wire,
+    payload: sanitizeUnpairedSurrogatesJsonValue(wire.payload),
+  };
 }
 
 function encryptSecureJson(
@@ -6579,14 +6592,7 @@ export class DurablePrpControlPlane {
   #wireCommand(
     command: DurableRecoveryCoreCommand,
   ): Omit<DurableRecoveryCoreCommand, "status" | "result"> {
-    const { status: _status, result: _result, ...wire } = command;
-    // Sanitize unpaired UTF-16 surrogates only on the delivered wire copy so
-    // Rust serde_json on runnerd never rejects a command frame while persisted
-    // command/attachment digests and replay checks remain exact.
-    return {
-      ...wire,
-      payload: sanitizeUnpairedSurrogatesJsonValue(wire.payload),
-    };
+    return wireCommand(command);
   }
 
   #nextPendingCommand(): DurableRecoveryCoreCommand[] {

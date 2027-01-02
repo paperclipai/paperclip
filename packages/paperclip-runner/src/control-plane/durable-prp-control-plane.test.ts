@@ -8374,4 +8374,209 @@ describe("host-tool callback orphaned by a server restart", () => {
       rmSync(restoredRoot, { recursive: true, force: true });
     }
   });
+
+  it("preserves staged attachment digest matching across checkpoint restore and sanitizes run.attach on reconnect", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-staged-"));
+    const restoredRoot = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-staged-restored-"));
+    const target = {
+      ...identity,
+      runId: "00000000-0000-4000-8000-000000000099",
+      turnId: "surrogate-attach-turn",
+      itemId: "surrogate-attach-item",
+    };
+    const template = {
+      provider: {
+        provider: "codex",
+        command: "fixture",
+        instructions: "\udee1staged instructions\ud83d",
+      },
+      authorizedTools: {},
+    };
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    let restored: DurablePrpControlPlane | null = null;
+    try {
+      await core.start();
+      const client = (await authenticate(core, core.issueBootstrapTicket()))!;
+      const leaseToken = client.leaseToken!;
+
+      core.stageRunAttachment(target, template);
+      const attachCmd = core.queueCommand(
+        "run.attach",
+        {
+          ...template,
+          paperclipNextAuthority: {
+            identity: target,
+            connection: { mode: "connect", connectUrl: core.connectUrl },
+          },
+        },
+        "cmd_staged_surrogate_attach",
+        false,
+      );
+
+      const checkpoint = durableRecoveryInternals.captureCheckpoint(
+        core.store.state,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      );
+      expect(checkpoint.records.get(`command:${attachCmd.controllerSeq}`)).toContain("\\udee1staged instructions\\ud83d");
+
+      // Binding check remains strict: mutating the stored command breaks digest matching.
+      const tampered = new Map(checkpoint.records);
+      tampered.set(
+        `command:${attachCmd.controllerSeq}`,
+        checkpoint.records.get(`command:${attachCmd.controllerSeq}`)!.replace("\\udee1", "\\ufffd"),
+      );
+      expect(() => decodeDurablePrpCheckpoint(tampered)).toThrow("native_runner_checkpoint_invalid");
+
+      client.socket.destroy();
+      await core.stop();
+
+      decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(restoredRoot);
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoredRoot, "control-plane"),
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      await restored.start();
+
+      // Persisted staged attachment binding still matches exact original template.
+      expect(inspectStagedRunAttachment(restored.store.state, target)?.runAttachTemplate).toEqual(template);
+      expect(() =>
+        restored!.queueCommand("run.attach", {
+          ...template,
+          provider: { ...template.provider, instructions: "\ufffdstaged instructions\ufffd" },
+          paperclipNextAuthority: {
+            identity: target,
+            connection: { mode: "connect", connectUrl: restored!.connectUrl },
+          },
+        }, "cmd_staged_surrogate_attach", false),
+      ).toThrow("conflicts");
+
+      // Reconnecting delivers a sanitized wire copy without unpaired surrogates.
+      const reconnected = (await authenticate(restored, leaseToken))!;
+      expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const pendingCommands = (reconnected.welcome.payload as {
+        pendingCommands: Array<{ commandId: string; type: string; payload: { provider: { instructions: string } } }>;
+      }).pendingCommands;
+      const wireAttach = pendingCommands.find((cmd) => cmd.commandId === "cmd_staged_surrogate_attach");
+      expect(wireAttach).toBeDefined();
+      expect(wireAttach!.type).toBe("run.attach");
+      expect(wireAttach!.payload.provider.instructions).toBe("\ufffdstaged instructions\ufffd");
+
+      // Completing the warm run.attach must produce a receipt whose
+      // commandFingerprint matches the sanitized wire command Rust received.
+      sendSecure(reconnected, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: "cmd_staged_surrogate_attach",
+          commandType: "run.attach",
+          controllerSeq: attachCmd.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      const ack = await receiveSecure(reconnected);
+      expect(ack?.kind).toBe("command_result_ack");
+      const ackReceipt = (ack?.payload as { warmTransition?: { commandFingerprint: string } })?.warmTransition;
+      expect(ackReceipt).toBeDefined();
+      const expectedFingerprint = createHash("sha256")
+        .update(
+          durableRecoveryInternals.controllerJson({
+            ...wireAttach,
+            deadlineAt: null,
+            precondition: null,
+          }),
+        )
+        .digest("hex");
+      expect(ackReceipt!.commandFingerprint).toBe(expectedFingerprint);
+      reconnected.socket.destroy();
+    } finally {
+      await core.stop();
+      await restored?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(restoredRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("sanitizes replaced unclaimed bootstrap attach templates on reconnect without weakening binding checks", async () => {
+    const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-bootstrap-"));
+    const restoredRoot = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-bootstrap-restored-"));
+    const initialTemplate = {
+      provider: { kind: "codex", command: "fixture", instructions: "initial" },
+      authorizedTools: {},
+    };
+    const replacementTemplate = {
+      provider: { kind: "codex", command: "fixture", instructions: "\udee1replaced bootstrap\ud83d" },
+      authorizedTools: {},
+    };
+    const core = new DurablePrpControlPlane({
+      stateDirectory: root,
+      identity,
+      expectedRunnerVersion,
+      expectedRunnerDigest,
+    });
+    let checkpoint!: DurablePrpCheckpoint;
+    core.setCheckpointPersistence(async (snapshot) => {
+      checkpoint = snapshot;
+    });
+    let restored: DurablePrpControlPlane | null = null;
+    try {
+      core.persistRunAttachTemplate(initialTemplate);
+      core.persistPreparedLaunchConfiguration(identity, "config-1");
+      const prepareCmd = core.queueCommand("run.prepare", initialTemplate, "cmd_bootstrap_prepare", false);
+      core.queueCommand("session.open", { reuse: "same_session" });
+
+      core.replaceUnclaimedBootstrapAttachTemplate(replacementTemplate, {
+        identity,
+        configurationId: "config-2",
+      });
+      await core.flushCheckpoint();
+      expect(core.store.state.runAttachTemplate).toEqual(replacementTemplate);
+      expect(core.store.state.commands[0]?.payload).toEqual(replacementTemplate);
+      expect(inspectUnclaimedBootstrapCheckpoint(checkpoint.records, identity)).toEqual(
+        core.unclaimedBootstrapCheckpoint(),
+      );
+      await core.stop();
+
+      decodeDurablePrpCheckpoint(checkpoint.records).restoreSessionDirectory(restoredRoot);
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoredRoot, "control-plane"),
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      const ticket = restored.issueBootstrapTicket(60_000);
+      expect(() =>
+        restored!.replaceUnclaimedBootstrapAttachTemplate(initialTemplate, {
+          identity,
+          configurationId: "config-3",
+        }),
+      ).toThrow("Durable PRP run attachment template conflicts.");
+
+      await restored.start();
+      const reconnected = (await authenticate(restored, ticket))!;
+      expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const pendingCommands = (reconnected.welcome.payload as {
+        pendingCommands: Array<{ commandId: string; type: string; payload: { provider: { instructions: string } } }>;
+      }).pendingCommands;
+      const wirePrepare = pendingCommands.find((cmd) => cmd.commandId === prepareCmd.commandId);
+      expect(wirePrepare).toBeDefined();
+      expect(wirePrepare!.type).toBe("run.prepare");
+      expect(wirePrepare!.payload.provider.instructions).toBe("\ufffdreplaced bootstrap\ufffd");
+      reconnected.socket.destroy();
+    } finally {
+      await core.stop();
+      await restored?.stop();
+      rmSync(root, { recursive: true, force: true });
+      rmSync(restoredRoot, { recursive: true, force: true });
+    }
+  });
 });
