@@ -253,6 +253,7 @@ export function createPluginRunnerTaskOwner(input: {
   let released = false;
   let submitted = launched;
   let detached = false;
+  let detachGeneration = 0;
   let prpAuthenticated = false;
   let adoptionVerified = false;
   let reattachmentInFlight: Promise<void> | null = null;
@@ -300,26 +301,35 @@ export function createPluginRunnerTaskOwner(input: {
   };
   const sendStopOnce = (): Promise<void> => {
     if (stopSent) return Promise.resolve();
-    stopRequestInFlight ??= (async () => {
+    if (stopRequestInFlight) return stopRequestInFlight;
+    const generation = detachGeneration;
+    const isCancelledByDetach = () => detached || detachGeneration !== generation;
+    let request!: Promise<void>;
+    request = (async () => {
       const deadline = Date.now() + STOP_RETRY_WINDOW_MS;
       for (let attempt = 0; ; attempt++) {
+        if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
         try {
           await call({ kind: "stop" });
+          if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
           stopSent = true;
           return;
         } catch (error) {
-          if (detached) throw new Error("Plugin Runner termination cancelled");
+          if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
           const pluginTaskError = readPluginTaskError(error), backoffMs = pollDelayMs(attempt);
           if (!pluginTaskError || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= MAX_STOP_ATTEMPTS || Date.now() + backoffMs > deadline) {
             throw error;
           }
           await delay(backoffMs);
-          if (detached) throw new Error("Plugin Runner termination cancelled");
+          if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
           if (Date.now() >= deadline) throw error;
         }
       }
-    })().finally(() => { stopRequestInFlight = null; });
-    return stopRequestInFlight;
+    })().finally(() => {
+      if (stopRequestInFlight === request) stopRequestInFlight = null;
+    });
+    stopRequestInFlight = request;
+    return request;
   };
   let removeStartupAbort = () => {};
   const bindStartupAbort = () => {
@@ -495,9 +505,18 @@ export function createPluginRunnerTaskOwner(input: {
   };
   const stopAndConfirm = () => {
     if (stopSent && stoppedState?.executionStopped === true) return Promise.resolve();
-    stopInFlight ??= (async () => {
+    if (stopInFlight) return stopInFlight;
+    const generation = detachGeneration;
+    const isCancelledByDetach = () => detached || detachGeneration !== generation;
+    let inflight!: Promise<void>;
+    inflight = (async () => {
       await sendStopOnce();
-      const { stopped, observedStatus, lastError } = await pollUntilStopped(Date.now() + 15_000);
+      if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
+      const { stopped, observedStatus, lastError } = await pollUntilStopped(
+        Date.now() + 15_000,
+        () => !isCancelledByDetach(),
+      );
+      if (isCancelledByDetach()) throw new Error("Plugin Runner termination cancelled");
       if (stopped) return;
       throw new Error(
         observedStatus
@@ -506,9 +525,10 @@ export function createPluginRunnerTaskOwner(input: {
         lastError !== undefined ? { cause: lastError } : undefined,
       );
     })().finally(() => {
-      stopInFlight = null;
+      if (stopInFlight === inflight) stopInFlight = null;
     });
-    return stopInFlight;
+    stopInFlight = inflight;
+    return inflight;
   };
   const relaunchStopped = (spec: RunnerProcessLaunchSpec, relaunch: NonNullable<typeof input.relaunch>): RunnerProcessHandle => {
     const native = spec.nativeRunner;
@@ -929,7 +949,13 @@ export function createPluginRunnerTaskOwner(input: {
         registrationReleased = true;
         prefetchedEndpoint = null;
         if (generation === registrationGeneration) released = true;
-        if (reason === "detach") { released = true; detached = true; }
+        if (reason === "detach") {
+          released = true;
+          detached = true;
+          detachGeneration += 1;
+          stopRequestInFlight = null;
+          stopInFlight = null;
+        }
         // Closing WSS does not retire the provider process or release its lease.
         if (!outboundHandedOff) {
           if (activeOutbound === outbound) {
@@ -1129,9 +1155,11 @@ export function createPluginRunnerTaskOwner(input: {
   // failed close. Repeat the unsettled checkpoint's task obligations: confirmed
   // stop (sent once), credential handoff, then completion. Never reads state.
   const retireSupersededTask = async () => {
-    if (!submitted || detached) return false;
+    if (!submitted) return false;
+    released = true;
+    stopRequested = true;
+    detached = false;
     if (!completed) {
-      stopRequested = true;
       if (stoppedState?.executionStopped !== true) await stopAndConfirm();
       if (input.accountIdentity && input.onCredentials) {
         const snapshot = await call({ kind: "credentials", accountIdentity: input.accountIdentity });
