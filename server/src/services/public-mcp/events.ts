@@ -5,7 +5,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { and, asc, count, getTableColumns, inArray, eq, gt, gte, isNotNull, isNull, lt, lte, ne, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { companies, activityLog, issueComments, heartbeatRuns, dotMailboxItems, dotAgentBindings, dotRunnerAssignments, mcpEventAdmissions as admissions, mcpEventDeliveries as deliveries, mcpEventSubscriptions as subscriptions, mcpOauthGrants, type Db } from "@paperclipai/db";
-import { dotRunnerBroker, noPendingDotAcceptance } from "../../modules/external-agents/index.js";
+import { dotRunnerBroker, readDotCallbackWork } from "../../modules/external-agents/index.js";
 import { beforePendingChatResetCondition } from "../current-chat-message.js";
 import { ISSUE_STATUSES } from "@paperclipai/shared";
 import { createLocalEncryptedCipher, localEncryptedProvider } from "../../secrets/local-encrypted-provider.js";
@@ -255,28 +255,9 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
   }
 
   async function readOpenDotOffer(query: Pick<Db, "select">, s: Subscription, itemId: number, at: number) {
-    if (!s.bindingId) return undefined;
-    const [offer] = await query.select({ assignmentId: dotRunnerAssignments.id, bindingId: dotMailboxItems.bindingId,
-      acceptBy: dotRunnerAssignments.acceptBy, expiresAt: dotRunnerAssignments.expiresAt,
-      canRemind: noPendingDotAcceptance(query, s.companyId, dotRunnerAssignments.id),
-      bindingGeneration: dotMailboxItems.bindingGeneration, references: dotMailboxItems.references })
-      .from(dotMailboxItems)
-      .innerJoin(dotAgentBindings, and(eq(dotAgentBindings.id, dotMailboxItems.bindingId), eq(dotAgentBindings.companyId, s.companyId),
-        eq(dotAgentBindings.generation, dotMailboxItems.bindingGeneration), eq(dotAgentBindings.grantId, s.grantId), isNull(dotAgentBindings.revokedAt)))
-      .innerJoin(mcpOauthGrants, and(eq(mcpOauthGrants.id, dotAgentBindings.grantId), eq(mcpOauthGrants.companyId, s.companyId),
-        eq(mcpOauthGrants.agentId, dotAgentBindings.agentId), eq(mcpOauthGrants.userId, dotAgentBindings.operatorId),
-        eq(mcpOauthGrants.purpose, "agent"), isNull(mcpOauthGrants.revokedAt)))
-      .innerJoin(dotRunnerAssignments, and(eq(dotRunnerAssignments.id, dotMailboxItems.assignmentId), eq(dotRunnerAssignments.companyId, s.companyId),
-        eq(dotRunnerAssignments.bindingId, dotMailboxItems.bindingId), eq(dotRunnerAssignments.bindingGeneration, dotMailboxItems.bindingGeneration)))
-      .innerJoin(heartbeatRuns, and(eq(heartbeatRuns.id, dotRunnerAssignments.runId), eq(heartbeatRuns.companyId, s.companyId), eq(heartbeatRuns.status, "running")))
-      .where(and(eq(dotMailboxItems.id, itemId), eq(dotMailboxItems.companyId, s.companyId), eq(dotMailboxItems.bindingId, s.bindingId),
-        eq(dotMailboxItems.kind, "assignment"), eq(dotRunnerAssignments.status, "offered"),
-        gt(dotRunnerAssignments.acceptBy, new Date(at)), gt(dotRunnerAssignments.expiresAt, new Date(at))));
+    const offer = await readDotCallbackWork(query, s, itemId, { kind: "assignment", at, now, offeredOnly: true });
     if (!offer) return undefined;
-    const deadline = Math.min(offer.acceptBy.getTime(), offer.expiresAt.getTime(), s.expiresAt.getTime());
-    const checkedAt = Math.max(at, now());
-    if (checkedAt >= deadline) return undefined;
-    const deferUntil = offer.canRemind ? null : new Date(Math.min(checkedAt + dotAcceptanceRecheckMs, deadline));
+    const deferUntil = offer.canRemind ? null : new Date(Math.min(offer.checkedAt + dotAcceptanceRecheckMs, offer.deadline));
     return { ...offer, deferUntil };
   }
 
@@ -512,6 +493,13 @@ export function createPublicMcpEvents(db: Db, oauth: PublicMcpOAuth, api: ApiDis
       // recoverable. Retry without emitting application data, within the same bound.
       if (claim.attempts >= 6) await finish("authority_unavailable");
       else await db.update(deliveries).set({ nextAttemptAt: new Date(now() + Math.min(hour, 1000 * 2 ** claim.attempts)), outcome: "authority_unavailable" }).where(eq(deliveries.id, claim.id));
+      return true;
+    }
+    const workKind = eventData?.kind === "assignment" || eventData?.kind === "follow_up" ? eventData.kind : null;
+    if (s.bindingId && workKind && claim.mailboxItemId !== null && reminderItemId === null
+      && !await readDotCallbackWork(db, s, claim.mailboxItemId, { kind: workKind, at: now(), now })) {
+      await db.update(deliveries).set({ finishedAt: new Date(now()), outcome: "filtered" })
+        .where(and(eq(deliveries.id, claim.id), eq(deliveries.attempts, claim.attempts), isNull(deliveries.finishedAt)));
       return true;
     }
     let status = 0;

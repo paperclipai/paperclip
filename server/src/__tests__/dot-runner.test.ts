@@ -41,7 +41,7 @@ import { drizzle } from "drizzle-orm/postgres-js";
 import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
-import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issueTreeHolds, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
+import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issueTreeHolds, issues, nativeRunResults, nativeRunFinalizations, mcpEventDeliveries, mcpEventSubscriptions, issueThreadInteractions } from "@paperclipai/db";
 import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
@@ -74,7 +74,7 @@ import { continuesAutomatically } from "../services/continuation-cause.js";
 import { assignedWorkSweep } from "../services/recovery/assigned-work-sweep.js";
 import { meterDatabaseStatements, type MeteredStatement } from "./helpers/database-statement-meter.js";
 import { uniqueIssuePrefix } from "./helpers/issue-prefix.js";
-import { boardChat, db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredWork, root, startExternalChatAssignment, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
+import { boardChat, db, externalUrl, fixture, gateway, grokTestClient, holdGrokOperation as holdDotRunnerOperation, offeredNativeReview, offeredWork, root, startExternalChatAssignment, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness } from "./helpers/dot-runner-harness.js";
 
 describe("durable Dot Runner integration", () => {
   useDotRunnerHarness();
@@ -312,9 +312,20 @@ describe("durable Dot Runner integration", () => {
     await expect(f.events.subscribe(f.principal, f.subscription)).rejects.toThrow();
   }, 30000);
 
+  async function activeDotCallbackOffer(f: Awaited<ReturnType<typeof fixture>>) {
+    const work = await offeredWork(f);
+    const [task] = await db.insert(issues).values({
+      companyId: f.company.id, title: "Dot callback task", status: "in_progress", assigneeAgentId: f.agent.id,
+      checkoutRunId: work.run.id, executionRunId: work.run.id,
+    }).returning();
+    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: task!.id,
+      nativeSessionId: work.assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, work.run.id));
+    return work;
+  }
+
   it("delivers a ready Dot offer and a concurrent manual event test without rechecking setup", async () => {
     const f = await fixture();
-    await offeredWork(f);
+    await activeDotCallbackOffer(f);
     const queries: string[] = [];
     const measured = drizzle(db.$client, { schema: db._.fullSchema, logger: { logQuery: sql => queries.push(sql) } }) as typeof db;
     // An operator starts an event test after the follow-up scan, before the
@@ -2240,8 +2251,7 @@ describe("durable Dot Runner integration", () => {
     const extraSubscription = { ...f.subscription, delivery: { ...f.subscription.delivery, url: "https://example.com/dot-secondary-hook" } };
     if (state === "offered") await f.events.subscribe(f.principal, extraSubscription);
     const initialDeliveryCount = state === "offered" ? 2 : 1;
-    const { run, assignment } = await offeredWork(f);
-    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    const { assignment } = await activeDotCallbackOffer(f);
     const notifications = () => f.received.filter(event => event.data?.kind === "assignment");
     const wake = vi.fn();
     const unsubscribeWork = subscribeDatabaseWork(db, DELIVERY_QUEUES.dotEvents, (event, hints) => {
@@ -2290,8 +2300,7 @@ describe("durable Dot Runner integration", () => {
     "checks Dot acceptance before creating and delivering a pickup reminder (%s)", async state => {
       let now = Date.now();
       const f = await fixture({ now: () => now });
-      const { run, assignment } = await offeredWork(f);
-      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+      const { assignment } = await activeDotCallbackOffer(f);
       const acceptance = async (status: "reserved" | "admitted" | "unknown") => {
         await db.insert(dotRunnerOperations).values({
           companyId: f.company.id, assignmentId: assignment.id, requestId: randomUUID(),
@@ -2370,8 +2379,7 @@ describe("durable Dot Runner integration", () => {
   it("drops a queued pickup reminder if the subscription expires during authorization", async () => {
     let now = Date.now();
     const f = await fixture({ now: () => now });
-    const { run } = await offeredWork(f);
-    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, run.id));
+    await activeDotCallbackOffer(f);
     await f.tickDotEvents();
     now += 45_000;
     await f.events.tick(null);
@@ -2395,7 +2403,7 @@ describe("durable Dot Runner integration", () => {
 
   it("delivers deduplicated follow-up references only for the accepted current assignment", async () => {
     const f = await fixture(), { run, assignment } = await offeredWork(f);
-    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Follow-up fixture", assigneeAgentId: f.agent.id }).returning();
+    const [task] = await db.insert(issues).values({ companyId: f.company.id, title: "Follow-up fixture", assigneeAgentId: f.agent.id, executionRunId: run.id }).returning();
     await db.update(heartbeatRuns).set({ nativeIssueId: task!.id, status: "running" }).where(eq(heartbeatRuns.id, run.id));
     await db.update(dotRunnerAssignments).set({ status: "accepted" }).where(eq(dotRunnerAssignments.id, assignment.id));
     const [incoming] = await db.insert(issueComments).values({ companyId: f.company.id, issueId: task!.id, authorUserId: f.userId, body: "Synthetic comment body must not be in webhook data" }).returning();
@@ -3137,38 +3145,6 @@ describe("durable Dot Runner integration", () => {
     await f.events.unsubscribe(principal, f.subscription); await f.events.stop();
   }, 30000);
 
-  async function offeredNativeReview(provider: "grok_bot" | "openai_dot" | "claude_duet") {
-    const f = await fixture({ provider });
-    const companyId = f.company.id;
-    const [worker] = await db.insert(agents).values({ companyId, name: "Original worker", status: "active", adapterType: "paperclip_runner" }).returning();
-    const [issue] = await db.insert(issues).values({ companyId, title: "Review another agent's work", status: "in_review", statusVersion: 3, assigneeAgentId: worker!.id }).returning();
-    const issueId = issue!.id;
-    const [contract] = await db.insert(completionContracts).values({ companyId, issueId, revision: 1, schemaVersion: "paperclip.completion-contract.v1", policyVersion: "fixture",
-      risk: "low", completionAuthority: "agent", incompleteCriteriaPolicy: "block", contractJson: {}, canonicalSha256: randomUUID(), createdByActorType: "user", createdByActorId: f.userId }).returning();
-    const [source] = await db.insert(heartbeatRuns).values({ companyId, agentId: worker!.id, nativeIssueId: issueId, runtimeMode: "native", status: "succeeded",
-      completionContractId: contract!.id, completionContractSha256: contract!.canonicalSha256 }).returning();
-    const [result] = await db.insert(nativeRunResults).values({ companyId, issueId, runId: source!.id, completionContractId: contract!.id,
-      serverFingerprint: randomUUID(), schemaStatus: "accepted", resultJson: {}, canonicalSha256: randomUUID() }).returning();
-    const [assessment] = await db.insert(workAssessments).values({ companyId, issueId, runId: source!.id, contractId: contract!.id, resultId: result!.id,
-      triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress", priorStatusVersion: 2, policyVersion: "fixture", assessmentJson: {}, inputDigest: randomUUID() }).returning();
-    const [decision] = await db.insert(statusDecisions).values({ companyId, issueId, runId: source!.id, assessmentId: assessment!.id, decisionVersion: 1,
-      policyVersion: "fixture", fromStatus: "in_progress", toStatus: "in_review", reasonCode: "explicit_review", decisionJson: { projectedStatusVersion: 3 }, decisionDigest: randomUUID(), applicationState: "applied" }).returning();
-    const [interaction] = await db.insert(issueThreadInteractions).values({ companyId, issueId, kind: "request_confirmation", sourceRunId: source!.id,
-      addresseeAgentId: f.agent.id, createdByAgentId: worker!.id,
-      payload: { version: 1, prompt: "Review the completed work.", target: { type: "custom", key: "native_completion_review", revisionId: decision!.id } } }).returning();
-    const { run, assignment } = await offeredWork(f);
-    const contextSnapshot = { issueId, nativeReviewInteractionId: interaction!.id, nativeReviewDecisionId: decision!.id };
-    if (provider === "claude_duet") {
-      await db.update(heartbeatRuns).set({ issueId }).where(eq(heartbeatRuns.id, run.id));
-      await pickUpDuetRun(db, f.principal, run.id);
-    }
-    await db.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeIssueId: issueId, nativeSessionId: assignment.normalizedSessionId,
-      driverKind: `${provider}_mcp`, contextSnapshot }).where(eq(heartbeatRuns.id, run.id));
-    await db.update(issues).set({ lastStatusDecisionId: decision!.id, executionRunId: run.id, checkoutRunId: source!.id }).where(eq(issues.id, issueId));
-    await db.insert(nativeRunFinalizations).values({ runId: run.id, companyId, issueId, phase: "observed", controllerGeneration: assignment.controllerGeneration, leaseExpiresAt: new Date(Date.now() + 60_000) });
-    return { f, companyId, issueId, worker, interaction, run, assignment, contextSnapshot };
-  }
-
   it("keeps Duet pickup scoped to the admitted reviewer while the worker owns checkout", async () => {
     const { f, companyId, issueId, interaction, run, assignment } = await offeredNativeReview("claude_duet");
     try {
@@ -3750,7 +3726,7 @@ describe("durable Dot Runner integration", () => {
 
   it("verifies reconnects and wakes the same outstanding assignment after exhausted delivery", async () => {
     const f = await fixture();
-    const { assignment } = await offeredWork(f);
+    const { assignment } = await activeDotCallbackOffer(f);
     await f.tickDotEvents();
     const previousEventId = f.received.at(-1)?.eventId;
     const before = await f.broker.mailbox(f.principal);

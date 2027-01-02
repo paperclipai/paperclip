@@ -194,6 +194,10 @@ slots are busy. The worker waits for active deliveries on shutdown and checks
 the durable queue again on startup.
 
 Events contain mailbox references. A successful webhook only records delivery.
+Before sending or retrying a callback for an assignment or follow-up, Paperclip
+checks that the run still owns the visible task and has not stopped. It also
+filters follow-ups already consumed by the current run. Authority revocation
+notices still use the verified connection so Dot can observe a Stop.
 If an assignment still needs acceptance 45 seconds after delivery, Paperclip
 can send one reminder with a fresh mailbox cursor for the same assignment.
 If an acceptance is pending or its outcome is unknown, Paperclip waits and

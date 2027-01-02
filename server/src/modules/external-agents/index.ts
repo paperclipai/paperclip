@@ -33,6 +33,7 @@ export { collectedDuetRuns, duetPickupStatesForRuns, duetPickupWindow, uncollect
 export { canResumeDuetReset, duetResetCommandSql, duetResetMetadata, lockDuetReset, queuedDuetResets } from "./duet-reset.js";
 export { assertDuetQuestion, duetDirectReadySql, withDuetQuestionGuidance } from "./duet.js";
 export { dotDirectReadySql } from "./dot-direct-readiness.js";
+export { readDotCallbackWork } from "./dot-callback-work.js";
 export { assignmentStopFieldsSql, assignmentStopRequested, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
 export { hasAcknowledgedExternalReplyDecline } from "./grok-chat-decline.js";
 
