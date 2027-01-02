@@ -140,11 +140,15 @@ Requires `channels.manage` scope plus channel-creator, company owner/admin, or i
 
 ### Interactions (`ask`, `confirm`, `approve`, `reject`)
 
-- `POST /api/issues/:id/ask` creates a pending `ask_user_questions` interaction. The request body requires `question` and supports `choices?`, `humanOnly?`, and `continuationPolicy?`. Agents cannot set `humanOnly` to `true`. An active claim requires a valid claim token (`409 claim_lost`).
-- `POST /api/issues/:id/confirm` creates a pending `request_confirmation` interaction. The request body requires `prompt` and supports `humanOnly?`, `wakeOnAccept?`, and `continuationPolicy?`. The same claim-token check applies.
+- `POST /api/issues/:id/ask` creates a pending `ask_user_questions` interaction. Send `question` in the request body. Optional fields include `choices`, `humanOnly`, and `continuationPolicy`. Agents cannot set `humanOnly` to `true`.
+- `POST /api/issues/:id/confirm` creates a pending `request_confirmation` interaction. Send `prompt` in the request body. Optional fields include `humanOnly`, `wakeOnAccept`, and `continuationPolicy`.
 - `POST /api/issues/:id/approve` & `POST /api/issues/:id/reject`: Resolves pending confirmations/questions (enforcing `humanOnly` against agent callers), sets `decision: "approved" | "rejected"`, optionally requeues the task to `todo`, and wakes the assigned agent when configured.
 
-For `ask` and `confirm`, set `"continuationPolicy": "requeue_on_resolve"` to request that a blocked task return to `todo` on approval. Both endpoints also accept `none` and `wake_assignee`. The `confirm` endpoint alone accepts `wake_assignee_on_accept`. If you omit `continuationPolicy` on `confirm`, `"wakeOnAccept": true` selects `wake_assignee_on_accept`.
+If the issue has an active claim, include a valid claim token with `ask` or `confirm` to avoid `409 claim_lost`.
+
+To requeue a blocked task on approval, set `"continuationPolicy": "requeue_on_resolve"` on `ask` or `confirm`. Approval returns the task to `todo` only if its dependencies are ready and no other interactions are pending. Both endpoints also accept `none` and `wake_assignee`.
+
+Only `confirm` accepts `wake_assignee_on_accept`. Setting `"wakeOnAccept": true` selects this policy unless you specify `continuationPolicy` explicitly.
 
 ### Schedules & Board Events
 
