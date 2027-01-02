@@ -192,6 +192,8 @@ GET /api/companies/{companyId}/agents/{agentId}/dot-binding
 
 While Dot awaits verification, `binding.setupVerification` tells a signed-in operator how to continue. Only `available` permits offering a verification prompt to the pairing operator. Check the same binding ID, generation and value again before copying, and retry any expired test event first. `operator_required` means a different operator paired this Dot. `reconnect` means the pairing operator needs a new authorization, even if `connected` is true or a test event expired. The field is omitted without a qualifying operator, on a changed binding or during an active assignment. An absent value gives no guidance about ownership. The field grants no task access.
 
+When the event subscription has expired, `binding.subscriptionRenewalOperatorId` identifies the signed-in pairing operator if the connection is authorized and idle. Check the same company, agent, operator, binding ID and generation with a fresh read before exposing renewal instructions. The field is omitted in other states. This response grants no permission to use the event subscription.
+
 ## Disconnect a Dot Agent
 
 ```
@@ -467,6 +469,28 @@ Requires a signed-in board or tenant session for the company owner who connected
 The GET returns `{ selection: null }` when the task is ineligible. Otherwise it returns `taskTitle`, `taskIdentifier` and a `selection` containing the task, run, binding, generation, revision and update timestamps. After explicit confirmation, POST the fields of that selection together with `confirm: true` in one object.
 
 A `submitted` receipt identifies the existing `runId`. Runner must still offer the task and Muse must accept separately. The same confirmed selection can retrieve the receipt while access remains valid. On a conflict or an interrupted response, check the original run before requesting another offer. This action cannot restore detector health or clear a Stop review.
+
+## Review interrupted Muse reads
+
+```
+GET /api/companies/{companyId}/agents/{agentId}/muse-binding
+POST /api/companies/{companyId}/agents/{agentId}/muse-binding/reconcile-reads
+```
+
+Only an active company owner with permission to configure and wake the agent can review interrupted reads. Use a signed-in board or tenant session. Support sessions, API keys and worker credentials cannot confirm a review.
+
+The GET response includes `readReview` only when the stopped worker reported quiescence and an operator separately attested to that same Stop. The assignment must be fenced on a failed, cancelled or timed out run. All remaining operations must be verified pending `read_document` or `read_current_wake_comments` requests. The limit is 32 reads per review.
+
+Check `binding.stop.boundary`, the original run and the counts in `readReview.documentReads` and `readReview.wakeCommentReads`. Cancel unwanted queued work before continuing. Send these four fields together only after explicit confirmation.
+
+| POST field | Value |
+| --- | --- |
+| `boundary` | The complete `binding.stop.boundary` from the GET response |
+| `expectedRevision` | `binding.stop.bindingRevision`, which can belong to an earlier connection |
+| `reviewId` | The opaque `readReview.reviewId` from the same response |
+| `confirm` | `true` |
+
+HTTP 204 means Paperclip logged the decision and closed this hold. Eligible queued work can start. Results remain unknown unless Runner supplies them. Paperclip never resends the reads. HTTP 403 means the session or permissions do not allow the action. On HTTP 409 or an interrupted response, repeat the GET and inspect the current state. Do not retry the POST automatically.
 
 ## List Runs
 

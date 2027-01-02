@@ -3,6 +3,7 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
+import { ProviderStopGuidance, providerStopCause } from "./ProviderStopGuidance";
 import { grokChatWait } from "./task-chat/grok-chat-wait";
 import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
@@ -3701,7 +3702,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           item.optimistic === "pending",
       ));
   const showLiveRunPill = tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup
-    && liveRun?.execution?.cause !== "muse_stopping" && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
+    && !providerStopCause(liveRun?.execution) && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));
@@ -4702,6 +4703,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
+                              {liveRun && <ProviderStopGuidance run={liveRun} agentMap={agentMap} />}
                               {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}

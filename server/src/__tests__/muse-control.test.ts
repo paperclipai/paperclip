@@ -19,7 +19,8 @@ import { agentHarnessVerificationService } from "../services/agent-harness-verif
 import type { PluginWorkerManager } from "../services/plugin-worker-manager.js";
 import { MUSE_PUBLIC_ROUTES, MUSE_CLIENT_VERSION, MUSE_TASK_ACCESS_CLIENT_VERSION, type MuseCredentials } from "@paperclipai/shared";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
-import { registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
+import { createMuseTestQueue, registerMusePickupCases } from "./helpers/muse-foreground-cases.js";
+import { registerQueuedRunDispatchWork } from "../services/heartbeat/dispatch-work.js";
 import { preparationFailureFixture } from "./helpers/recovery-preparation-failure.js";
 import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { captureClientQueries, captureTransactionQueries, explainGenericPlan } from "./helpers/query-plan.js";
@@ -31,6 +32,7 @@ import { inspectMuseConnectionCredential, assertMuseSubjectCredential } from "..
 import { sql } from "drizzle-orm";
 import { museIdentity, museCredentialHash } from "../services/muse-identity.js";
 import * as museIdentityModule from "../services/muse-identity.js";
+import * as settlementModule from "../modules/external-agents/muse-terminal-settlement.js";
 import { museTransportRoutes, museBoardRoutes } from "../routes/muse.js";
 import { projectRoutes } from "../routes/projects.js";
 import { activityRoutes } from "../routes/activity.js";
@@ -46,7 +48,7 @@ import { subscribeCompanyLiveEvents } from "../services/live-events.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { documentService } from "../services/documents.js";
-import { assertNoExternalOverlap, pendingMuseTerminalBindings, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
+import { assertNoExternalOverlap, notifyExternalAgentSettlement, pendingMuseTerminalBindings, withExternalAdmissionGuard } from "../modules/external-agents/index.js";
 import { digestPaperclipSemanticContent, externalOperationDigest, parseNativeExecutionInput, canonicalNativeRuntimeContextDigest, nativeRuntimePromptDigest, NATIVE_RUNTIME_ASSET_SCHEMA, PAPERCLIP_EXECUTION_PROMPT, PAPERCLIP_EXECUTION_PROMPT_REVISION, type ExternalProviderOperation } from "../vendor/paperclip-runner/index.js";
 import { actorMiddleware } from "../middleware/auth.js";
 import { createLocalAgentJwt } from "../agent-auth-jwt.js";
@@ -93,6 +95,163 @@ describe("personal Muse control plane",()=>{
     return {...f,binding,ticket,oauth,client,verifier,input,authorizationUrl,tokenInput,tokens,subject};
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
+
+  it.each(["10", "11"] as const)("returns the first queued offer on the returning v%s detector request", async clientVersion => {
+    const f = await oauthFixture(true);
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
+    await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
+    await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 686_000) }).where(eq(bindings.id, bindingId));
+    const [issue] = await db.insert(issues).values({ companyId, assigneeAgentId: agentId, responsibleUserId: f.operatorId,
+      createdByUserId: f.operatorId, title: "Returning detector", status: "todo" }).returning();
+    const issueId = issue.id;
+    const { queue, execute } = createMuseTestQueue(db);
+    const queued = await queue.enqueueWakeup(agentId, { source: "assignment", triggerDetail: "system", reason: "issue_assigned",
+      contextSnapshot: { issueId }, payload: { issueId }, requestedByActorType: "user", requestedByActorId: f.operatorId });
+    expect(queued).toMatchObject({ status: "queued", startedAt: null });
+    const errors: unknown[] = [];
+    const sourceEventId = randomUUID();
+    execute.mockImplementation(async runId => {
+      const nativeSessionId = randomUUID();
+      await db.update(heartbeatRuns).set({ runtimeMode: "native", driverKind: "muse_external", nativeIssueId: issueId,
+        nativeSessionId, nativePhase: "turn_running" }).where(eq(heartbeatRuns.id, runId));
+      await db.update(issues).set({ status: "in_progress", checkoutRunId: runId, executionRunId: runId }).where(eq(issues.id, issueId));
+      await db.insert(nativeRunFinalizations).values({ companyId, runId, issueId, phase: "running", controllerGeneration: 1,
+        leaseExpiresAt: new Date(Date.now() + 600_000) });
+      const binding = await f.broker.snapshot(companyId, agentId, bindingId);
+      const port = f.broker.port({ binding: { companyId, agentId, issueId, runId }, provider: { binding } });
+      await port.dispatch({ sourceEventId, payload: { kind: "assignment", tools: [], acceptByUnixMs: Date.now() + 600_000,
+        expiresAtUnixMs: Date.now() + 3_600_000, binding: { ...binding, runId, normalizedSessionId: nativeSessionId,
+          turnId: randomUUID(), assignmentRevision: 1 } } });
+    });
+    const coordinator = createDeliveryWorkCoordinator({ owner: db, canRun: () => true, onError: e => errors.push(e) });
+    const worker = registerQueuedRunDispatchWork(coordinator, {
+      schedulingSuppressed: async () => false, resumeQueuedRunsAfterDrain: () => queue.resumeQueuedRunsAfterDrain({ companyId }),
+    }, () => true);
+    try {
+      await worker.ready;
+      await vi.waitFor(() => expect(worker.reconciliationSnapshot().reconciled).toBe(true));
+      expect(execute).not.toHaveBeenCalled();
+      const poll = () => request(transport()).get("/api/muse/v1/signal").set("X-Paperclip-Muse-Binding", bindingId).expect(200);
+      const first = await poll();
+      expect(first.body).toEqual({ version: 1, signal: { reference: "sha256:" + createHash("sha256")
+        .update(`${bindingId}:${f.binding.generation}:${sourceEventId}:1`).digest("hex") } });
+      expect(await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId, bindingId)))
+        .toMatchObject([{ contacts: 1 }]);
+      expect((await poll()).body).toEqual(first.body);
+      expect(await db.select().from(assignments).where(eq(assignments.agentId, agentId)))
+        .toMatchObject([{ runId: queued!.id, status: "offered", claimedAt: null, nativeAcceptedAt: null }]);
+      expect(execute).toHaveBeenCalledTimes(1);
+      expect(errors).toEqual([]);
+    } finally {
+      await worker.stop();
+      await coordinator.stop();
+      await Promise.allSettled(execute.mock.results.map(result => result.value));
+    }
+  });
+
+  it.each(["correction", "presented", "held", "Stop", "stopping", "unresolved", "expired", "paused", "revoked", "delayed",
+    "lost checkout", "hidden task", "concurrent", "other run stopped", "binding revoked", "nonboolean flag", "rolled back"])(
+    "rechecks a returning detector after dispatch commits (%s)", async change => {
+      const f = await oauthFixture(true);
+      const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
+      const scope = { companyId, bindingId, bindingGeneration: f.binding.generation };
+      await db.update(bindings).set({ clientVersion: "11", receiverContactAt: new Date(Date.now() - 341_000) })
+        .where(eq(bindings.id, bindingId));
+      if (change === "other run stopped") await db.insert(heartbeatRuns).values({
+        companyId, agentId, status: "queued", resultJson: { operatorInterrupted: true } });
+      const [run] = await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+        resultJson: change === "nonboolean flag" ? { operatorInterrupted: "false" } : null }).returning();
+      let dispatched!: () => void;
+      const committed = new Promise<void>(resolve => { dispatched = resolve; });
+      const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.queuedRunDispatch, (event, hints) => {
+        if (event === "settled" && hints?.has(JSON.stringify({ companyId }))) dispatched();
+      });
+      const subscribe = settlementModule.observeMuseBindingSettlement;
+      const release = vi.fn();
+      const waiting = vi.fn();
+      const observe = vi.spyOn(settlementModule, "observeMuseBindingSettlement").mockImplementation((...args) => {
+        const listener = subscribe(...args);
+        return {
+          wait(ms) { waiting(); return listener.wait(ms); },
+          unsubscribe() { listener.unsubscribe(); release(); },
+        };
+      });
+      try {
+        const poll = museReceiver(db).signal(bindingId, oauthResource);
+        await Promise.race([committed, poll.then(() => { throw new Error("Receiver returned before queue notification"); })]);
+        if (change === "concurrent") {
+          expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
+          expect(release).not.toHaveBeenCalled();
+        }
+        if (change === "rolled back") {
+          for (let rollbacks = 1; rollbacks <= 2; rollbacks++) {
+            await expect(db.transaction(async tx => {
+              await notifyExternalAgentSettlement(tx, { companyId, bindingId });
+              throw new Error("No committed offer");
+            })).rejects.toThrow("No committed offer");
+            await vi.waitFor(() => expect(waiting).toHaveBeenCalledTimes(rollbacks + 1));
+          }
+        }
+        const runId = run.id, nativeSessionId = randomUUID();
+        const [issue] = await db.insert(issues).values({ companyId, title: "Returning", assigneeAgentId: agentId,
+          status: "in_progress", executionRunId: change === "lost checkout" ? null : runId,
+          hiddenAt: change === "hidden task" ? new Date() : null }).returning();
+        const event = randomUUID();
+        if (change === "correction") await db.transaction(tx => notifyExternalAgentSettlement(tx, { companyId, bindingId: randomUUID() }));
+        if (change === "delayed") expect(await poll).toEqual({ version: 1, signal: null });
+        await db.transaction(async tx => {
+          await tx.select({ id: bindings.id }).from(bindings).where(eq(bindings.id, bindingId)).for("update", { noWait: true });
+          await notifyExternalAgentSettlement(tx, { companyId, bindingId });
+          await tx.update(heartbeatRuns).set({ status: "running", runtimeMode: "native", nativeSessionId, nativeIssueId: issue.id,
+            nativePhase: change === "stopping" ? "turn_stopping" : "turn_running",
+            resultJson: change === "Stop" ? { operatorInterrupted: true } : null }).where(eq(heartbeatRuns.id, runId));
+          const expiresAt = new Date(Date.now() + 600_000);
+          await tx.insert(nativeRunFinalizations).values({ companyId, runId, issueId: issue.id,
+            phase: "running", controllerGeneration: 1, leaseExpiresAt: expiresAt });
+          const [offer] = await tx.insert(assignments).values({ ...scope, runId, agentId, normalizedSessionId: nativeSessionId,
+            turnId: randomUUID(), controllerGeneration: 1, catalogDigest: "fixture", status: "offered", projection: {},
+            acceptBy: change === "expired" ? new Date() : expiresAt, expiresAt }).returning();
+          const assignmentId = offer.id;
+          await tx.insert(mailbox).values({ ...scope, assignmentId, kind: "assignment", sourceEventId: randomUUID(),
+            references: { assignmentId, runId, revision: offer.revision, offerPresented: change === "presented", offerHeld: change === "held" } });
+          await tx.insert(mailbox).values({ ...scope, assignmentId, kind: "follow_up", sourceEventId: event,
+            references: { assignmentId, commentId: randomUUID() } });
+          if (change === "unresolved") await tx.insert(externalAgentHolds).values({
+            ...scope, runId, agentId, assignmentId, provider: "muse", workerUnknown: false, nativeEffectsUnknown: true });
+          if (change === "paused") await tx.update(agents).set({ status: "paused" }).where(eq(agents.id, agentId));
+          if (change === "binding revoked") await tx.update(bindings).set({ revokedAt: new Date() }).where(eq(bindings.id, bindingId));
+          if (change === "revoked") await tx.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, f.binding.grantId!));
+        });
+        const expected = { version: 1, signal: { reference: "sha256:" + createHash("sha256")
+          .update(`${bindingId}:${scope.bindingGeneration}:${event}:1`).digest("hex") } };
+        const signaled = ["correction", "concurrent", "other run stopped", "nonboolean flag", "rolled back"].includes(change);
+        if (change === "revoked" || change === "binding revoked") await expect(poll).rejects.toMatchObject({ status: 410 });
+        else if (signaled) expect(await poll).toEqual(expected);
+        else expect(await poll).toEqual({ version: 1, signal: null });
+        expect(observe).toHaveBeenCalledTimes(1);
+        expect(release).toHaveBeenCalledTimes(1);
+        if (change === "delayed" || signaled) expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual(expected);
+        const items = await db.select().from(mailbox).where(eq(mailbox.bindingId, bindingId)).orderBy(mailbox.id);
+        expect(items.map(i => i.signalAttempt)).toEqual([0, signaled || change === "delayed" ? 1 : 0]);
+      } finally { observe.mockRestore(); unsubscribe(); }
+    });
+
+  it.each(["idle", "review", "stopped"])("skips a second authority read on detector return (%s)", async state => {
+    const f = await oauthFixture(true);
+    const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
+    await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 341_000) }).where(eq(bindings.id, bindingId));
+    if (state !== "idle") await db.insert(heartbeatRuns).values({ companyId, agentId, status: "queued",
+      resultJson: state === "stopped" ? { operatorInterrupted: true } : null });
+    if (state === "review") await db.insert(externalAgentHolds).values({ companyId, agentId, provider: "muse",
+      bindingId: randomUUID(), bindingGeneration: 1, assignmentId: randomUUID(), runId: randomUUID(), workerUnknown: true });
+    const check = vi.spyOn(museIdentityModule, "inspectMuseConnectionCredential");
+    try {
+      expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
+      expect(check).toHaveBeenCalledTimes(1);
+    } finally { check.mockRestore(); }
+  });
+
   it.each(["recover", "refresh during backoff", "exhaust", "stop preparing", "user Stop preparing", "stale Stop", "stop scheduled", "discard",
     "grant revoked", "expired credential", "repaired before claim"] as const)("bounded Muse chat retry after a sandbox worker refusal (%s)", async action => {
     const { company, agent, operatorId, binding, oauth, client, tokens } = await oauthFixture(true);
@@ -5031,6 +5190,244 @@ describe("personal Muse control plane",()=>{
       await db.transaction(tx=>withExternalAdmissionGuard(tx,f.company.id,f.agent.id,()=>assertNoExternalOverlap(tx,f.company.id,f.agent.id)));
     }finally{await f.detach();}
   });
+
+  async function stoppedWithPendingTool(name: string) {
+    const f = await active();
+    const assignmentId = f.assignment.id, requestId = randomUUID();
+    const args = name === "read_current_wake_comments" ? {} : { key: "plan" };
+    await f.broker.act(f.subject, { version: 1, command: "accept", assignmentId, requestId: randomUUID() });
+    await f.detach();
+    const sent: ExternalProviderOperation[] = [];
+    const detach = await f.port.attach(async op => { sent.push(op); }, undefined, true);
+    try {
+      const response = await f.broker.act(f.subject, { version: 1, command: "tool", assignmentId, requestId, name, arguments: args });
+      expect(response.status).toBe("pending");
+      expect(sent.map(op => op.requestId)).toEqual([requestId]);
+    } finally { await detach(); }
+    await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+    const stop = (await f.broker.bindingForAgent(f.company.id, f.agent.id))!.stop;
+    const boundary = stop.boundary!;
+    const cleanup = await f.identity.authenticate(f.credentials.cleanupToken, "cleanup");
+    await f.broker.cleanup(cleanup, { command: "worker.quiescent", boundary, requestId: randomUUID() });
+    await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, f.runId));
+    await f.broker.attestStop(f.company.id, f.agent.id, f.operatorId, {
+      boundary, expectedRevision: stop.bindingRevision!, workerStopped: true,
+    });
+    await f.broker.reconcileTerminalAssignments(f.company.id, f.agent.id, f.binding.id);
+    const admit = () => db.transaction(tx => withExternalAdmissionGuard(tx, f.company.id, f.agent.id,
+      () => assertNoExternalOverlap(tx, f.company.id, f.agent.id)));
+    await ensureHumanRoleDefaultGrants(db, { companyId: f.company.id, principalId: f.operatorId,
+      membershipRole: "owner", grantedByUserId: f.operatorId });
+    const app = express();
+    app.use(express.json());
+    app.use(async (req, _res, next) => {
+      const access = await boardAuthService(db).resolveBoardAccess(f.operatorId);
+      Object.assign(req, { actor: { type: "board", source: req.get("X-Test-Source") ?? "session",
+        userId: f.operatorId, memberships: access.memberships, companyIds: access.companyIds } });
+      next();
+    });
+    app.use(museBoardRoutes(db, oauthOrigin));
+    app.use(errorHandler);
+    const path = `/companies/${f.company.id}/agents/${f.agent.id}/muse-binding`;
+    const inspect = async (source = "session") => (await request(app).get(path).set("X-Test-Source", source).expect(200)).body;
+    const post = (source = "session") => request(app).post(path + "/reconcile-reads").set("X-Test-Source", source);
+    const hold = async () => (await db.select().from(externalAgentHolds).where(eq(externalAgentHolds.assignmentId, assignmentId)))[0]!;
+    const operation = async () => (await db.select().from(operations).where(eq(operations.requestId, requestId)))[0]!;
+    return { ...f, requestId, assignmentId, boundary, sent, admit, inspect, post, hold, operation };
+  }
+  it.each(["read_document", "read_current_wake_comments", "write_document"])("checks the attested Muse fence after a pending %s", async name => {
+    const f = await stoppedWithPendingTool(name);
+    await expect(f.admit()).rejects.toMatchObject({ details: { code: "external_agent_overlap" } });
+    const before = await f.hold(), op = await f.operation();
+    const { binding, readReview } = await f.inspect();
+    expect(binding.stop).toMatchObject({ status: "operator_attested", nativeEffectsUnknown: true, boundary: f.boundary });
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision,
+      reviewId: readReview?.reviewId ?? "sha256:" + "0".repeat(64), confirm: true };
+    if (name === "write_document") {
+      expect(readReview).toBeUndefined();
+      await f.post().send(input).expect(409);
+      expect(await f.hold()).toEqual(before);
+      expect(await f.operation()).toEqual(op);
+      return;
+    }
+    expect(readReview).toMatchObject({ documentReads: name === "read_document" ? 1 : 0,
+      wakeCommentReads: name === "read_current_wake_comments" ? 1 : 0 });
+    await f.post("board_key").send(input).expect(403);
+    await f.post().send({ ...input, expectedRevision: input.expectedRevision + 1 }).expect(409);
+    await f.post().send({ ...input, boundary: { ...input.boundary, stopNonce: randomUUID() } }).expect(409);
+    await f.post().send({ ...input, confirm: false }).expect(400);
+    expect(await f.hold()).toEqual(before);
+    const responses = await Promise.all([f.post().send(input), f.post().send(input)]);
+    expect(responses.map(r => r.status).sort()).toEqual([204, 409]);
+    await expect(f.admit()).resolves.toBeUndefined();
+    const after = await f.hold();
+    expect(after).toEqual({ ...before, nativeEffectsUnknown: false, releasedAt: expect.any(Date), updatedAt: expect.any(Date) });
+    expect(await f.operation()).toEqual({ ...op, status: "retired_read", updatedAt: expect.any(Date) });
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(audit).toMatchObject([{ actorId: f.operatorId, details: { operationId: op.id, requestId: f.requestId,
+      holdId: after.id, tool: name, priorStatus: "pending", status: "retired_read", externalStopConfirmed: false } }]);
+    expect(await f.inspect()).toMatchObject({ binding: { stop: { status: "none" }, uncertainOperations: 0 } });
+    await f.port.dispatch({ sourceEventId: randomUUID(), payload: { kind: "authority_revoked", binding: f.ref } });
+    expect(await f.hold()).toEqual(after);
+    const late = { sourceEventId: randomUUID(), payload: { binding: f.ref, requestId: f.requestId, outcome: { status: "completed", result: {} } } };
+    const items = () => db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignmentId)).orderBy(mailbox.id);
+    const saved = await items();
+    await f.port.settle(late);
+    await f.port.settle(late);
+    expect(await f.operation()).toMatchObject({ status: "settled", outcome: late.payload.outcome, sourceEventId: late.sourceEventId });
+    expect(await items()).toEqual(saved);
+    expect(await f.hold()).toEqual(after);
+    expect((await db.select().from(assignments).where(eq(assignments.id, f.assignmentId)))[0].status).toBe("fenced");
+    await expect(f.admit()).resolves.toBeUndefined();
+    expect(f.sent).toHaveLength(1);
+  }, 10_000);
+
+  it("rechecks both Stop proofs, terminal state, owner and exact pending read before releasing a hold", async () => {
+    const f = await stoppedWithPendingTool("read_document");
+    const { binding, readReview } = await f.inspect("cloud_tenant");
+    const op = await f.operation(), hold = await f.hold();
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const stale = async () => {
+      expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+      await f.post("cloud_tenant").send(input).expect(409);
+    };
+    const operator = { companyId: f.company.id, agentId: f.agent.id, operatorId: f.operatorId, source: "cloud_tenant" } as const;
+    expect(await f.broker.stoppedReads.preview(operator, { ...binding, revision: binding.revision - 1 })).toBeUndefined();
+    expect(await f.broker.stoppedReads.preview({ ...operator, companyId: randomUUID() }, binding)).toBeUndefined();
+    await f.post().send(input).expect(409);
+    const owner = and(eq(companyMemberships.companyId, f.company.id), eq(companyMemberships.principalId, f.operatorId));
+    await db.update(companyMemberships).set({ membershipRole: "viewer" }).where(owner);
+    await f.post("cloud_tenant").send(input).expect(403);
+    await db.update(companyMemberships).set({ membershipRole: "admin" }).where(owner);
+    expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+    await f.post("cloud_tenant").send(input).expect(403);
+    await db.update(companyMemberships).set({ membershipRole: "owner" }).where(owner);
+    for (const change of [{ workerReportedAt: null }, { operatorAttestedAt: null }, { workerUnknown: true }]) {
+      await db.update(externalAgentHolds).set(change).where(eq(externalAgentHolds.id, hold.id));
+      await stale();
+      await db.update(externalAgentHolds).set({ workerReportedAt: hold.workerReportedAt,
+        operatorAttestedAt: hold.operatorAttestedAt, workerUnknown: hold.workerUnknown }).where(eq(externalAgentHolds.id, hold.id));
+    }
+    await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, f.runId));
+    await stale();
+    await db.update(heartbeatRuns).set({ status: "cancelled", nativeSessionId: randomUUID() }).where(eq(heartbeatRuns.id, f.runId));
+    await stale();
+    await db.update(heartbeatRuns).set({ nativeSessionId: f.assignment.normalizedSessionId }).where(eq(heartbeatRuns.id, f.runId));
+    await db.update(assignments).set({ status: "accepted" }).where(eq(assignments.id, f.assignmentId));
+    await stale();
+    await db.update(assignments).set({ status: "fenced" }).where(eq(assignments.id, f.assignmentId));
+    const changes: Partial<typeof op>[] = [
+      { status: "unknown" }, { status: "reserved" }, { status: "dispatched" }, { outcome: { status: "completed" } },
+      { sourceEventId: randomUUID() }, { continuationReceiptId: randomUUID() },
+      { command: { ...op.command, action: "accept" } }, { command: { ...op.command, runId: randomUUID() } },
+      { command: { ...op.command, input: { name: "read_document", arguments: { key: "changed" } } } },
+    ];
+    for (const change of changes) {
+      await db.update(operations).set(change).where(eq(operations.id, op.id));
+      await stale();
+      await db.update(operations).set({ status: op.status, command: op.command, sourceEventId: null, outcome: null,
+        continuationReceiptId: null }).where(eq(operations.id, op.id));
+    }
+    expect(await f.hold()).toEqual(hold);
+    expect((await f.inspect("cloud_tenant")).readReview).toEqual(readReview);
+    const result = { status: "completed", result: { found: true } };
+    await f.port.settle({ sourceEventId: randomUUID(), payload: { binding: f.ref, requestId: f.requestId, outcome: result } });
+    await f.post("cloud_tenant").send(input).expect(409);
+    expect(await f.operation()).toMatchObject({ status: "settled", outcome: result });
+    expect((await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled"))))).toHaveLength(0);
+  }, 15_000);
+
+  it("blocks a mixed write and requires a new review when the set of pending reads changes", async () => {
+    const f = await stoppedWithPendingTool("read_document");
+    const { binding, readReview } = await f.inspect("cloud_tenant");
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const op = await f.operation(), hold = await f.hold(), requestId = randomUUID();
+    const command = (name: string) => {
+      const input = { name, arguments: { key: "another" } };
+      const digest = externalOperationDigest("tool", input);
+      return { digest, command: { ...op.command, requestId, digest, input } };
+    };
+    const id = randomUUID();
+    await db.insert(operations).values({ ...op, id, requestId, ...command("write_document"),
+      createdAt: new Date(op.createdAt.getTime() - 1) });
+    expect((await f.inspect("cloud_tenant")).readReview).toBeUndefined();
+    await f.post("cloud_tenant").send(input).expect(409);
+    expect(await f.hold()).toEqual(hold);
+    expect(await f.operation()).toEqual(op);
+    await expect(f.admit()).rejects.toMatchObject({ details: { code: "external_agent_overlap" } });
+    await db.update(operations).set(command("read_document")).where(eq(operations.id, id));
+    const changed = (await f.inspect("cloud_tenant")).readReview;
+    expect(changed).toMatchObject({ documentReads: 2, wakeCommentReads: 0 });
+    await f.post("cloud_tenant").send(input).expect(409);
+    await f.post("cloud_tenant").send({ ...input, reviewId: changed.reviewId }).expect(204);
+    const retired = await db.select().from(operations).where(and(eq(operations.assignmentId, f.assignmentId),
+      eq(operations.status, "retired_read")));
+    expect(retired.map(row => row.id).sort()).toEqual([op.id, id].sort());
+    const audit = await db.select().from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(audit.map(row => row.details?.operationId).sort()).toEqual([op.id, id].sort());
+    await expect(f.admit()).resolves.toBeUndefined();
+  }, 10_000);
+
+  it.each([32, 33])("checks the whole interrupted read set at the limit with %i requests", async count => {
+    const f = await stoppedWithPendingTool("read_document");
+    const op = await f.operation();
+    const read = () => {
+      const requestId = randomUUID();
+      return { ...op, id: randomUUID(), requestId, command: { ...op.command, requestId },
+        createdAt: new Date(op.createdAt.getTime() - 1) };
+    };
+    await db.insert(operations).values(Array.from({ length: 31 }, read));
+    const { binding, readReview } = await f.inspect();
+    expect(readReview).toMatchObject({ documentReads: 32, wakeCommentReads: 0 });
+    const input = { boundary: f.boundary, expectedRevision: binding.stop.bindingRevision, reviewId: readReview.reviewId, confirm: true };
+    const rows = () => db.select().from(operations).where(eq(operations.assignmentId, f.assignmentId)).orderBy(operations.id);
+    if (count === 33) {
+      await db.insert(operations).values(read());
+      const before = await rows(), hold = await f.hold();
+      expect((await f.inspect()).readReview).toBeUndefined();
+      await f.post().send(input).expect(409);
+      expect(await rows()).toEqual(before);
+      expect(await f.hold()).toEqual(hold);
+      expect((await f.inspect()).binding.revision).toEqual(binding.revision);
+    } else {
+      await f.post().send(input).expect(204);
+      expect((await rows()).filter(row => row.status === "retired_read" && row.outcome === null)).toHaveLength(count);
+      await expect(f.admit()).resolves.toBeUndefined();
+    }
+    const log = await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "muse.operation_reconciled")));
+    expect(log).toHaveLength(count === 32 ? 32 : 0);
+  }, 10_000);
+
+  it("binds interrupted read confirmation to the displayed connection and preserves a revoked predecessor", async () => {
+    const f = await stoppedWithPendingTool("read_document");
+    const { binding, readReview } = await f.inspect();
+    const replacement = await f.broker.createPairing({ companyId: f.company.id, agentId: f.agent.id, operatorId: f.operatorId,
+      replaceBindingId: binding.id, expectedRevision: binding.revision });
+    const current = await f.inspect();
+    expect(current.binding.id).toBe(replacement.bindingId);
+    expect(current.binding.stop.boundary).toEqual(f.boundary);
+    const input = { boundary: f.boundary, expectedRevision: current.binding.stop.bindingRevision, confirm: true };
+    await f.post().send({ ...input, reviewId: readReview.reviewId }).expect(409);
+    await db.update(bindings).set({ revision: current.binding.revision + 1 }).where(eq(bindings.id, replacement.bindingId));
+    await f.post().send({ ...input, reviewId: current.readReview.reviewId }).expect(409);
+    const refreshed = await f.inspect();
+    const saved = await f.hold();
+    const latest = () => db.select().from(bindings).where(eq(bindings.id, replacement.bindingId));
+    const before = await latest();
+    await f.post().send({ ...input, reviewId: refreshed.readReview.reviewId }).expect(204);
+    expect(await latest()).toEqual(before);
+    expect(await f.hold()).toMatchObject({ workerReportedAt: saved.workerReportedAt,
+      operatorAttestedAt: saved.operatorAttestedAt, releasedAt: expect.any(Date) });
+    expect((await f.inspect()).binding).toMatchObject({ id: replacement.bindingId, uncertainOperations: 0,
+      cleanup: { workerQuiescenceReported: false },
+      stop: { status: "none", nativeEffectsUnknown: false, boundary: null, bindingRevision: null } });
+    const [original] = await db.select().from(bindings).where(eq(bindings.id, binding.id));
+    expect(original).toMatchObject({ status: "revoked", revokedAt: expect.any(Date) });
+  }, 10_000);
 
   it("preserves reported worker stop and independent native uncertainty on Runner replay",async()=>{
     const f=await active();try {

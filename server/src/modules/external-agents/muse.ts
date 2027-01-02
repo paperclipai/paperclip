@@ -1,7 +1,8 @@
 import { budgetServiceInTransaction } from "../../services/budgets.js";
+import { museReadReconciliation } from "./muse-read-reconciliation.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
-import { museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { hasUnreadMuseOffer, museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, publishMuseOfferChange, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult, releaseSettledMuseWorker } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
@@ -159,7 +160,8 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   const identity=museIdentity(db);
   const connectionResource=()=>{try{return musePublicOrigin(publicOrigin)+MUSE_RESOURCE_PATH;}catch{return "";}};
   async function heartbeat() { const configured=heartbeatContexts.get(db); if(configured)return configured; return (await import("../../services/heartbeat.js")).heartbeatService(db); }
-  function agentActor(s:AgentConnectionSubject,runId?:string,responsibleUserId?:string|null):AuthorizationActor {return {type:"agent",agentId:s.agentId,companyId:s.companyId,runId,authorizingUserId:s.authorizingUserId,onBehalfOfUserId:responsibleUserId};}
+  type TaskReader = Pick<AgentConnectionSubject, "companyId" | "agentId" | "authorizingUserId">;
+  function agentActor(s:TaskReader,runId?:string,responsibleUserId?:string|null):AuthorizationActor {return {type:"agent",agentId:s.agentId,companyId:s.companyId,runId,authorizingUserId:s.authorizingUserId,onBehalfOfUserId:responsibleUserId};}
   async function subjectContext(s:AgentConnectionSubject,ready=true,paused=false,stopControl=false) {
     const b=await assertMuseSubjectCredential(db,s,s.credentialSource==="oauth"?connectionResource():undefined);
     if(!await identity.enabled()) {
@@ -179,7 +181,7 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
       parentIssueId: issue.parentId, assigneeAgentId: issue.assigneeAgentId, assigneeUserId: issue.assigneeUserId,
       status: issue.status, originKind: issue.originKind, originId: issue.originId };
   }
-  async function assertIssue(s:AgentConnectionSubject,issueId:string,runResponsibleUserId?:string|null,database:Db|ExternalAdmissionTransaction=db,runId?:string) {
+  async function assertIssue(s:TaskReader,issueId:string,runResponsibleUserId?:string|null,database:Db|ExternalAdmissionTransaction=db,runId?:string) {
     const actor=agentActor(s,runId,runResponsibleUserId);
     const conditions=[eq(issues.companyId,s.companyId),eq(issues.id,issueId),await issueReadSqlCondition(database,actor),isNull(issues.hiddenAt),isNull(issues.harnessKind)];
     const [issue]=await database.select().from(issues).where(and(...conditions));
@@ -225,9 +227,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
   const { projection: taskProjection, ...assignmentState } = getTableColumns(assignments);
   async function authorizeAssignment(s:AgentConnectionSubject,id:string,access:"projection"|"operation"|"receipt"="operation") {
     const b=await subjectBinding(s);
+    return checkAssignment(db, b, s, id, access);
+  }
+  async function checkAssignment(database: Db | ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, s: TaskReader,
+    id: string, access: "projection" | "operation" | "receipt") {
     // Read ownership in one snapshot. Omit the task/tool catalog on the two
     // authority checks for each command and on subsequent receipt queries.
-    const [current] = await db.select({
+    const [current] = await database.select({
       a: assignmentState,
       ...(access === "receipt" ? {} : { stopFields: assignmentStopFieldsSql }),
       ...(access === "projection" ? { projection: taskProjection, companyPrefix: companies.issuePrefix } : {}),
@@ -251,17 +257,17 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     if (assignmentStopRequested(current.stopFields ?? null)) throw forbidden("Stop was requested for this Muse assignment.");
     const { a, run, owner, projection } = current;
     if(a.status==="settled" && access==="receipt") {
-      if(run?.nativeIssueId) await assertIssue(s,run.nativeIssueId,run.responsibleUserId,db,run.id);
+      if(run?.nativeIssueId) await assertIssue(s,run.nativeIssueId,run.responsibleUserId,database,run.id);
       return {b,a,run,issue:null,projection};
     }
-    const issue=run?.nativeIssueId?await assertIssue(s,run.nativeIssueId,run.responsibleUserId,db,run.id):null;
+    const issue=run?.nativeIssueId?await assertIssue(s,run.nativeIssueId,run.responsibleUserId,database,run.id):null;
     const reviewContext=readNativeReviewAssignmentContext(run?.contextSnapshot);
-    const review=run&&issue&&reviewContext?await getNativeReviewAssignment(db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
+    const review=run&&issue&&reviewContext?await getNativeReviewAssignment(database as Db,{companyId:a.companyId,issueId:issue.id,agentId:a.agentId,contextSnapshot:run.contextSnapshot,actingRunId:run.id,allowResolvedByRunId:run.id}):null;
     const owns=run&&issue&&(reviewContext?!!review&&(review.interaction.status!=="pending"||issue.executionRunId===run.id):issue.assigneeAgentId===a.agentId&&[issue.checkoutRunId,issue.executionRunId].includes(run.id));
     const ownsController = owner && owner.controllerGeneration === a.controllerGeneration && owner.leaseExpiresAt && owner.leaseExpiresAt > new Date();
     if(!run||run.status!=="running"||run.runtimeMode!=="native"||run.nativeSessionId!==a.normalizedSessionId||!owns||(!ownsController && access!=="receipt")
       ||["terminal_failure","turn_stopping","turn_stopped"].includes(run.nativePhase??"")||current.companyStatus!=="active"||["paused","terminated","pending_approval"].includes(current.agentStatus)
-      ||await budgetServiceInTransaction(db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
+      ||await budgetServiceInTransaction(database as Db).getInvocationBlock(a.companyId,a.agentId,{issueId:run.nativeIssueId})) throw forbidden("Native run no longer owns execution authority.");
     if (!ownsController) throw new MuseReceiptControllerUnavailable(403, "Native run no longer owns execution authority.");
     return {b,a,run,issue,projection,companyPrefix: current.companyPrefix};
   }
@@ -394,8 +400,21 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     return b.status==="revoked"&&!!b.revokedAt&&(!b.qualificationId||!!b.qualificationExpiresAt&&b.qualificationExpiresAt<=new Date()&&!!b.deadlineEnforcedAt&&b.deadlineEnforcedAt>=b.qualificationExpiresAt&&b.revokedAt>=b.qualificationExpiresAt);
   }
   const broker={
+    stoppedReads: museReadReconciliation(db),
     connectionResource,
     enabled:identity.enabled,
+    async canSignalReturningOffer(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, item: typeof mailbox.$inferSelect) {
+      if ((item.kind !== "assignment" && item.kind !== "follow_up") || !item.assignmentId ||
+          item.references.assignmentId !== item.assignmentId) return false;
+      const reader = { companyId: b.companyId, agentId: b.agentId, authorizingUserId: b.operatorId };
+      try {
+        const { a } = await checkAssignment(tx, b, reader, item.assignmentId, "operation");
+        return hasUnreadMuseOffer(tx, b, item, a);
+      } catch (error) {
+        if (error instanceof HttpError && [403, 404].includes(error.status)) return false;
+        throw error;
+      }
+    },
     async createPairing(input: {
       companyId: string; agentId: string; operatorId: string; replaceBindingId?: string; expectedRevision?: number;
       fresh?: { service: MuseFreshSetup; selected: MuseFreshSetupReview; source: "session" | "cloud_tenant"; origin: string };

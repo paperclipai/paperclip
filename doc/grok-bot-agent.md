@@ -479,7 +479,10 @@ tab. Retry does not clear a hold or verify the routine.
 
 New assignments remain in the durable queue while the Grok connection is
 unverified, revoked, or held for recovery. Readiness is checked before claiming
-a new run or allocating its Runner. Already-admitted session reconciliation
+a new run or allocating its Runner. If a recovery hold starts during preparation,
+Paperclip also blocks the new offer before it reaches the waiting Grok conversation,
+even when that conversation requested the work and needs no webhook.
+Already-admitted session reconciliation
 keeps its recorded authority; it does not gain permission to start new work.
 A configured AI connection pool selects its own provider. Its native tasks use
 the pool's normal admission checks and do not require an unused Grok connection.

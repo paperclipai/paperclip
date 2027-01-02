@@ -19,7 +19,7 @@ import {
   writableKvLabelsRecordSchema,
 } from "@paperclipai/shared";
 import { catalogTeamInstallSchema, catalogTeamPreviewSchema, updateWorkspacePreferenceSchema, issueDocumentBatchQuerySchema } from "@paperclipai/shared";
-import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
+import { MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, musePairingInputSchema, museStopBoundarySchema, museDetectorCleanupAttestationSchema, musePickupTargetSchema, musePickupSchema, museReconcileReadsSchema, createGrokInvitationSchema, configureGrokRoutineSchema, verifyGrokRoutineSchema, recoverGrokRoutineSchema, pairGrokBindingSchema, stopGrokWorkSchema, retryGrokDeliverySchema, updateFastResponseSchema } from "@paperclipai/shared";
 import { createDuetInvitationSchema, pairDuetBindingSchema, revokeDuetBindingSchema } from "@paperclipai/shared";
 import { slackTestMessageSchema, slackTestMessageResultSchema, slackManagerAuthorizationSchema, slackSetupOptionsSchema, slackManagedProvisionSchema, slackManagedResultSchema, slackRegistrationSchema, slackSetupActionSchema, slackInstallAuthorizationSchema, slackRegistrationStateSchema, slackAppConfigurationSchema, slackAvatarStateSchema, slackAccountStateSchema } from "@paperclipai/shared";
 import { experimentalApiMetadata } from "./experimental-api-metadata.js";
@@ -1854,7 +1854,7 @@ function resolveOperationAuthLevel(
   if (path === "/api/companies/{companyId}/duet-invitations"
       || path === "/api/companies/{companyId}/agents/{agentId}/duet-binding") return "board";
   if (path === "/api/companies/{companyId}/muse-invitations"
-      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|qualification))?$/.test(path)) return "board";
+      || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/muse-binding(?:\/(?:verify|revoke|pickup|attest-stop|attest-detector-cleanup|reconcile-reads|qualification))?$/.test(path)) return "board";
   if (path === "/api/companies/{companyId}/grok-invitations"
       || /^\/api\/companies\/\{companyId\}\/agents\/\{agentId\}\/grok-binding(?:\/(?:routine|verify|retry|stop|recover))?$/.test(path)) return "board";
   if (PUBLIC_OPERATIONS.has(key)) return "public";
@@ -1971,7 +1971,7 @@ function applyDocumentFixups(document: any): any {
                 ? { actor: "board_or_agent" }
                 : { actor: "public" };
 
-      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup`) {
+      if (isVoiceSessionOperation(path) || path === `${museBindingPath}/pickup` || path === `${museBindingPath}/reconcile-reads`) {
         operation.security = [{[BOARD_SESSION_AUTH_SCHEME]: []}];
         operation["x-paperclip-authorization"] = {actor: "board", sessionBound: true};
       }
@@ -15372,6 +15372,12 @@ registerCurrentRoute({
   responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
+  method: "post", path: `${museBindingPath}/reconcile-reads`, tags: ["agents"],
+  summary: "Close a company owner's review of pending native reads after a Muse Stop attestation",
+  body: museReconcileReadsSchema,
+  responses: { 204: { description: "Review closed. Eligible queued work can start. Read results remain unknown." }, ...museManagementErrors },
+});
+registerCurrentRoute({
   method: "post", path: `${museBindingPath}/qualification`, tags: ["agents"],
   summary: "Begin a bounded 24-hour personal Muse qualification with an immutable deadline",
   body: museQualificationIdentitySchema.extend({ generation: z.number().int().positive(), expectedRevision: z.number().int().positive() }).strict(),
@@ -15392,12 +15398,14 @@ const dotInvitationResponseSchema = z.object({
   agent: z.object({ id: z.string().uuid(), name: z.string(), status: z.string() }),
   approvalId: z.string().uuid().nullable(),
   binding: z.object({
-    id: z.string().uuid(), generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
+    id: z.string().uuid(), companyId: z.string().uuid().optional(), agentId: z.string().uuid().optional(),
+    generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
     setupVerification: z.enum(["available", "operator_required", "reconnect"]).optional(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),
     chatOperatorId: z.string().optional(),
+    subscriptionRenewalOperatorId: z.string().optional(),
     pickupOffer: z.object({ assignmentId: z.string().uuid(), runId: z.string().uuid(),
       operatorId: z.string(), expiresInMs: z.number().int().positive() }).optional(),
     pairingExpiresAt: z.string().datetime().nullable(), challengeExpiresAt: z.string().datetime().nullable(),

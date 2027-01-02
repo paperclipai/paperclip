@@ -8,11 +8,11 @@ import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MuseRunnerConnection } from "./MuseRunnerConnection";
 
-const { connection, pair, attestStop, attestDetectorCleanup } = vi.hoisted(() => ({
-  connection: vi.fn(), pair: vi.fn(), attestStop: vi.fn(), attestDetectorCleanup: vi.fn(),
+const { connection, pair, attestStop, attestDetectorCleanup, reconcileReads } = vi.hoisted(() => ({
+  connection: vi.fn(), pair: vi.fn(), attestStop: vi.fn(), attestDetectorCleanup: vi.fn(), reconcileReads: vi.fn(),
 }));
-vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestStop, attestDetectorCleanup } }));
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, failed: false }) }));
+vi.mock("@/api/museInvitations", () => ({ museInvitationsApi: { connection, pair, attestStop, attestDetectorCleanup, reconcileReads } }));
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ userId: "user", settled: true, current: true, failed: false }) }));
 vi.mock("@/context/CompanyContext", () => ({ useCompany: () => ({ selectedCompany: { issuePrefix: "QA" } }) }));
 
 const bindingId = "10000000-0000-4000-8000-000000000001";
@@ -33,6 +33,19 @@ const snapshot: MuseConnection = {
     stop: { status: "none", nativeEffectsUnknown: false, boundary: null, bindingRevision: null },
   },
 };
+const readReviewBoundary = {
+  bindingId, generation: 1, assignmentId: "10000000-0000-4000-8000-000000000002",
+  runId: "10000000-0000-4000-8000-000000000003", turnId: "turn",
+  assignmentRevision: 3, stopNonce: "10000000-0000-4000-8000-000000000004", operationBoundary: "operation",
+};
+const readReviewConnection = {
+  ...snapshot,
+  binding: {
+    ...snapshot.binding!, status: "ready", credentialState: "active",
+    stop: { status: "operator_attested", nativeEffectsUnknown: true, boundary: readReviewBoundary, bindingRevision: 2 },
+  },
+  readReview: { reviewId: `sha256:${"a".repeat(64)}`, documentReads: 2, wakeCommentReads: 1 },
+} satisfies MuseConnection;
 
 describe("Muse connection settings", () => {
   let host: HTMLDivElement;
@@ -45,6 +58,7 @@ describe("Muse connection settings", () => {
     pair.mockReset();
     attestStop.mockReset();
     attestDetectorCleanup.mockReset().mockResolvedValue(undefined);
+    reconcileReads.mockReset().mockResolvedValue(undefined);
     host = document.body.appendChild(document.createElement("div"));
     root = createRoot(host);
     queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -64,7 +78,7 @@ describe("Muse connection settings", () => {
   });
 
   function button(text: string) {
-    return Array.from(host.querySelectorAll("button")).find(button => button.textContent === text)!;
+    return Array.from(document.querySelectorAll("button")).find(button => button.textContent === text)!;
   }
 
   function input(label: string) {
@@ -170,6 +184,68 @@ describe("Muse connection settings", () => {
     expect(pair).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { ...readReviewConnection, readReview: undefined },
+    { ...readReviewConnection, binding: { ...readReviewConnection.binding,
+      stop: { ...readReviewConnection.binding.stop, status: "worker_reported" as const } } },
+    { ...readReviewConnection, binding: { ...readReviewConnection.binding,
+      stop: { ...readReviewConnection.binding.stop, bindingRevision: null } } },
+  ])("keeps interrupted reads unavailable without a valid review scope (%#)", async unavailable => {
+    connection.mockResolvedValue(unavailable);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("New Muse assignments stay blocked after worker confirmation"));
+    expect(button("Review interrupted reads")).toBeUndefined();
+    expect(reconcileReads).not.toHaveBeenCalled();
+  });
+
+  it("closes interrupted Muse reads only after reviewing the exact counts and confirming", async () => {
+    connection.mockResolvedValue(readReviewConnection);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Review interrupted reads")).toBeDefined());
+    await act(async () => button("Review interrupted reads").click());
+    const review = host.querySelector('section[aria-label="Review interrupted Muse reads"]');
+    expect(Array.from(review!.querySelectorAll("dd"), count => count.textContent)).toEqual(["2", "1"]);
+    expect(review?.textContent).toContain("Eligible queued work can start after confirmation");
+    expect(review?.textContent).toContain("leave the read results unknown and close the review without resending these reads");
+    expect(reconcileReads).not.toHaveBeenCalled();
+
+    reconcileReads.mockImplementation(async () => {
+      connection.mockResolvedValue({ ...readReviewConnection, readReview: undefined,
+        binding: { ...readReviewConnection.binding, stop: { ...readReviewConnection.binding.stop, nativeEffectsUnknown: false } } });
+    });
+    await act(async () => button("Close read review").click());
+    expect(reconcileReads).toHaveBeenCalledExactlyOnceWith("company", "agent", {
+      boundary: readReviewBoundary, expectedRevision: 2, reviewId: readReviewConnection.readReview.reviewId, confirm: true,
+    });
+    await vi.waitFor(() => expect(host.textContent).not.toContain("New Muse assignments stay blocked after worker confirmation"));
+    expect(button("Review interrupted reads")).toBeUndefined();
+    expect(attestStop).not.toHaveBeenCalled();
+  });
+
+  it("requires a new interrupted read review after a change or failed submission", async () => {
+    connection.mockResolvedValue(readReviewConnection);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Review interrupted reads")).toBeDefined());
+    await act(async () => button("Review interrupted reads").click());
+    const changedReview = { ...readReviewConnection.readReview, reviewId: `sha256:${"b".repeat(64)}`, documentReads: 3 };
+    connection.mockResolvedValue({ ...readReviewConnection, readReview: changedReview });
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button("Close read review")).toBeUndefined());
+    expect(reconcileReads).not.toHaveBeenCalled();
+
+    await act(async () => button("Review interrupted reads").click());
+    expect(host.querySelector('section[aria-label="Review interrupted Muse reads"] dd')?.textContent).toBe("3");
+    const previousReads = connection.mock.calls.length;
+    reconcileReads.mockRejectedValue(new Error("The interrupted reads changed."));
+    await act(async () => button("Close read review").click());
+    await vi.waitFor(() => expect(host.querySelector('[role="alert"]')?.textContent).toContain("Couldn’t close the Muse read review"));
+    expect(connection.mock.calls.length).toBeGreaterThan(previousReads);
+    expect(reconcileReads).toHaveBeenCalledExactlyOnceWith("company", "agent", {
+      boundary: readReviewBoundary, expectedRevision: 2, reviewId: changedReview.reviewId, confirm: true,
+    });
+    expect(button("Close read review")).toBeUndefined();
+  });
+
   it("distinguishes OAuth issuance from client registration and waits for detector contact before testing", async () => {
     const grant: MuseConnection = {
       ...snapshot, agentStatus: "idle",
@@ -207,6 +283,112 @@ describe("Muse connection settings", () => {
     expect(host.textContent).not.toContain("Muse is connected");
   });
 
+  const live: MuseConnection = {
+    ...snapshot, agentStatus: "running",
+    binding: { ...snapshot.binding!, status: "ready", credentialState: "active", liveAssignments: 1,
+      lastReceiverContactAt: new Date(0).toISOString(), cleanup: { ...snapshot.binding!.cleanup, pending: false } },
+  };
+
+  async function reviewRepair(current = live, label = "Repair connection") {
+    connection.mockResolvedValue(current);
+    await act(async () => button("Refresh").click());
+    await vi.waitFor(() => expect(button(label)).toBeDefined());
+    await act(async () => { button(label).focus(); button(label).click(); });
+    expect(pair).not.toHaveBeenCalled();
+    return document.querySelector('[role="alertdialog"]')!;
+  }
+
+  it("lets a busy v11 operator check Muse or cancel without replacing access", async () => {
+    const panel = await reviewRepair();
+    expect(panel.textContent).toContain("1 live assignment");
+    expect(panel.textContent).toContain("v11");
+    expect(panel.textContent).toContain("v10");
+    expect(panel.textContent).toContain("authorize");
+    expect(panel.textContent).toContain("Stop");
+    expect(panel.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Open Muse");
+    await act(async () => button("Cancel").click());
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+    await vi.waitFor(() => expect(document.activeElement).toBe(button("Repair connection")));
+    expect(host.querySelector('a[href="/QA/chats/agent"]')?.textContent).toBe("Open chat");
+    expect(pair).not.toHaveBeenCalled();
+    expect(attestStop).not.toHaveBeenCalled();
+  });
+
+  it("refreshes the reviewed connection before replacing an idle v10 grant", async () => {
+    const idle = { ...live, agentStatus: "idle", binding: { ...live.binding!, clientVersion: "10", liveAssignments: 0 } };
+    const panel = await reviewRepair(idle);
+    expect(panel.textContent).toContain("No live assignments");
+    expect(panel.textContent).not.toContain("v11");
+    connection.mockResolvedValue(live);
+    await act(async () => button("Replace connection").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Review the connection again"));
+    expect(pair).not.toHaveBeenCalled();
+    expect(button("Replace connection")).toBeUndefined();
+  });
+
+  it("explains why a refresh invalidated the review even if the original client returns", async () => {
+    await reviewRepair();
+    connection.mockResolvedValue({ ...live, binding: { ...live.binding!, clientVersion: "10" } });
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(button("Replace connection")).toBeUndefined());
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("Muse status changed");
+    connection.mockResolvedValue(live);
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    expect(button("Replace connection")).toBeUndefined();
+    await act(async () => button("Back").click());
+    await vi.waitFor(() => expect(document.activeElement).toBe(button("Repair connection")));
+    await act(async () => button("Repair connection").click());
+    expect(button("Replace connection")).toBeDefined();
+    await act(async () => button("Cancel").click());
+    expect(pair).not.toHaveBeenCalled();
+  });
+
+  it("keeps the review open for new questions but invalidates it for uncertain operations", async () => {
+    const panel = await reviewRepair();
+    const pending = { ...live, binding: { ...live.binding!, pendingInputs: 1 } };
+    connection.mockResolvedValue(pending);
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(host.textContent).toContain("Pending answers1"));
+    expect(button("Replace connection")).toBeDefined();
+    connection.mockResolvedValue({ ...pending, binding: { ...pending.binding, uncertainOperations: 1 } });
+    await act(async () => queryClient.invalidateQueries({ queryKey: ["muse-binding"] }));
+    await vi.waitFor(() => expect(panel.textContent).toContain("Muse status changed"));
+    expect(button("Replace connection")).toBeUndefined();
+    await act(async () => button("Back").click());
+    await act(async () => button("Repair connection").click());
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain("1 uncertain operation");
+    expect(pair).not.toHaveBeenCalled();
+  });
+
+  it("keeps the original connection if the final status check fails", async () => {
+    await reviewRepair();
+    connection.mockRejectedValue(new Error("Connection unavailable"));
+    await act(async () => button("Replace connection").click());
+    await vi.waitFor(() => expect(host.textContent).toContain("Connection updates paused"));
+    expect(button("Repair connection").disabled).toBe(true);
+    expect(pair).not.toHaveBeenCalled();
+  });
+
+  it("does not replace a connection after leaving Runtime during the status check", async () => {
+    await reviewRepair();
+    let finish!: (data: MuseConnection) => void;
+    connection.mockReturnValueOnce(new Promise<MuseConnection>(resolve => { finish = resolve; }));
+    await act(async () => button("Replace connection").click());
+    expect(pair).not.toHaveBeenCalled();
+    await act(async () => root.render(null));
+    await act(async () => finish(live));
+    expect(pair).not.toHaveBeenCalled();
+  });
+
+  it("keeps the grant on an expired connection until the operator confirms", async () => {
+    await reviewRepair({ ...live, binding: { ...live.binding!, credentialState: "expired" } }, "Reconnect Muse");
+    pair.mockRejectedValueOnce(new Error("Connection changed"));
+    await act(async () => button("Replace connection").click());
+    await vi.waitFor(() => expect(pair).toHaveBeenCalledExactlyOnceWith("company", "agent",
+      { replaceBindingId: bindingId, expectedRevision: 2 }));
+    expect(button("Replace connection")).toBeUndefined();
+  });
+
   it.each(["Connect Muse", "Repair connection"])("shows the scope before copying and hides the prompt on a failed refresh for %s", async action => {
     if (action === "Repair connection") {
       connection.mockResolvedValue({ ...snapshot, agentStatus: "idle",
@@ -224,9 +406,15 @@ describe("Muse connection settings", () => {
         cleanup: { ...snapshot.binding!.cleanup, pending: false, attestationEligible: false },
       },
     };
-    pair.mockResolvedValue({ bindingId: nextBindingId, generation: 2, revision: 2, setupInstruction: "test setup", expiresAt });
-    connection.mockResolvedValue(pending);
+    pair.mockImplementation(async () => {
+      connection.mockResolvedValue(pending);
+      return { bindingId: nextBindingId, generation: 2, revision: 2, setupInstruction: "test setup", expiresAt };
+    });
     await act(async () => button(action).click());
+    if (action === "Repair connection") {
+      expect(pair).not.toHaveBeenCalled();
+      await act(async () => button("Replace connection").click());
+    }
     await vi.waitFor(() => expect(button("Copy setup prompt")).toBeDefined());
     expect(pair).toHaveBeenCalledExactlyOnceWith("company", "agent",
       action === "Repair connection" ? { replaceBindingId: bindingId, expectedRevision: 2 } : {});

@@ -18601,7 +18601,11 @@ describe("native session bounded recovery", () => {
       return query;
     });
     const stop = vi.fn(async () => undefined);
-    const renew = vi.spyOn(nativeLeaseRenewal, "startNativeSessionExecutionLeaseRenewal").mockReturnValue({ stop, remainingMs: () => 60_000 });
+    const renew = vi.spyOn(nativeLeaseRenewal, "startNativeSessionExecutionLeaseRenewal").mockReturnValue({
+      stop,
+      remainingMs: () => 60_000,
+      onRenewed: () => () => {},
+    });
     const releasePreparation = vi.fn(async () => {
       expect(renew).toHaveBeenCalledOnce();
       expect(stop).not.toHaveBeenCalled();
@@ -18644,7 +18648,11 @@ describe("native session bounded recovery", () => {
     const failure = new Error("native_harness_storage_owner_missing");
     const order: string[] = [];
     const stop = vi.fn(async () => { order.push("stop"); });
-    const renew = vi.spyOn(nativeLeaseRenewal, "startNativeSessionExecutionLeaseRenewal").mockReturnValue({ stop, remainingMs: () => 60_000 });
+    const renew = vi.spyOn(nativeLeaseRenewal, "startNativeSessionExecutionLeaseRenewal").mockReturnValue({
+      stop,
+      remainingMs: () => 60_000,
+      onRenewed: () => () => {},
+    });
     const release = vi.spyOn(nativeLeaseRenewal, "releaseUnstartedNativeExecutionClaim")
       .mockImplementation(async () => { order.push("release"); return true; });
     try {

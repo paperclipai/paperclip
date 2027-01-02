@@ -83,10 +83,7 @@ import { withoutSqlStatementText } from "@paperclipai/shared";
 import { inUuidArray } from "../database-id-filter.js";
 import { retryIdempotentDatabaseOperation } from "../database-retry.js";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
-import {
-  BLOCKER_ATTENTION_MAX_DEPTH,
-  BLOCKER_ATTENTION_MAX_NODES,
-} from "./issues.js";
+import { blockedWorkCountMap } from "./attention-blocked-work-counts.js";
 import { parseIssueExecutionState } from "./issue-execution-policy.js";
 import { isProspectiveBlockedTransition } from "./routable-blocked.js";
 import {
@@ -1107,94 +1104,6 @@ export async function dismissalByKey(db: Db, companyId: string, userId: string |
   }]));
 }
 
-type BlockedWorkEdge = {
-  fromIssueId: string | null;
-  issueId: string;
-};
-
-/**
- * Counts open work held behind each blocker. The walk starts with explicit
- * dependents, then follows both further dependency edges and issue children.
- * Per-root visited sets make corrupt cycles harmless; the blocker analyzer's
- * existing traversal caps bound unusually large graphs.
- */
-async function blockedWorkCountMap(db: Db, companyId: string, blockerIssueIds: string[]) {
-  const rootIds = [...new Set(blockerIssueIds)];
-  const seenByRoot = new Map(rootIds.map((rootId) => [rootId, new Set<string>()]));
-  if (rootIds.length === 0) return new Map<string, number>();
-
-  const loadEdges = async (fromIssueIds: string[], includeChildren: boolean) => {
-    const rows: BlockedWorkEdge[] = [];
-    for (const chunk of chunkValues(fromIssueIds, ATTENTION_GRAPH_QUERY_CHUNK_SIZE)) {
-      const dependentRowsPromise: Promise<BlockedWorkEdge[]> = db
-        .select({
-          fromIssueId: issueRelations.issueId,
-          issueId: issues.id,
-        })
-        .from(issueRelations)
-        .innerJoin(issues, eq(issueRelations.relatedIssueId, issues.id))
-        .where(and(
-          eq(issueRelations.companyId, companyId),
-          eq(issueRelations.type, "blocks"),
-          inArray(issueRelations.issueId, chunk),
-          eq(issues.companyId, companyId),
-          isNull(issues.hiddenAt),
-          notInArray(issues.status, ["done", "cancelled"]),
-        ));
-      const childRowsPromise: Promise<BlockedWorkEdge[]> = includeChildren
-        ? db
-          .select({
-            fromIssueId: issues.parentId,
-            issueId: issues.id,
-          })
-          .from(issues)
-          .where(and(
-            eq(issues.companyId, companyId),
-            inArray(issues.parentId, chunk),
-            isNull(issues.hiddenAt),
-            notInArray(issues.status, ["done", "cancelled"]),
-          ))
-        : Promise.resolve([]);
-      const [dependentRows, childRows] = await Promise.all([dependentRowsPromise, childRowsPromise]);
-      rows.push(...dependentRows, ...childRows);
-    }
-    return rows;
-  };
-
-  let rootsByFrontierId = new Map<string, Set<string>>();
-  for (const edge of await loadEdges(rootIds, false)) {
-    if (!edge.fromIssueId || edge.issueId === edge.fromIssueId) continue;
-    const seen = seenByRoot.get(edge.fromIssueId);
-    if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
-    seen.add(edge.issueId);
-    const roots = rootsByFrontierId.get(edge.issueId) ?? new Set<string>();
-    roots.add(edge.fromIssueId);
-    rootsByFrontierId.set(edge.issueId, roots);
-  }
-
-  for (let depth = 1; rootsByFrontierId.size > 0 && depth < BLOCKER_ATTENTION_MAX_DEPTH; depth += 1) {
-    const nextRootsByFrontierId = new Map<string, Set<string>>();
-    const edges = await loadEdges([...rootsByFrontierId.keys()], true);
-    for (const edge of edges) {
-      if (!edge.fromIssueId) continue;
-      const roots = rootsByFrontierId.get(edge.fromIssueId);
-      if (!roots) continue;
-      for (const rootId of roots) {
-        if (edge.issueId === rootId) continue;
-        const seen = seenByRoot.get(rootId);
-        if (!seen || seen.size >= BLOCKER_ATTENTION_MAX_NODES || seen.has(edge.issueId)) continue;
-        seen.add(edge.issueId);
-        const nextRoots = nextRootsByFrontierId.get(edge.issueId) ?? new Set<string>();
-        nextRoots.add(rootId);
-        nextRootsByFrontierId.set(edge.issueId, nextRoots);
-      }
-    }
-    rootsByFrontierId = nextRootsByFrontierId;
-  }
-
-  return new Map([...seenByRoot].map(([rootId, seen]) => [rootId, seen.size]));
-}
-
 /**
  * The task that blocks `issue` — never `issue` itself.
  *
@@ -1659,6 +1568,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           recoveryRows,
           reviewRows,
           companyAgentMap,
+          preloadedAgents,
           visibleInteractionRows,
           pendingApprovalByIssueId,
           holdRuns,
@@ -2704,7 +2614,7 @@ export function attentionService(db: Db, serviceOptions: AttentionServiceOptions
           readMetadataRequesterUserId,
         });
         if (options.actor) {
-          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items);
+          await redactUnreadablePrivateAgentsOnAttentionItems(readDb, companyId, options.actor, items, preloadedAgents);
         }
       }
 

@@ -862,4 +862,92 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       await singleConnDb.$client.end({ timeout: 1 });
     }
   });
+
+  it("reads zero context_snapshot TOAST blocks on non-compact bound exhausted-run reads with positive TOAST control", async () => {
+    const { companyId, workerId } = await seedCompany("EXR");
+    const openIssueId = await insertIssue({ companyId, identifier: "EXR-1", title: "Open task", status: "in_progress" });
+    const at = new Date("2026-07-15T12:00:00.000Z");
+    const toastBlob64k = Array.from({ length: 16_000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0")).join("");
+    const runIds = Array.from({ length: 12 }, () => randomUUID());
+
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id, idx) => ({
+        id, companyId, agentId: workerId, scopeKind: "issue" as const,
+        issueId: idx % 2 === 0 ? openIssueId : null, nativeIssueId: idx % 2 === 1 ? openIssueId : null,
+        status: "failed", error: `Failure ${idx}`, errorCode: "adapter_failed", resultJson: { stopReason: "error" },
+        contextSnapshot: { issueId: openIssueId, aiConnection: { subscriptionId: "ignored-sub" }, blob: toastBlob64k },
+        createdAt: new Date(at.getTime() + idx * 1_000), updatedAt: new Date(at.getTime() + idx * 1_000),
+        finishedAt: new Date(at.getTime() + idx * 1_000),
+      })),
+    );
+    await db.insert(heartbeatRunEvents).values(
+      runIds.map((runId) => ({
+        companyId, agentId: workerId, runId, seq: 1, eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      })),
+    );
+
+    const singleConnDb = createDb(h.connectionString, { maxConnections: 1 });
+    try {
+      await singleConnDb.$client.unsafe("ANALYZE heartbeat_runs, heartbeat_run_events, issues, agents");
+      const readRunsToastBlocks = async () => {
+        await singleConnDb.$client.unsafe("SELECT pg_stat_force_next_flush()");
+        await singleConnDb.$client.unsafe("SELECT pg_stat_clear_snapshot()");
+        const rows = (await singleConnDb.$client.unsafe(
+          `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
+           FROM pg_statio_user_tables WHERE relname = 'heartbeat_runs'`,
+        )) as Array<{ blocks: number }>;
+        expect(rows).toHaveLength(1);
+        return rows[0]!.blocks;
+      };
+
+      const toastBefore = await readRunsToastBlocks();
+      const { result: compactRows } = await captureClientQueries(singleConnDb, () =>
+        listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, { excludeClosedIssues: true, compact: true }),
+      );
+      const { result: nonCompactRows, queries } = await captureClientQueries(singleConnDb, () =>
+        listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, { excludeClosedIssues: true, compact: false }),
+      );
+      const toastDelta = (await readRunsToastBlocks()) - toastBefore;
+
+      expect(compactRows).toHaveLength(12);
+      expect(nonCompactRows).toHaveLength(12);
+      expect(nonCompactRows.every((r) => r.boundTaskId === openIssueId && r.account === null && !r.providerLimited)).toBe(true);
+      expect(toastDelta).toBe(0);
+
+      // Positive control: reading context_snapshot directly on this connection must increment TOAST block stats.
+      const controlBefore = await readRunsToastBlocks();
+      await singleConnDb.$client.unsafe(
+        `SELECT count(*) FROM heartbeat_runs WHERE company_id = $1 AND (context_snapshot ->> 'blob') IS NOT NULL`,
+        [companyId],
+      );
+      expect((await readRunsToastBlocks()) - controlBefore).toBeGreaterThan(0);
+
+      const genericTree = await explainGenericPlanTree(singleConnDb, queries[0]!);
+      const genericBuffers = Number(genericTree["Shared Hit Blocks"] ?? 0) + Number(genericTree["Shared Read Blocks"] ?? 0);
+      expect(genericBuffers).toBeLessThan(200);
+
+      const limitRunId = randomUUID();
+      await singleConnDb.insert(heartbeatRuns).values({
+        id: limitRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: openIssueId,
+        status: "failed", error: "Quota reached", errorCode: "native_provider_usage_limit",
+        resultJson: { providerFailure: { category: "quota_exhausted", retryAt: "2099-03-01T00:00:00.000Z" } },
+        contextSnapshot: { aiConnection: { connectionId: "conn-limit-1" }, blob: toastBlob64k },
+        createdAt: new Date(at.getTime() + 99_000), updatedAt: new Date(at.getTime() + 99_000),
+        finishedAt: new Date(at.getTime() + 99_000),
+      });
+      await singleConnDb.insert(heartbeatRunEvents).values({
+        companyId, agentId: workerId, runId: limitRunId, seq: 1, eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      });
+      const withLimit = await listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, {
+        excludeClosedIssues: true, compact: false,
+      });
+      expect(withLimit.find((r) => r.id === limitRunId)).toMatchObject({
+        providerLimited: true, providerRetryAt: "2099-03-01T00:00:00.000Z", account: "conn-limit-1",
+      });
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
+  });
 });
