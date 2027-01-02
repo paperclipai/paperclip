@@ -5,6 +5,7 @@ import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentFor
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
+import { linkManagedCodexSessionHistory } from "./codex-session-home.js";
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
@@ -2346,6 +2347,19 @@ async function buildRuntime(input: {
   // The 17 fields the session fingerprint hashes. Company, agent, and task
   // identifiers are NOT here; they scope the outer session key only (see
   // `keyIdentity`). The fingerprint builder accepts only this identity.
+  const managedAiConnection = parseObject(config.managedAiConnection);
+  const managedLocalCodexHome = acpxAgent === "codex" && mode === "persistent" &&
+    !executionTargetIsRemote && executionTarget?.kind !== "remote" &&
+    typeof managedAiConnection.sessionIdentity === "string" && managedAiConnection.sessionIdentity &&
+    resolvedAdapterEnv.HOME && path.isAbsolute(resolvedAdapterEnv.HOME) &&
+    resolvedAdapterEnv.CODEX_HOME === path.join(resolvedAdapterEnv.HOME, "provider")
+      ? resolvedAdapterEnv.HOME : undefined;
+  const managedSsh = useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh";
+  const managedLocalCodexIdentity = managedLocalCodexHome ? {
+    ...managedAiSessionFingerprintConfig({ env: resolvedAdapterEnv }, managedLocalCodexHome),
+    connection: managedAiConnection.sessionIdentity,
+    routing: parseObject(config.managedAiRouting),
+  } : undefined;
   let fingerprintIdentity: SessionFingerprintIdentity = {
     ...(input.ctx.agentIdentity ? { agentIdentityKeyId: input.ctx.agentIdentity.keyId } : {}),
     acpxAgent,
@@ -2386,16 +2400,17 @@ async function buildRuntime(input: {
     // Managed SSH identity uses the selected account's stable session identity;
     // temporary credential homes and token refreshes affect only the launch env.
     adapterEnvHash: shortHash(
-      useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+      managedSsh
         ? managedAiSessionFingerprintConfig(
           { env: resolvedAdapterEnv, managedAiConnection: config.managedAiConnection },
           asString(resolvedAdapterEnv.HOME, "") || undefined,
         )
-        : resolvedAdapterEnv,
+        : managedLocalCodexIdentity ?? resolvedAdapterEnv,
     ),
   };
-  if (useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && config.managedAiConnection && env.HOME) {
-    const managedHome = path.resolve(env.HOME);
+  const managedFingerprintHome = managedLocalCodexHome ?? (managedSsh && config.managedAiConnection && env.HOME ? env.HOME : undefined);
+  if (managedFingerprintHome) {
+    const managedHome = path.resolve(managedFingerprintHome);
     const skills = Object.fromEntries(Object.entries(skillsIdentity).map(([key, value]) => [key,
       typeof value === "string" && path.isAbsolute(value) && (value === managedHome || value.startsWith(managedHome + path.sep))
         ? path.join("<managed-ai-home>", path.relative(managedHome, value)) : value,
@@ -2419,6 +2434,13 @@ async function buildRuntime(input: {
     taskKey,
   };
   const sessionKey = buildSessionKey(keyIdentity, fingerprint);
+  if (managedLocalCodexHome) {
+    // Full scope, not the shortened session fingerprint, authorizes access to
+    // transcript files. Keep the actual launch env pointed at this run's home.
+    const scope = createHash("sha256")
+      .update(stableJson({ keyIdentity, fingerprintIdentity, managedLocalCodexIdentity })).digest("hex");
+    await linkManagedCodexSessionHistory(path.join(managedLocalCodexHome, "provider"), stateDir, scope);
+  }
 
   // Ship the workspace into the sandbox and capture `{ workspaceRemoteDir,
   // runtimeRootDir, assetDirs, restoreWorkspace }`. Done once here, before the

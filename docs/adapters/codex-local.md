@@ -37,6 +37,10 @@ minimum. Malformed or ambiguous version output fails the check.
 
 Codex uses `previous_response_id` for session continuity. The adapter serializes and restores this across heartbeats, allowing the agent to maintain conversation context.
 
+On the local ACP path with a Paperclip-managed AI connection, a new credential directory is created for each run. Its generated paths do not change session identity. Codex conversation files are kept in private directories scoped to the task, agent, workspace and effective connection. Credentials and generated configuration still use the disposable directory. An incompatible connection or runtime configuration starts a new session.
+
+Sessions created with the older fingerprint that included the temporary directory start fresh once with `acpx_session_identity_changed`. This does not recover history that was already removed with an old credential directory.
+
 ## Skills Injection
 
 The adapter symlinks Paperclip skills into the global Codex skills directory (`~/.codex/skills`). Existing user skills are not overwritten.

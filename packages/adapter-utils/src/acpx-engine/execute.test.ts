@@ -58,7 +58,7 @@ import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { withWorkspaceRestoreDiagnostics, withWorkspaceRestoreStep } from "../workspace-restore-diagnostics.js";
 import { resolveReferencedSourceIgnore } from "../sandbox-managed-runtime.js";
-import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
+import { managedAiHomeEnvironment, managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -2230,6 +2230,57 @@ describe("shared ACPX engine runtime behavior", () => {
     // per-wake PAPERCLIP_* churn does not needlessly reset the session.
     expect(fp(sameEnvNewWake)).toBe(fp(first));
     expect(sameEnvNewWake.result.resultJson?.sessionReset).toBeUndefined();
+  });
+
+  it("resumes local managed Codex across disposable homes but not across connections", async () => {
+    const root = await makeTempRoot();
+    const config = {
+      agent: "codex", agentCommand: "node ./fake-acp.js", mode: "persistent",
+      cwd: root, stateDir: path.join(root, "state"),
+      paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
+    };
+    const context = { taskId: "issue-managed-codex" };
+    async function run(connection: string | null, previous?: Record<string, unknown> | null, envOverride = {}) {
+      const home = await fs.mkdtemp(path.join(root, "credential-"));
+      const env = managedAiHomeEnvironment(home);
+      await fs.mkdir(env.CODEX_HOME!);
+      await fs.writeFile(path.join(env.CODEX_HOME!, "config.toml"), 'model_provider = "fixture"\n');
+      const result = await runExecutor({
+        ...config, env: { ...env, ...envOverride },
+        ...(connection ? { managedAiConnection: { identity: connection, sessionIdentity: connection } } : {}),
+        managedAiRouting: { kind: "custom", auth: "api_key" },
+      }, { context, runtime: { sessionParams: previous } });
+      return { ...result, home, codexHome: env.CODEX_HOME! };
+    }
+
+    // The old engine used the unnormalized environment even with a managed
+    // connection, so this captures the previous fingerprint shape.
+    const old = await run(null);
+    const first = await run("grant-a:shared:secret-a:1", old.result.sessionParams);
+    expect(first.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    expect(first.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+    const sessionId = first.result.sessionParams?.acpSessionId;
+    expect(sessionId).toBe("backend-session");
+    // Model the provider writing its resumable transcript under the launch home.
+    const relativeRollout = path.join("sessions", "rollout-fixture.jsonl");
+    await fs.mkdir(path.join(first.codexHome, "sessions"), { recursive: true });
+    await fs.writeFile(path.join(first.codexHome, relativeRollout), "previous conversation");
+    await fs.rm(first.home, { recursive: true });
+
+    const resumed = await run("grant-a:shared:secret-a:1", first.result.sessionParams);
+    expect(resumed.codexHome).not.toBe(first.codexHome);
+    expect(resumed.sessionInputs[0]?.resumeSessionId).toBe(sessionId);
+    expect(resumed.result.sessionParams?.acpSessionId).toBe(sessionId);
+    await expect(fs.readFile(path.join(resumed.codexHome, relativeRollout), "utf8")).resolves.toBe("previous conversation");
+    expect(await fs.readdir(path.dirname(await fs.realpath(path.join(resumed.codexHome, "sessions"))))).toEqual(["archived_sessions", "sessions"]);
+
+    const changed = await run("grant-b:shared:secret-b:1", resumed.result.sessionParams);
+    expect(changed.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    expect(changed.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+    await expect(fs.stat(path.join(changed.codexHome, relativeRollout))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const changedEnv = await run("grant-a:shared:secret-a:1", resumed.result.sessionParams, { USER_OPTION: "changed" });
+    expect(changedEnv.sessionInputs[0]?.resumeSessionId).toBeUndefined();
   });
 
   it("reports a named reset when a session saved under a long key resumes as a digest key", async () => {
