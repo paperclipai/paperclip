@@ -9,8 +9,23 @@ export async function checkAntigravityPrivateHome(home: string): Promise<void> {
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error("Invalid Antigravity private home");
 }
 
+const PROXY_ENVIRONMENT_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "NO_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "no_proxy",
+  "all_proxy",
+] as const;
+
 /** Owned setup environment; never inherits credentials, endpoints, hooks,
- * Python startup options, proxy routing, or user configuration from the host. */
+ * Python startup options, or user configuration from the host. Proxy routing
+ * is the one exception: sign-in, credential checks, and model listing need
+ * the same egress route as agent runs, which already keep these variables
+ * (see createSanitizedAcpxSpawnInput). In a proxy-only deployment the setup
+ * child cannot reach Google without them. */
 export async function antigravityPrivateEnvironment(home: string): Promise<NodeJS.ProcessEnv> {
   await checkAntigravityPrivateHome(home);
   for (const name of ["host-home", "config", "data", "cache", "tmp"]) {
@@ -20,7 +35,13 @@ export async function antigravityPrivateEnvironment(home: string): Promise<NodeJ
     const stat = await lstat(directory);
     if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o777) !== 0o700) throw new Error("Invalid Antigravity private home");
   }
+  const proxyEnvironment: NodeJS.ProcessEnv = {};
+  for (const name of PROXY_ENVIRONMENT_KEYS) {
+    const value = process.env[name];
+    if (value) proxyEnvironment[name] = value;
+  }
   return {
+    ...proxyEnvironment,
     PATH: "/usr/bin:/bin", HOME: join(home, "host-home"), GEMINI_HOME: home,
     XDG_CONFIG_HOME: join(home, "config"), XDG_DATA_HOME: join(home, "data"), XDG_CACHE_HOME: join(home, "cache"), TMPDIR: join(home, "tmp"),
     // Success prevents browser openers from trying OS controllers; force file-backed token storage on both macOS and Linux.

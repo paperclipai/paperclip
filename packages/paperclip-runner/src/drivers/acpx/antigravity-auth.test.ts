@@ -275,7 +275,7 @@ rl.on('line', line => {
       AGY_CLI_DISABLE_AUTO_UPDATE: "1",
       BROWSER: "/usr/bin/true",
     });
-    expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS|HTTP_PROXY)/.test(key))).toBe(false);
+    expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS)/.test(key))).toBe(false);
 
     const uniqueCode = `4/0valid-cli-code-${Date.now()}`;
     const pasted = `https://antigravity.google/oauth-callback?state=${encodeURIComponent(stateToken)}&code=${encodeURIComponent(uniqueCode)}&scope=email&extra=ignored`;
