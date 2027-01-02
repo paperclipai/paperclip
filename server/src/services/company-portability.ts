@@ -74,6 +74,7 @@ import {
   issueCommentPresentationSchema,
   normalizeAgentUrlKey,
   PERMISSION_KEYS,
+  isInstanceAdminOnlyPermissionKey,
 } from "@paperclipai/shared";
 import { sha256HexOfBytes } from "@paperclipai/shared/portability-hash";
 import {
@@ -3599,9 +3600,10 @@ export function companyPortabilityService(db: Db, storage?: StorageService) {
     permissionGrants: PortableAgentPermissionGrant[],
     grantedByUserId: string | null,
   ) {
-    if (permissionGrants.length === 0) return;
+    const importable = permissionGrants.filter((grant) => !isInstanceAdminOnlyPermissionKey(grant.permissionKey));
+    if (importable.length === 0) return;
     await access.ensureMembership(companyId, "agent", agentId, "member", "active");
-    for (const grant of permissionGrants) {
+    for (const grant of importable) {
       await access.setPrincipalPermission(
         companyId,
         "agent",

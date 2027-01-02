@@ -24,6 +24,8 @@ const mockAccessService = vi.hoisted(() => ({
   hasPermission: vi.fn(),
   ensureMembership: vi.fn(),
   setPrincipalPermission: vi.fn(),
+  listPrincipalGrants: vi.fn(async () => []),
+  isInstanceAdmin: vi.fn(async () => false),
 }));
 
 const mockCompanySkillService = vi.hoisted(() => ({

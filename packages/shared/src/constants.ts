@@ -1645,8 +1645,17 @@ export const PERMISSION_KEYS = [
   "tasks:retry",
   "joins:approve",
   "teams:create",
+  "agents:configure_host_commands",
 ] as const;
 export type PermissionKey = (typeof PERMISSION_KEYS)[number];
+
+// Saved only by an instance admin through the agent's own permission switch.
+// Invite defaults, company imports and the generic grant APIs refuse these keys.
+export const INSTANCE_ADMIN_ONLY_PERMISSION_KEYS: readonly PermissionKey[] = ["agents:configure_host_commands"];
+
+export function isInstanceAdminOnlyPermissionKey(key: string): boolean {
+  return (INSTANCE_ADMIN_ONLY_PERMISSION_KEYS as readonly string[]).includes(key);
+}
 
 export const TOOL_APPLICATION_TYPES = ["rest_api", "mcp_http", "mcp_stdio", "paperclip_plugin", "a2a", "chat"] as const;
 export type ToolApplicationType = (typeof TOOL_APPLICATION_TYPES)[number];

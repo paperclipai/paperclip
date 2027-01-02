@@ -25,8 +25,8 @@ import {
   toolConnections,
   userSecretDeclarations,
 } from "@paperclipai/db";
-import type { PermissionKey, PrincipalType } from "@paperclipai/shared";
-import { conflict } from "../errors.js";
+import { INSTANCE_ADMIN_ONLY_PERMISSION_KEYS, isInstanceAdminOnlyPermissionKey, type PermissionKey, type PrincipalType } from "@paperclipai/shared";
+import { badRequest, conflict } from "../errors.js";
 import { assertAssignableAgent } from "./agent-assignability.js";
 import { authorizationService, type AuthorizationActor, type AuthorizationResource } from "./authorization.js";
 import { ensureHumanRoleDefaultGrants } from "./principal-access-compatibility.js";
@@ -54,6 +54,14 @@ type MemberArchiveInput = {
     assigneeUserId?: string | null;
   } | null;
 };
+
+// Generic grant writers replace a principal's ordinary grants. Instance-admin-only
+// grants have their own switch and keep the grantor that switch saved, so these
+// writers neither write nor remove them.
+function assertNoInstanceAdminOnlyGrants(grants: readonly { permissionKey: string }[]) {
+  const key = grants.find((grant) => isInstanceAdminOnlyPermissionKey(grant.permissionKey))?.permissionKey;
+  if (key) throw badRequest(`Only an instance admin can save ${key}, from the agent's own permission switch`);
+}
 
 export function accessService(db: Db) {
   const authorization = authorizationService(db);
@@ -530,6 +538,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertNoInstanceAdminOnlyGrants(grants);
     const member = await db.transaction(async (tx) => {
       const found = await tx.select().from(companyMemberships)
         .where(and(eq(companyMemberships.companyId, companyId), eq(companyMemberships.id, memberId)))
@@ -542,6 +551,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, found.principalType),
             eq(principalPermissionGrants.principalId, found.principalId),
+            notInArray(principalPermissionGrants.permissionKey, [...INSTANCE_ADMIN_ONLY_PERMISSION_KEYS]),
           ),
         );
       if (grants.length > 0) {
@@ -580,6 +590,7 @@ export function accessService(db: Db) {
     },
     grantedByUserId: string | null,
   ) {
+    assertNoInstanceAdminOnlyGrants(data.grants);
     const result = await memberAccessTransaction(async (tx) => {
       await tx.execute(sql`
         select ${companyMemberships.id}
@@ -657,6 +668,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, existing.principalType),
             eq(principalPermissionGrants.principalId, existing.principalId),
+            notInArray(principalPermissionGrants.permissionKey, [...INSTANCE_ADMIN_ONLY_PERMISSION_KEYS]),
           ),
         );
       if (data.grants.length > 0) {
@@ -1064,6 +1076,7 @@ export function accessService(db: Db) {
     grants: GrantInput[],
     grantedByUserId: string | null,
   ) {
+    assertNoInstanceAdminOnlyGrants(grants);
     await db.transaction(async (tx) => {
       await tx
         .delete(principalPermissionGrants)
@@ -1072,6 +1085,7 @@ export function accessService(db: Db) {
             eq(principalPermissionGrants.companyId, companyId),
             eq(principalPermissionGrants.principalType, principalType),
             eq(principalPermissionGrants.principalId, principalId),
+            notInArray(principalPermissionGrants.permissionKey, [...INSTANCE_ADMIN_ONLY_PERMISSION_KEYS]),
           ),
         );
       if (grants.length === 0) return;
