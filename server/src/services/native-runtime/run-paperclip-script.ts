@@ -6,6 +6,7 @@ import os from "node:os";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 import { HttpError, forbidden, unprocessable } from "../../errors.js";
+import { sanitizePostgresJsonbValue } from "../../utils/jsonb-unicode.js";
 import { RUNNER_TOOL_RESULT_MAX_BYTES } from "./runner-tool-results.js";
 import {
   CHILD_BOOTSTRAP_SOURCE,
@@ -875,7 +876,7 @@ export async function executePaperclipScript(
             durationMs: Math.max(0, Date.now() - startedAt),
           },
         };
-        const envelope = sanitizeScriptJsonValue(rawEnvelope);
+        const envelope = sanitizePostgresJsonbValue(rawEnvelope);
         const serializedBytes = Buffer.byteLength(JSON.stringify(envelope) ?? "", "utf8");
         if (serializedBytes > RUNNER_TOOL_RESULT_MAX_BYTES) {
           fail(
@@ -976,17 +977,4 @@ export async function executePaperclipScript(
       persistent: allowPersistent,
     });
   });
-}
-
-function sanitizeScriptJsonValue<T>(value: T): T {
-  const json = JSON.stringify(value);
-  if (json === undefined || !/(?<!\\)(?:\\\\)*\\u(?:0000|d[89a-f][0-9a-f]{2})/i.test(json)) {
-    return value;
-  }
-  return JSON.parse(
-    json.replace(
-      /(?<!\\)((?:\\\\)*)\\u(0000|d[89a-f][0-9a-f]{2})/gi,
-      (_match, backslashes: string, code: string) => `${backslashes}${code === "0000" ? "" : "\\ufffd"}`,
-    ),
-  ) as T;
 }

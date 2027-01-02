@@ -1056,6 +1056,7 @@ function checkpointState(records: ReadonlyMap<string, string>) {
     || state.committedEvents.some((event, index) => eventKeys[index] !== `event:${event.sourceSeq}`)) {
     throw new Error("native_runner_checkpoint_invalid");
   }
+  sanitizeStoredCommands(state);
   return { state, runnerVersion: header.runnerVersion, runnerDigest: header.runnerDigest };
 }
 
@@ -1316,6 +1317,7 @@ function canonicalJson(
 export const durableRecoveryInternals = Object.freeze({
   canonicalJson,
   controllerJson: (value: unknown) => controllerJson(value),
+  sanitizeCommandPayload: <T>(value: T): T => sanitizeUnpairedSurrogatesJsonValue(value),
   captureCheckpoint: (state: DurablePrpControlPlaneStore["state"], runnerVersion: string, runnerDigest: string,
     cache?: CheckpointRecordCache) => captureCheckpoint(state, runnerVersion, runnerDigest, cache),
   createCheckpointRecordCache: () => new CheckpointRecordCache(),
@@ -2599,6 +2601,20 @@ function sanitizeUnpairedSurrogatesJsonValue<T>(value: T): T {
   ) as T;
 }
 
+function sanitizeStoredCommands(state: StoredCoreState): void {
+  for (const command of state.commands) {
+    command.payload = sanitizeUnpairedSurrogatesJsonValue(command.payload);
+  }
+  if (state.warmTransition) {
+    state.warmTransition.command.payload = sanitizeUnpairedSurrogatesJsonValue(
+      state.warmTransition.command.payload,
+    );
+  }
+  if (state.runAttachTemplate) {
+    state.runAttachTemplate = sanitizeUnpairedSurrogatesJsonValue(state.runAttachTemplate);
+  }
+}
+
 function encryptSecureJson(
   channel: SecureChannel,
   value: unknown,
@@ -2783,6 +2799,7 @@ class DurableCoreStore {
           "Control-plane state is invalid or does not match the requested PRP identity.",
         );
       }
+      sanitizeStoredCommands(parsed);
       this.#state = parsed;
     } else {
       this.#state = initialCoreState(identity);
@@ -3316,11 +3333,10 @@ class AuthorityConnection {
 
   sendJson(value: unknown): void {
     if (this.#closed) return;
-    const safeValue = sanitizeUnpairedSurrogatesJsonValue(value);
     this.wire.sendJson(
       this.secureChannel === null
-        ? safeValue
-        : encryptSecureJson(this.secureChannel, safeValue),
+        ? value
+        : encryptSecureJson(this.secureChannel, value),
     );
   }
 
@@ -5264,16 +5280,20 @@ export class DurablePrpControlPlane {
     deliverImmediately = false,
   ): DurableRecoveryCoreCommand {
     this.#store.assertWritable();
+    // Normalize unpaired UTF-16 surrogates up front so Rust serde_json on
+    // runnerd never rejects a delivered command frame and idempotent replay
+    // comparisons against persisted commands always match.
+    const normalizedPayload = sanitizeUnpairedSurrogatesJsonValue(structuredClone(payload));
     const authorityRunId = this.#authorityRunId();
     const retainedSource = this.#semanticInputSourceRunId ?? this.#identity.runId;
     const prior = commandId ? this.#getCommand(commandId) : undefined;
     if (authorityRunId !== undefined && retainedSource !== authorityRunId
       && !isRunnerRecoveryMaintenanceCommand(type)
       && !(this.#settlingOrphanedSourceInput && type === "semantic_tool.result")
-      && !(type === "run.attach" && isRecord(payload.paperclipNextAuthority)
-        && isRecord(payload.paperclipNextAuthority.identity)
-        && payload.paperclipNextAuthority.identity.runId === authorityRunId)
-      && !(prior && prior.status !== "pending" && prior.type === type && controllerJson(prior.payload) === controllerJson(payload))) {
+      && !(type === "run.attach" && isRecord(normalizedPayload.paperclipNextAuthority)
+        && isRecord(normalizedPayload.paperclipNextAuthority.identity)
+        && normalizedPayload.paperclipNextAuthority.identity.runId === authorityRunId)
+      && !(prior && prior.status !== "pending" && prior.type === type && controllerJson(prior.payload) === controllerJson(normalizedPayload))) {
       throw new Error("native_runner_source_attachment_pending");
     }
     const staged = this.#store.state.stagedRunAttachment;
@@ -5282,7 +5302,7 @@ export class DurablePrpControlPlane {
         && !["runner.drain", "session.snapshot", "turn.stop", "runner.suspend", "session.close"].includes(type)));
     if (staged && !retireStaged) {
       if (type === "run.attach") {
-        const { paperclipNextAuthority, ...template } = payload;
+        const { paperclipNextAuthority, ...template } = normalizedPayload;
         const priorStagedCommand =
           staged.commandId !== null
             ? this.#store.state.commands.find((candidate) => candidate.commandId === staged.commandId)
@@ -5308,7 +5328,7 @@ export class DurablePrpControlPlane {
       if (
         commandId === transition.command.commandId &&
         type === "run.attach" &&
-        controllerJson(payload) === controllerJson(transition.command.payload)
+        controllerJson(normalizedPayload) === controllerJson(transition.command.payload)
       )
         return transition.command;
       throw new Error(
@@ -5317,7 +5337,7 @@ export class DurablePrpControlPlane {
     }
     if (
       type === "run.attach" &&
-      payload.paperclipNextAuthority !== undefined &&
+      normalizedPayload.paperclipNextAuthority !== undefined &&
       ![...this.#connections].some(
         (connection) =>
           connection.secureChannel !== null &&
@@ -5343,7 +5363,7 @@ export class DurablePrpControlPlane {
       if (existing !== undefined) {
         if (
           existing.type !== type ||
-          controllerJson(existing.payload) !== controllerJson(payload)
+          controllerJson(existing.payload) !== controllerJson(normalizedPayload)
         ) {
           throw new Error(
             "Durable PRP command replay conflicts with persisted state.",
@@ -5380,9 +5400,7 @@ export class DurablePrpControlPlane {
       issuedAt: new Date().toISOString(),
       // The journal owns its copy: checkpoints reuse a command's JSON while
       // its fields keep the same values, so a caller must not edit it later.
-      // Replace unpaired UTF-16 surrogates so Rust serde_json on runnerd never
-      // rejects a delivered command frame and loops reconnecting.
-      payload: sanitizeUnpairedSurrogatesJsonValue(structuredClone(payload)),
+      payload: normalizedPayload,
       status: "pending",
       result: null,
     };

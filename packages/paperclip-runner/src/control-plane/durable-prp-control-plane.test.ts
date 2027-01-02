@@ -8250,39 +8250,44 @@ describe("host-tool callback orphaned by a server restart", () => {
     }
   });
 
-  it("replaces unpaired UTF-16 surrogates in queued semantic_tool.result commands and pre-upgrade checkpoints before wire delivery", async () => {
+  it("replaces unpaired UTF-16 surrogates in queued semantic_tool.result commands, allows idempotent retries, and sanitizes pre-upgrade checkpoints on restore", async () => {
     const root = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-prp-"));
+    const restoredRoot = mkdtempSync(resolve(tmpdir(), "paperclip-surrogate-prp-restored-"));
     const core = new DurablePrpControlPlane({
       stateDirectory: root,
       identity,
       expectedRunnerVersion,
       expectedRunnerDigest,
     });
+    let restored: DurablePrpControlPlane | null = null;
     try {
       await core.start();
       const client = (await authenticate(core, core.issueBootstrapTicket()))!;
-      const queued = core.queueCommand(
-        "semantic_tool.result",
-        {
-          callId: "call-surrogate-1",
-          operationId: "run_paperclip_script",
-          result: {
-            slicedLow: "\udee1tail",
-            slicedHigh: "head\ud83d",
-            validEmoji: "🚀",
-            literalEscape: "\\udee1",
-          },
-          isError: false,
+      const leaseToken = client.leaseToken!;
+      const rawPayload = {
+        callId: "call-surrogate-1",
+        operationId: "run_paperclip_script",
+        result: {
+          slicedLow: "\udee1tail",
+          slicedHigh: "head\ud83d",
+          validEmoji: "🚀",
+          literalEscape: "\\udee1",
         },
-        "cmd_surrogate_1",
-        true,
-      );
+        isError: false,
+      };
+      const queued = core.queueCommand("semantic_tool.result", rawPayload, "cmd_surrogate_1", true);
       expect(queued.payload.result).toEqual({
         slicedLow: "\ufffdtail",
         slicedHigh: "head\ufffd",
         validEmoji: "🚀",
         literalEscape: "\\udee1",
       });
+
+      // Repeating the identical commandId with the raw unpaired-surrogate payload
+      // must be treated as an idempotent replay, not a conflict.
+      const replayed = core.queueCommand("semantic_tool.result", rawPayload, "cmd_surrogate_1", false);
+      expect(replayed.commandId).toBe("cmd_surrogate_1");
+      expect(replayed.controllerSeq).toBe(queued.controllerSeq);
 
       const delivered1 = await receiveSecure(client);
       expect(delivered1?.kind).toBe("command");
@@ -8304,9 +8309,8 @@ describe("host-tool callback orphaned by a server restart", () => {
       });
       await vi.waitFor(() => expect(core.commandOutcome("cmd_surrogate_1")?.status).toBe("completed"));
 
-      // Simulate a pre-upgrade checkpoint command that still has an unpaired
-      // surrogate stored on disk before this fix rolled out, then reconnect so
-      // the control plane replays it over the encrypted wire.
+      // Simulate a pre-upgrade checkpoint saved by an older release while a
+      // pending semantic_tool.result command with unpaired surrogates was in flight.
       const legacy = core.queueCommand(
         "semantic_tool.result",
         {
@@ -8319,20 +8323,58 @@ describe("host-tool callback orphaned by a server restart", () => {
         false,
       );
       (legacy.payload.result as { text: string }).text = "\udee1legacy\ud83d";
-      // Re-trigger delivery of the existing pending command (without recreating it)
-      // to exercise AuthorityConnection.sendJson sanitization of pre-upgrade state.
-      core.queueCommand("semantic_tool.result", legacy.payload, "cmd_surrogate_legacy", true);
+      const preUpgradeCheckpoint = durableRecoveryInternals.captureCheckpoint(
+        core.store.state,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      );
+      expect(preUpgradeCheckpoint.records.get(`command:${legacy.controllerSeq}`)).toContain("\\udee1legacy\\ud83d");
 
-      const delivered2 = await receiveSecure(client);
-      expect(delivered2?.kind).toBe("command");
-      expect(JSON.stringify(delivered2)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
-      const wireCmd2 = delivered2!.payload as { commandId: string; payload: { result: { text: string } } };
-      expect(wireCmd2.commandId).toBe("cmd_surrogate_legacy");
-      expect(wireCmd2.payload.result.text).toBe("\ufffdlegacy\ufffd");
       client.socket.destroy();
+      await core.stop();
+
+      // Restore the pre-upgrade checkpoint into a fresh controller directory,
+      // reconnect the runner, and confirm the command is sanitized, delivered,
+      // and completed.
+      decodeDurablePrpCheckpoint(preUpgradeCheckpoint.records).restoreSessionDirectory(restoredRoot);
+      restored = new DurablePrpControlPlane({
+        stateDirectory: resolve(restoredRoot, "control-plane"),
+        identity,
+        expectedRunnerVersion,
+        expectedRunnerDigest,
+      });
+      await restored.start();
+      const restoredCmd = restored.getCommand("cmd_surrogate_legacy");
+      expect(restoredCmd?.payload.result).toEqual({ text: "\ufffdlegacy\ufffd" });
+
+      const reconnected = (await authenticate(restored, leaseToken))!;
+      expect(JSON.stringify(reconnected.welcome)).not.toMatch(/(?<!\\)(?:\\\\)*\\ud[89a-f][0-9a-f]{2}/i);
+      const pendingCommands = (reconnected.welcome.payload as {
+        pendingCommands: Array<{ commandId: string; controllerSeq: number; payload: { result: { text: string } } }>;
+      }).pendingCommands;
+      const wireCmd2 = pendingCommands.find((cmd) => cmd.commandId === "cmd_surrogate_legacy");
+      expect(wireCmd2).toBeDefined();
+      expect(wireCmd2!.payload.result.text).toBe("\ufffdlegacy\ufffd");
+
+      sendSecure(reconnected, {
+        protocol: "paperclip.runner",
+        version: 1,
+        kind: "command_result",
+        payload: {
+          commandId: "cmd_surrogate_legacy",
+          commandType: "semantic_tool.result",
+          controllerSeq: wireCmd2!.controllerSeq,
+          status: "completed",
+          result: { ok: true },
+        },
+      });
+      await vi.waitFor(() => expect(restored!.commandOutcome("cmd_surrogate_legacy")?.status).toBe("completed"));
+      reconnected.socket.destroy();
     } finally {
       await core.stop();
+      await restored?.stop();
       rmSync(root, { recursive: true, force: true });
+      rmSync(restoredRoot, { recursive: true, force: true });
     }
   });
 });
