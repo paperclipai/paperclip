@@ -222,6 +222,34 @@ describe("isClaudeTransientUpstreamError", () => {
     );
   });
 
+  it("classifies exhausted paid usage credits as provider quota, not transient", () => {
+    const errorMessage =
+      "You're out of usage credits. Switch to another model, or manage usage credits at claude.ai/settings/usage";
+
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeProviderQuotaError({ parsed: { is_error: true, result: errorMessage } })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+    expect(extractClaudeRetryNotBefore({ errorMessage })).toBeNull();
+  });
+
+  it("keeps exhausted usage credits out of the transient ladder when 429 lines precede them", () => {
+    const input = {
+      stderr: "API Error: 429 rate_limit_error\nAPI Error: 429 rate_limit_error\n",
+      errorMessage: "You're out of usage credits. Switch to another model, or manage usage credits at claude.ai/settings/usage",
+    };
+
+    expect(isClaudeProviderQuotaError(input)).toBe(true);
+    expect(isClaudeTransientUpstreamError(input)).toBe(false);
+  });
+
+  it("classifies the Anthropic API low credit balance error as provider quota", () => {
+    const errorMessage =
+      'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}';
+
+    expect(isClaudeProviderQuotaError({ errorMessage })).toBe(true);
+    expect(isClaudeTransientUpstreamError({ errorMessage })).toBe(false);
+  });
+
   it("classifies Anthropic API rate_limit_error and overloaded_error as transient", () => {
     expect(
       isClaudeTransientUpstreamError({
