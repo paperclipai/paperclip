@@ -923,6 +923,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   "github_repo_not_accessible",
   "configuration_incomplete",
   "native_provider_model_rejected",
+  // The operator timeout ended the run. No automatic replacement session.
+  "native_session_timed_out",
   "provider_tool_definition_invalid",
   NATIVE_SANDBOX_DISK_FULL,
   "adapter_engine_unavailable",

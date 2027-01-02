@@ -312,6 +312,8 @@ import {
   NativeGovernedWaitSettlementPendingError,
   NativeRunnerSourceReconciliationRequiredError,
   NativeSessionCleanupQuarantinedError,
+  NativeSessionTimedOutError,
+  NATIVE_SESSION_TIMED_OUT_CODE,
   NativeSessionCloseUnrecoverableError,
   exitedRunnerLineageStopped,
   NativeSessionProtocolIntegrityError,
@@ -12800,6 +12802,8 @@ export function nativeSessionFailureDisposition(
     sourceFailureCode === "native_session_cleanup_quarantined" ||
     sourceFailureCode === "native_adopted_runner_authentication_timeout" ||
     sourceFailureCode === "native_provider_usage_limit" ||
+    // The operator timeout ends the run. A resume would get the full limit again.
+    sourceFailureCode === NATIVE_SESSION_TIMED_OUT_CODE ||
     sourceFailureCode === NATIVE_PROVIDER_SESSION_CLOSED ||
     sourceFailureCode === NATIVE_PROVIDER_STARTUP_REJECTED ||
     sourceFailureCode === NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER ||
@@ -13306,6 +13310,7 @@ function classifyNativeSessionFailure(
   | typeof NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER
   | typeof NATIVE_HARNESS_STATE_MISMATCH
   | "native_session_cleanup_quarantined"
+  | typeof NATIVE_SESSION_TIMED_OUT_CODE
   | "native_adopted_runner_authentication_timeout"
   | "runner_remote_provider_artifact_incompatible"
   | "runner_remote_artifact_platform_mismatch"
@@ -13421,12 +13426,17 @@ function classifyNativeSessionFailure(
     return "native_event_replay_conflict";
   if (error instanceof NativeSessionCleanupQuarantinedError)
     return "native_session_cleanup_quarantined";
+  if (error instanceof NativeSessionTimedOutError)
+    return NATIVE_SESSION_TIMED_OUT_CODE;
   if (error instanceof NativeRunnerIngressAcquisitionError) {
     return error.failure.httpStatus === 401 || error.failure.httpStatus === 403
       ? "runner_ingress_access_rejected" : "runner_ingress_acquisition_failed";
   }
   if (runnerClosedTurnStartSession(error)) return NATIVE_PROVIDER_SESSION_CLOSED;
   const message = error instanceof Error ? error.message : String(error);
+  // A runner from before the typed error reports only the message.
+  if ((error as { code?: unknown } | null)?.code === NATIVE_SESSION_TIMED_OUT_CODE
+    || /^native session timed out after \d+ms$/.test(message)) return NATIVE_SESSION_TIMED_OUT_CODE;
   if (/"code":"controller_sequence_mismatch"/.test(message)) return NATIVE_CONTROLLER_JOURNAL_BEHIND_RUNNER;
   if (isNativeRunPayloadTooLarge(error)) return NATIVE_RUN_PAYLOAD_TOO_LARGE;
   if (/^(?:runner_ingress_unavailable: runnerd exited unexpectedly with code 1: )?runner_task_admission_rejected: (session_state_unavailable|account_binding_mismatch)$/.test(message)) {
