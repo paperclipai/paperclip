@@ -95,6 +95,19 @@ describePostgres("agent configuration save latency", () => {
     expect(allocate).not.toHaveBeenCalled(); expect(probe).not.toHaveBeenCalled(); expect(globalThis.fetch).not.toHaveBeenCalled();
   });
 
+  it("logs only the adapter config keys a partial patch changes", async () => {
+    await db.update(agents).set({ runtimeConfig: { aiConnection: binding } }).where(eq(agents.id, agent.id));
+    const response = await request(app).patch(`/api/agents/${agent.id}`).send({ adapterConfig: { model: "gpt-5.6-luna" } });
+    expect(response.status, JSON.stringify(response.body)).toBe(200);
+    expect((await readAgent()).adapterConfig.provider).toBe("codex");
+    const [activity] = await db.select().from(activityLog)
+      .where(and(eq(activityLog.entityId, agent.id), eq(activityLog.action, "agent.updated")));
+    expect(activity?.details).toMatchObject({ changedTopLevelKeys: ["adapterConfig"] });
+    const changedKeys = (activity?.details as { changedAdapterConfigKeys: string[] }).changedAdapterConfigKeys;
+    expect(changedKeys).toContain("model");
+    expect(changedKeys).not.toContain("provider");
+  });
+
   it("renames generated chat titles for each user while preserving custom titles and other tasks", async () => {
     const oldTitle = `Chat with ${agent.name}`;
     const [otherAgent] = await db.insert(agents).values({ companyId: agent.companyId, name: "Other agent" }).returning();
