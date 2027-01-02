@@ -7587,6 +7587,25 @@
       "reviewedAt": "2026-12-31",
       "liveProof": "protocol-only-probe: Verified live https://api.x.com/mcp accepts Bearer header authentication per RFC 9728 PRM (bearer_methods_supported: [\"header\"]). Account-bound Bearer Token tools/list not run (requires funded X Developer App on pay-per-use credits); reviewedTools.quarantineNewEntries=true gates all discovered tools until reviewed.",
       "keyPermissions": "Copy the App-only Bearer Token from your X Developer App in console.x.com. Supports public read and search endpoints only."
+    },
+    {
+      "app": "openclips",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "mcp"
+      ],
+      "capability": "write",
+      "supportedActions": "Quote generation costs, inspect saved creatives, brands, products, characters, presets, and skills, generate AI videos and images, and invoke OpenClips API endpoints through the official hosted MCP server.",
+      "evidence": [
+        "https://mcp.openclips.ai/.well-known/oauth-protected-resource",
+        "https://mcp.openclips.ai/.well-known/oauth-authorization-server",
+        "https://openclips.ai/mcp",
+        "https://openclips.ai/mcp.md"
+      ],
+      "reviewedAt": "2027-01-01",
+      "liveProof": "protocol-only-probe: Verified live POST https://mcp.openclips.ai returns 401 with RFC 9728 WWW-Authenticate pointing to https://mcp.openclips.ai/.well-known/oauth-protected-resource (HTTP 200), RFC 8414 AS metadata at https://mcp.openclips.ai/.well-known/oauth-authorization-server (HTTP 200, PKCE S256, DCR, scope mcp), loopback DCR POST https://mcp.openclips.ai/register with http://127.0.0.1:3100/api/tools/oauth/callback (HTTP 201 Created, token_endpoint_auth_method=none), and non-loopback HTTPS DCR returning 400 invalid_redirect_uri confirming the customer OAuth fallback. Post-auth tools/list and tool execution were not run in a local Paperclip test-drive, so reviewedTools stays empty with unlisted=write and quarantineNewEntries=true to quarantine all initially discovered tools until operator review with Ask-first defaults on write and destructive actions."
     }
   ]
 }

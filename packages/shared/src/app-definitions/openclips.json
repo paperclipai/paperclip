@@ -1,0 +1,73 @@
+{
+  "schemaVersion": 1,
+  "slug": "openclips",
+  "name": "OpenClips",
+  "description": "Generate AI videos, images, and product ads across multiple models with upfront credit quotes through the official OpenClips hosted MCP server.",
+  "categories": [
+    "content",
+    "ai"
+  ],
+  "featured": false,
+  "branding": {
+    "logoUrl": "/brands/apps/openclips.svg"
+  },
+  "urlPatterns": [
+    "https://mcp.openclips.ai/*",
+    "https://openclips.ai/*"
+  ],
+  "docsUrl": "https://openclips.ai/mcp",
+  "redirectConstraints": "https-or-loopback-http",
+  "agentInstructions": {
+    "id": "openclips-default-v1",
+    "version": 1,
+    "text": "When using OpenClips, call preview_cost first and confirm the exact credit price, target model, aspect ratio, and duration with the user before running generate_marketplace_video, generate_marketplace_image, or call_api because generations spend account credits. Reuse saved brands, products, and characters when consistent product or presenter visuals are needed, and include resulting creative IDs and Library links in your response."
+  },
+  "reviewedTools": {
+    "reviewedAt": "2027-01-01",
+    "sourceUrl": "https://mcp.openclips.ai/.well-known/oauth-protected-resource",
+    "read": [],
+    "write": [],
+    "destructive": [],
+    "unlisted": "write",
+    "quarantineNewEntries": true
+  },
+  "methods": [
+    {
+      "key": "mcp-oauth",
+      "label": "Sign in with OpenClips",
+      "transport": "mcp_remote",
+      "auth": "oauth",
+      "ownershipModes": [
+        "dcr",
+        "customer"
+      ],
+      "grantKinds": [
+        "user"
+      ],
+      "whenToUse": "Use browser sign-in for the official OpenClips hosted MCP server to quote prices and generate videos, images, and product ads.",
+      "defaults": {
+        "serverUrl": "https://mcp.openclips.ai",
+        "discoveryUrl": "https://mcp.openclips.ai/.well-known/oauth-protected-resource",
+        "authorizationEndpoint": "https://mcp.openclips.ai/authorize",
+        "tokenEndpoint": "https://mcp.openclips.ai/token",
+        "scopesHint": [
+          "mcp"
+        ]
+      },
+      "guidanceMd": "Sign in with your OpenClips account and approve access in your browser. Local Paperclip instances register automatically via OAuth 2.1 Dynamic Client Registration on loopback callbacks. Hosted HTTPS deployments that need an approved redirect URI can enter an OpenClips OAuth client ID and secret under Advanced. Newly discovered tools are quarantined for review in Permissions before first use, write and destructive actions default to Ask first, and generated outputs save to your OpenClips Library.",
+      "warnings": [
+        "Generating videos and images spends credits from your OpenClips account balance. Call preview_cost before generating to verify the exact price, and note that failed generations refund automatically.",
+        "Dynamic Client Registration accepts loopback redirect URIs on local instances, while non-loopback HTTPS deployments require a pre-approved redirect URI or customer OAuth client from OpenClips."
+      ],
+      "consoleLinks": {
+        "docs": "https://openclips.ai/mcp"
+      },
+      "riskTier": "S4",
+      "capabilityProfile": {
+        "key": "write",
+        "label": "Read and write",
+        "description": "Inspect saved creatives, brands, products, presets, and cost quotes, and generate AI videos and images using your OpenClips account."
+      }
+    }
+  ]
+}
