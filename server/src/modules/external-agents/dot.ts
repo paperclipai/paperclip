@@ -76,7 +76,7 @@ import { issueService } from "../../services/issues.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage, isOperatorChatTurn, readDirectOperatorChatMessage } from "./direct-chat.js";
 import { directChatReplyReportSchema, matchesDirectChatReplyContract, previewDirectChatTools } from "./direct-chat-reply.js";
 import { dotReplyAcceptanceId, dotShortReply } from "./dot-short-reply.js";
-import { compactDotChatText, DOT_COMPACT_CHAT_VIEW } from "./dot-chat-offer.js";
+import { compactDotChatOffer, DOT_COMPACT_CHAT_VIEW } from "./dot-chat-offer.js";
 import { READ_CURRENT_WAKE_COMMENTS_TOOL_NAME } from "../../services/native-runtime/current-wake-comments.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
 import { resolveNativeCompletionPolicy } from "../../services/native-runtime/completion-contracts.js";
@@ -543,7 +543,7 @@ function createBroker(db: Db) {
 
   async function projectAssignment(
     queryDb: Db, principal: McpPrincipal, authority: Awaited<ReturnType<typeof authorizeAssignment>>,
-    options: { compactChatOffer?: boolean; compactReply?: boolean; requireDotPreview?: boolean; compactDotChatOffer?: boolean },
+    options: { compactChatOffer?: boolean; compactReply?: boolean; requireDotPreview?: boolean; dotAssignmentView?: typeof DOT_COMPACT_CHAT_VIEW },
   ) {
     const { binding, assignment, issue, run } = authority;
     const assignmentId = assignment.id;
@@ -570,14 +570,7 @@ function createBroker(db: Db) {
       ? previewDotChatTools(visibleTools ?? tools, wake, message.id, assignment.projection.text)
       : undefined;
     if (options.requireDotPreview && !dotPreview) return;
-    const compactDotText = options.compactDotChatOffer && dotPreview && issue && run?.invocationSource === "on_demand" &&
-      issue.originKind === "manual" && !run.contextSnapshot?.interactionId
-      ? compactDotChatText({
-        projection: assignment.projection, context: run.contextSnapshot, runnerProfile: run.runnerProfileJson,
-        companyPrefix: principal.company.issuePrefix, companyId: binding.companyId, agentId: binding.agentId,
-        bindingId: binding.id, bindingGeneration: binding.generation, issueId: issue.id, runId: run.id,
-        normalizedSessionId: assignment.normalizedSessionId,
-      }) : undefined;
+    const dotOfferView = dotPreview ? compactDotChatOffer(authority, principal.company.issuePrefix, options.dotAssignmentView) : undefined;
     const canLookUpPostedComments = grok && fromBotConversation && Array.isArray(tools) &&
       ["search_api", "call_api"].every(operationId => tools.some(tool => tool?.operationId === operationId));
     const grokTools = grok ? visibleTools : undefined;
@@ -645,7 +638,7 @@ function createBroker(db: Db) {
         ...dotPreview.catalog,
       } : {}),
       ...assignment.projection, ...(visibleTools ? { tools: visibleTools } : {}), ...toolPreview, ...dotPreview?.catalog,
-      ...(compactDotText ? { offerView: DOT_COMPACT_CHAT_VIEW, text: compactDotText } : {}),
+      ...dotOfferView,
       ...(inlineDotReply ? inlineDotInstructions(assignment.projection.instructions) : {}),
       ...(assignmentInboxAfter !== undefined ? { assignmentInboxAfter } : {}),
       ...requestContext,
@@ -687,7 +680,7 @@ function createBroker(db: Db) {
       if (assignment.status !== "offered" || assignment.acceptBy <= now || assignment.expiresAt <= now) return {};
       const offer = includeAssignment
         ? await projectAssignment(queryDb, principal, authority, {
-          requireDotPreview: true, compactDotChatOffer: includeAssignment === DOT_COMPACT_CHAT_VIEW,
+          requireDotPreview: true, dotAssignmentView: includeAssignment === DOT_COMPACT_CHAT_VIEW ? includeAssignment : undefined,
         })
         : undefined;
       if (includeAssignment) assertAssignmentReadDeadline(assignment);

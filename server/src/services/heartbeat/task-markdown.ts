@@ -12,6 +12,18 @@ import { GOALS_INTERVIEW_DIRECTIVE, ONBOARDING_CAPABILITIES_DIRECTIVE, ONBOARDIN
 export const NATIVE_PLAN_REVIEW_DIRECTIVE =
   "Paperclip asks the user to approve the plan once it is saved as this task's Plan document (key \"plan\"), so do not open your own approval or confirmation card for it.";
 
+export function renderPaperclipChatModeDirective(companyPrefix: string | null, mode: string,
+  { grokChatOffer, compactReference }: { grokChatOffer?: "full" | "compact"; compactReference?: string } = {},
+) {
+  const { text, reference } = renderAgentChatDirective(companyPrefix);
+  const directive = grokChatOffer === "compact"
+    ? "Answer a clear self-contained chat request directly. If you need an app, tool, change, handoff, approval, question card, or deliverable, read the full assignment after acceptance before proceeding. Follow existing authority and approval rules. Keep this chat's task separate from delegated work."
+    : grokChatOffer === "full"
+      ? text.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
+      : compactReference === undefined ? text : compactReference + text.slice(reference.length);
+  return ["Chat mode directive:", directive, `Current composer mode: ${mode}.`].join("\n");
+}
+
 export function buildPaperclipTaskMarkdown(input: {
   companyPrefix?: string | null;
   onboardingChat?: boolean;
@@ -328,12 +340,7 @@ export function buildPaperclipTaskMarkdown(input: {
       );
     }
     if (issue.conversationAgentId) {
-      const chatDirective = renderAgentChatDirective(companyPagePrefix).text;
-      lines.push("", "Chat mode directive:", compactGrokChatOffer
-        ? "Answer a clear self-contained chat request directly. If you need an app, tool, change, handoff, approval, question card, or deliverable, read the full assignment after acceptance before proceeding. Follow existing authority and approval rules. Keep this chat's task separate from delegated work."
-        : input.grokChatOffer === "full"
-          ? chatDirective.replace("a PAPERCLIP_API_KEY set in that terminal", "a value for `PAPERCLIP_API_KEY` in that terminal")
-          : chatDirective, `Current composer mode: ${issue.workMode ?? "standard"}.`);
+      lines.push("", renderPaperclipChatModeDirective(companyPagePrefix, issue.workMode ?? "standard", { grokChatOffer: input.grokChatOffer }));
       if (companyPagePrefix && !compactGrokChatOffer) {
         lines.push(`Company link prefix: ${companyPagePrefix}. Use it as is; no lookup is needed.`);
       }

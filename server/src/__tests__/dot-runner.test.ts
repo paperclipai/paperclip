@@ -155,8 +155,14 @@ describe("durable Dot Runner integration", () => {
       expect(compactModel).toEqual({ ...fullModel, task: { ...fullModel.task, prompt: expect.any(String) } });
       expect(compactModel.task.prompt.startsWith(before)).toBe(true);
       expect(compactModel.task.prompt.endsWith(after)).toBe(true);
+      expect(compactModel.task.prompt).toContain("## Fresh session handoff");
       expect(compactModel.task.prompt).toContain(prompt);
       expect(compactModel.task.prompt).toContain("read the full assignment after acceptance");
+      expect(compactModel.task.prompt).toContain("Use task identifiers or titles and people’s and agents’ names");
+      expect(compactModel.task.prompt).toContain("Never show a raw ID unless the user asked for it");
+      expect(compactModel.task.prompt).toContain(`/${f.company.issuePrefix}/issues/<identifier>`);
+      expect(compactModel.task.prompt).toContain(`/${f.company.issuePrefix}/agents/<urlKey or id>`);
+      expect(compactModel.task.prompt).toContain("if the name lookup is deferred, read the full assignment after acceptance");
 
       const referenceOnly = await inbox({ assignmentView: "compact_direct_chat" });
       expect(referenceOnly.body.result.structuredContent.result.pendingOffer).not.toHaveProperty("assignment");
@@ -168,7 +174,10 @@ describe("durable Dot Runner integration", () => {
         const changedGuide = { ...fullModel, task: {
           ...fullModel.task, prompt: fullModel.task.prompt.replace(reference, "A changed guide."),
         } };
-        for (const model of [mismatched, changedGuide]) {
+        const quotedGuide = { ...fullModel, task: {
+          ...fullModel.task, prompt: `${prompt}\n\n${before.slice(before.lastIndexOf("\n- Title: "))}${reference}\n\n`,
+        } };
+        for (const model of [mismatched, changedGuide, quotedGuide]) {
           await setProjection(JSON.stringify(model));
           const expected = await call("paperclip_dot_read", { assignmentId });
           expect((await inbox(options)).body.result.structuredContent.result.pendingOffer.assignment).toEqual(expected);
@@ -5221,6 +5230,8 @@ describe("durable Dot Runner integration", () => {
           expect(read.structuredContent.result.tools).toEqual(catalog);
           expect(read.structuredContent.result).not.toHaveProperty("deferredToolIds");
           expect(read.structuredContent.result).not.toHaveProperty("currentMessage");
+          expect(await invoke("get_agent", { actorId: assigneeAgentId }))
+            .toMatchObject({ actor: { id: assigneeAgentId, name: "Report owner" } });
           expect(read.structuredContent.result).not.toHaveProperty("toolUsageInstructions");
           const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value));
           expect(bytes(work.tools)).toBeLessThan(bytes(catalog) * 0.25);

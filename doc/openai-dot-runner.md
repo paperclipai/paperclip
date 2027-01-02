@@ -256,6 +256,9 @@ available catalog.
 Both initial views support those same reads after acceptance. For other actions
 from the shorter view, read the full assignment once after acceptance. Use the
 same assignment ID and keep required approvals, corrections and Stop in effect.
+If a task read returns only an assignee ID, use an authorized name lookup from
+the full assignment before replying. Use the name shown in Paperclip and link
+the task or agent profile as appropriate.
 After explicit acceptance, pass a supplied exact task identifier such as
 `ACME-42` directly to `get_task` without searching when the offered schema
 accepts it. For `read_task_document`, do the same when the schema accepts the
