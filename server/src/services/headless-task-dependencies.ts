@@ -16,6 +16,7 @@ import {
 import { badRequest, conflict, notFound } from "../errors.js";
 import { authorizationService, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyDotIssueCommentWrite } from "./issue-comment-writes.js";
 import {
   allowsUnchanneledScope,
   appendBoardEvent,
@@ -468,7 +469,7 @@ export async function mutateTaskDependencies(
     }
 
     if (input.comment?.trim()) {
-      await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
+      await notifyDotIssueCommentWrite(tx, issue.companyId);
       await tx.insert(issueComments).values({
         companyId: issue.companyId,
         issueId: issue.id,

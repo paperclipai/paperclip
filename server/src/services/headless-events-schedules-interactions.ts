@@ -40,6 +40,7 @@ import { badRequest, conflict, forbidden, notFound, unprocessable } from "../err
 import { logActivity, publishActivity, type ActivityPublication } from "./activity-log.js";
 import { issueReadSqlCondition, type AuthorizationActor } from "./authorization.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
+import { notifyDotIssueCommentWrite } from "./issue-comment-writes.js";
 import { ensureChannel } from "./headless-channels.js";
 import { heartbeatService } from "./heartbeat.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
@@ -325,7 +326,7 @@ export async function askOnIssue(
       ],
     };
 
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
+    await notifyDotIssueCommentWrite(tx, issue.companyId);
     const [comment] = await tx
       .insert(issueComments)
       .values({
@@ -554,7 +555,7 @@ export async function confirmOnIssue(
       allowDeclineReason: true,
     };
 
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
+    await notifyDotIssueCommentWrite(tx, issue.companyId);
     const [comment] = await tx
       .insert(issueComments)
       .values({
@@ -879,7 +880,7 @@ async function resolveInteractionOnIssue(
           ? `Rejected: ${resolutionText}`
           : "Rejected";
 
-    await notifyDeliveryWork(tx, DELIVERY_QUEUES.dotEvents, `company:${issue.companyId}`);
+    await notifyDotIssueCommentWrite(tx, issue.companyId);
     const [comment] = await tx
       .insert(issueComments)
       .values({
