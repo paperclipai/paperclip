@@ -130,22 +130,27 @@ function createReceiver(db:Db) {
       return { stopOnly, ready };
     }
 
+    function mailboxScope(current: Binding) {
+      return and(eq(mailbox.companyId, current.companyId), eq(mailbox.bindingId, current.id),
+        eq(mailbox.bindingGeneration, current.generation));
+    }
+
+    function unread(current: Binding) {
+      return and(mailboxScope(current), sql`${mailbox.id} > ${current.workerCursor}`);
+    }
+
     async function nextItem(tx: ExternalAdmissionTransaction, current: Binding, stopOnly: boolean) {
       const now = Date.now();
       const at = new Date(now).toISOString();
       const boundaries = tx.select({ boundary: holds.stopBoundary }).from(holds)
         .where(inArray(holds.id, museStopControlBoundaryIds(tx, current)));
-      const scope = and(eq(mailbox.companyId, current.companyId), eq(mailbox.bindingId, current.id),
-        eq(mailbox.bindingGeneration, current.generation));
-      const unclaimedOffer = sql`${assignments.bindingId} = ${current.id} and ${assignments.bindingGeneration} = ${current.generation}
+      const currentAssignment = sql`${assignments.bindingId} = ${current.id} and ${assignments.bindingGeneration} = ${current.generation}
         and ${assignments.companyId} = ${current.companyId} and ${assignments.agentId} = ${current.agentId}
-        and ${assignments.status} = 'offered' and ${assignments.claimedAt} is null`;
-      const claimWindowOpen = sql`${assignments.acceptBy} > ${at}::timestamptz and ${assignments.expiresAt} > ${at}::timestamptz`;
-      const liveOffer = sql`${unclaimedOffer} and ${claimWindowOpen}`;
-      const expiredCorrection = sql`${mailbox.kind} = 'follow_up' and ${assignments.id} is not null
-        and ${unclaimedOffer} and ${assignments.nativeAcceptedAt} is null and not (${claimWindowOpen})`;
+        and ${assignments.expiresAt} > ${at}::timestamptz`;
+      const liveOffer = sql`${currentAssignment} and ${assignments.status} = 'offered' and ${assignments.claimedAt} is null
+        and ${assignments.nativeAcceptedAt} is null and ${assignments.acceptBy} > ${at}::timestamptz`;
       const awaitingDecision = tx.select({ id: assignments.id }).from(assignments)
-        .innerJoin(mailbox, and(eq(mailbox.assignmentId, assignments.id), scope, eq(mailbox.kind, "assignment"),
+        .innerJoin(mailbox, and(eq(mailbox.assignmentId, assignments.id), mailboxScope(current), eq(mailbox.kind, "assignment"),
           sql`${mailbox.references}->>'offerPresented' = 'true'`))
         .where(liveOffer);
       const challengeLive = !!current.challengeHash && !!current.challengeExpiresAt && current.challengeExpiresAt.getTime() > now;
@@ -154,20 +159,27 @@ function createReceiver(db:Db) {
       // Once the worker acknowledges a batch, its continuation owns any
       // unaccepted offer. A signal behind that cursor would wake an empty inbox.
       const [item] = await tx.select({ item: mailbox }).from(mailbox).leftJoin(assignments, eq(assignments.id, mailbox.assignmentId))
-        .where(and(scope, sql`${mailbox.id} > ${current.workerCursor}`,
+        .where(and(unread(current),
           stopOnly
             ? and(eq(mailbox.kind, "authority_revoked"), inArray(sql`${mailbox.references}->'boundary'`, boundaries))
             : and(sql`(${mailbox.kind} in ('authority_revoked', 'readiness_challenge') or not exists (${awaitingDecision}))`,
-              sql`not (${expiredCorrection})`,
-              sql`((${mailbox.kind} = 'assignment' and ${liveOffer})
+              sql`((${mailbox.kind} in ('assignment', 'follow_up') and ${liveOffer})
+              or (${mailbox.kind} = 'follow_up' and ${currentAssignment} and ${assignments.status} = 'accepted')
               or (${mailbox.kind} = 'readiness_challenge' and ${challengeLive}
                 and encode(sha256(convert_to(${mailbox.references}->>'nonce','UTF8')),'hex') = ${current.challengeHash})
-              or ${mailbox.kind} not in ('assignment','readiness_challenge'))`)))
+              or ${mailbox.kind} not in ('assignment','follow_up','readiness_challenge'))`)))
         .orderBy(desc(mailbox.id)).limit(1);
       return item?.item;
     }
 
-    async function signalItem(tx: ExternalAdmissionTransaction, current: Binding, item: typeof mailbox.$inferSelect) {
+    async function signalItem(tx: ExternalAdmissionTransaction, current: Binding, item: typeof mailbox.$inferSelect, ready: boolean) {
+      if ((item.kind === "assignment" || item.kind === "follow_up") && (!ready || current.status !== "ready" ||
+          !current.verifiedReplyAt || !await museExternalAgents(db).canSignalWork(tx, current, item))) {
+        const [stop] = await tx.select().from(mailbox).where(and(unread(current), eq(mailbox.kind, "authority_revoked")))
+          .orderBy(desc(mailbox.id)).limit(1);
+        if (!stop) return idle;
+        item = stop;
+      }
       const now = Date.now();
       const rearm = !item.signalNotifiedAt || item.signalNotifiedAt.getTime() <= now - 30_000;
       const attempt = item.signalAttempt + (rearm ? 1 : 0);
@@ -207,7 +219,7 @@ function createReceiver(db:Db) {
         persistedContactAt=now;
       }
       const item = await nextItem(tx, current, stopOnly);
-      if (item) return signalItem(tx, current, item);
+      if (item) return signalItem(tx, current, item, ready);
       if (queued && ready && performance.now() < deadline && await canWaitForMuseDispatch(tx, current)) {
         observation = observeMuseBindingSettlement(db, current.companyId, current.id);
       }
@@ -229,10 +241,8 @@ function createReceiver(db:Db) {
       if (!("stopOnly" in access)) return access;
       const item = await nextItem(tx, current, access.stopOnly);
       if (!item) return access.ready ? undefined : idle;
-      if (item.kind !== "authority_revoked" && (!access.ready || current.status !== "ready" ||
-          !current.verifiedReplyAt || !current.receiverContactAt || isReturningMuseReceiver(current, Date.now()) ||
-          !await museExternalAgents(db).canSignalReturningOffer(tx, current, item))) return idle;
-      return signalItem(tx, current, item);
+      if (item.kind !== "authority_revoked" && item.kind !== "assignment" && item.kind !== "follow_up") return idle;
+      return signalItem(tx, current, item, access.ready && !!current.receiverContactAt && !isReturningMuseReceiver(current, Date.now()));
     });
 
     let result: SignalResult;

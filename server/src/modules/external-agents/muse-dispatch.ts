@@ -122,17 +122,27 @@ export async function canWaitForMuseDispatch(tx: ExternalAdmissionTransaction, b
   return candidates.some(row => !assignmentStopRequested(row.stop));
 }
 
-export async function hasUnreadMuseOffer(tx: ExternalAdmissionTransaction, b: Binding, item: typeof museMailboxItems.$inferSelect,
-  expected: Pick<typeof assignments.$inferSelect, "id" | "runId" | "revision">) {
-  const blocked = tx.select({ id: holds.id }).from(holds).where(and(
-    eq(holds.companyId, b.companyId), eq(holds.agentId, b.agentId), isNull(holds.releasedAt),
+export async function canSignalMuseAssignment(tx: ExternalAdmissionTransaction, b: Binding, item: typeof museMailboxItems.$inferSelect,
+  expected: Pick<typeof assignments.$inferSelect, "id" | "runId" | "revision" | "status" | "nativeAcceptedAt" | "acceptedResultAt" | "finalizedAt">) {
+  const activeHolds = and(eq(holds.companyId, b.companyId), eq(holds.agentId, b.agentId), isNull(holds.releasedAt));
+  if (expected.status === "accepted") {
+    if (item.kind !== "follow_up" || !expected.nativeAcceptedAt || expected.acceptedResultAt || expected.finalizedAt) return false;
+    const rows = await tx.select({ provider: holds.provider, bindingId: holds.bindingId, bindingGeneration: holds.bindingGeneration,
+      assignmentId: holds.assignmentId, runId: holds.runId, workerUnknown: holds.workerUnknown, stopBoundary: holds.stopBoundary,
+      nativeEffectsUnknown: holds.nativeEffectsUnknown }).from(holds).where(activeHolds).limit(2);
+    const [owner] = rows;
+    return rows.length === 1 && !!owner && owner.provider === "muse" && owner.bindingId === b.id &&
+      owner.bindingGeneration === b.generation && owner.assignmentId === expected.id && owner.runId === expected.runId &&
+      owner.workerUnknown && !owner.stopBoundary && !owner.nativeEffectsUnknown;
+  }
+  const blocked = tx.select({ id: holds.id }).from(holds).where(and(activeHolds,
     or(eq(holds.workerUnknown, true), eq(holds.nativeEffectsUnknown, true))));
   const now = new Date();
   const [offer] = await tx.select({ ref: museMailboxItems.references })
     .from(assignments)
     .innerJoin(museMailboxItems, and(eq(museMailboxItems.companyId, b.companyId), eq(museMailboxItems.bindingId, b.id),
       eq(museMailboxItems.bindingGeneration, b.generation), eq(museMailboxItems.assignmentId, assignments.id),
-      sql`${museMailboxItems.kind} = 'assignment'`, gt(museMailboxItems.id, b.workerCursor),
+      sql`${museMailboxItems.kind} = 'assignment'`,
       item.kind === "assignment" ? eq(museMailboxItems.id, item.id) : undefined))
     .where(and(eq(assignments.id, expected.id), eq(assignments.companyId, b.companyId), eq(assignments.agentId, b.agentId),
       eq(assignments.runId, expected.runId), eq(assignments.revision, expected.revision),
