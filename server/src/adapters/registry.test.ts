@@ -1,3 +1,6 @@
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { assertValidAdapterLoginCapability } from "@paperclipai/adapter-utils";
 import { listServerAdapters, requireServerAdapter } from "./registry.js";
@@ -343,6 +346,73 @@ describe("native ACPX environment checks", () => {
       remoteWorkspacePath: "/workspace", privateKey: null, knownHosts: null, strictHostKeyChecking: true,
     },
   };
+
+  describe("remote Claude sign-in without a managed connection", () => {
+    const gateway = { ANTHROPIC_BASE_URL: "http://127.0.0.1:9999", ANTHROPIC_AUTH_TOKEN: "fixture-token" };
+    const test = (config: Record<string, unknown>, probe: "passed" | "auth_required") => {
+      const hello = vi.spyOn(requireServerAdapter("claude_local"), "testEnvironment").mockResolvedValue({
+        adapterType: "claude_local", status: probe === "passed" ? "pass" : "warn", testedAt: new Date().toISOString(),
+        checks: [{ code: `claude_hello_probe_${probe}`, level: probe === "passed" ? "info" : "warn", message: "fixture" }],
+      });
+      const result = requireServerAdapter("paperclip_runner").testEnvironment!({ ...context,
+        config: { provider: "acpx", acpxAgent: "claude", model: "vendor/model:free", ...config },
+        executionTarget: { kind: "remote", transport: "sandbox", remoteCwd: "/workspace", providerKey: "test",
+          runner: { execute: vi.fn().mockResolvedValue({ exitCode: 0, timedOut: false, stdout: "Linux\nx86_64\n" }) } },
+      });
+      return { hello, result };
+    };
+
+    it.each([["a gateway token", { env: gateway }], ["the account's own login", { homeMode: "preconfigured" }]])("verifies %s with a hello", async (_name, config) => {
+      const { hello, result } = test(config, "passed");
+      const checked = await result;
+      expect(() => assertHarnessTestPassed(checked)).not.toThrow();
+      expect(hello).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ adapterType: "claude_local",
+        config: expect.objectContaining({ ...config, engine: "cli", model: "vendor/model:free" }) }));
+    });
+
+    it("reports a refused sign-in", async () => {
+      const checked = await test({ env: gateway }, "auth_required").result;
+      expect(() => assertHarnessTestPassed(checked)).toThrow(expect.objectContaining({ code: "harness_auth_failed" }));
+    });
+
+    it.each([["accepts", true], ["refuses", false]])("%s the login the Runner will use when the saved home paths select another one", async (_name, accountSignedIn) => {
+      const root = await mkdtemp(join(tmpdir(), "remote-claude-sign-in-"));
+      try {
+        const [bin, account, other] = ["bin", "account", "other"].map(name => join(root, name));
+        await Promise.all([bin, join(account, ".claude"), join(other, ".claude")].map(dir => mkdir(dir, { recursive: true })));
+        await writeFile(join(accountSignedIn ? account : other, ".claude", "login"), "");
+        await writeFile(join(account, ".profile"), `export PATH='${bin}':"$PATH"\n`);
+        // Only the network hop is replaced: the command runs here as the remote account.
+        await writeFile(join(bin, "ssh"), `#!/bin/sh\nfor command; do :; done\nexec env -i HOME='${account}' PATH="$PATH" sh -c "$command"\n`, { mode: 0o755 });
+        await writeFile(join(bin, "claude"), `#!/bin/sh
+cat >/dev/null
+if [ -f "\${CLAUDE_CONFIG_DIR:-$HOME/.claude}/login" ]; then
+  echo '{"type":"result","subtype":"success","is_error":false,"result":"hello","session_id":"fixture"}'
+else
+  echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"Please run \`claude login\` to authenticate.","session_id":"fixture"}'
+  exit 1
+fi
+`, { mode: 0o755 });
+        vi.stubEnv("PATH", `${bin}:${process.env.PATH}`);
+        vi.spyOn(executionTarget, "runAdapterExecutionTargetShellCommand").mockResolvedValue({ exitCode: 0, signal: null, timedOut: false, stdout: "Linux\nx86_64\n", stderr: "", pid: null, startedAt: new Date().toISOString() });
+        const checked = await requireServerAdapter("paperclip_runner").testEnvironment!({ ...context,
+          config: { provider: "acpx", acpxAgent: "claude", model: "vendor/model:free", homeMode: "preconfigured", env: { HOME: other, CLAUDE_CONFIG_DIR: join(other, ".claude") } },
+          executionTarget: { ...sshTarget, remoteCwd: root, spec: { ...sshTarget.spec, remoteCwd: root, remoteWorkspacePath: root } },
+        });
+        expect(checked.checks.map(check => check.code)).toContain(`claude_hello_probe_${accountSignedIn ? "passed" : "auth_required"}`);
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
+    it("does not let the remote account's login vouch for an isolated home", async () => {
+      const { hello, result } = test({}, "passed");
+      const checked = await result;
+      expect(hello).not.toHaveBeenCalled();
+      expect(() => assertHarnessTestPassed(checked)).toThrow("The harness test failed");
+    });
+  });
 
   it.each([
     ["Linux\nx86_64\n", "warn"],

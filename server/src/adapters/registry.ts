@@ -5,6 +5,7 @@ import { parseAdapterModelsEnv } from "../services/adapter-models-env.js";
 import { isAiKeyVerificationFailureCode } from "../services/ai-api-key-failures.js";
 import { validateAiApiKey } from "../services/ai-api-key-test.js";
 import type { AdapterEnvironmentTestResult } from "@paperclipai/shared";
+import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
 import { stampClaudeAgentIdHeader } from "./claude-agent-id-header.js";
 import {
   buildSandboxNpmInstallCommand,
@@ -180,6 +181,23 @@ async function verifyNativeAcpxApiKey(
       code, level: "error", message: `Could not verify the ${account.name} API key. ${reason}`,
     }] };
   }
+}
+
+/** A gateway token or the remote account's own login has no key to look up, so only a real hello proves it. */
+async function verifyRemoteClaudeSignIn(
+  context: AdapterEnvironmentTestContext,
+  result: AdapterEnvironmentTestResult,
+): Promise<AdapterEnvironmentTestResult> {
+  const { config } = context;
+  const env = config.env as Record<string, unknown> | undefined;
+  const signsIn = config.homeMode === "preconfigured"
+    || ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"].some(key => typeof env?.[key] === "string" && env[key]);
+  if (!signsIn || config.managedAiConnection || config.managedAiRouting || result.status === "fail"
+    || result.checks.some(check => check.code === "ai_connection_api_key_reverified")) return result;
+  // The Runner drops these too: a path from the controller cannot select the remote account's login.
+  const { HOME: _home, CLAUDE_CONFIG_DIR: _claude, XDG_CONFIG_HOME: _config, XDG_DATA_HOME: _data, XDG_CACHE_HOME: _cache, ...probeEnv } = env ?? {};
+  const probe = await requireServerAdapter("claude_local").testEnvironment({ ...context, adapterType: "claude_local", config: { ...config, env: probeEnv, engine: "cli" } });
+  return { ...result, status: probe.status === "fail" ? "fail" : result.status, checks: [...result.checks, ...probe.checks] };
 }
 
 function readConfiguredCommand(config: Record<string, unknown>, fallback: string): string {
@@ -543,11 +561,12 @@ const paperclipRunnerAdapter: ServerAdapterModule = {
           if (!((os === "Linux" && (arch === "x86_64" || (profile.acpxAgent === "claude" && ["aarch64", "arm64"].includes(arch)))) || (os === "Darwin" && (arch === "arm64" || (!["grok"].includes(profile.acpxAgent) && arch === "x86_64"))))) {
             throw new Error(`ACPX ${profile.acpxAgent} requires a qualified Linux ${profile.acpxAgent === "claude" ? "x64/ARM64" : "x64"} or macOS architecture.`);
           }
-          return verifyNativeAcpxApiKey(context.config, {
+          const remote = await verifyNativeAcpxApiKey(context.config, {
             adapterType: "paperclip_runner", status: "warn" as const, testedAt: new Date().toISOString(),
             checks: [{ code: "acpx_remote_runtime_unverified", level: "warn" as const,
               message: "The remote platform is supported. Runtime package integrity and readiness must still be verified by the remote runner before launch." }],
           });
+          return profile.acpxAgent === "claude" ? await verifyRemoteClaudeSignIn(context, remote) : remote;
         }
         const { probeAcpxClaudeInstallation, probeAcpxGrokInstallation, probeAcpxCursorInstallation, probeAcpxPiInstallation } = await import("../vendor/paperclip-runner/live/index.js");
         await (profile.acpxAgent === "pi" ? probeAcpxPiInstallation : profile.acpxAgent === "grok" ? probeAcpxGrokInstallation : profile.acpxAgent === "cursor" ? probeAcpxCursorInstallation : probeAcpxClaudeInstallation)(profile.model);
