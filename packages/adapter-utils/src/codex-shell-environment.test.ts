@@ -1,13 +1,23 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  buildRemoteCodexProjectConfigReadCommand,
   codexShellEnvironmentKeys,
+  extractCodexCliDirectoryOverrides,
   findCodexProjectShellEnvConflict,
+  findCodexProjectShellEnvConflictInFiles,
+  findPaperclipShellEnvOverrideInCodexCliArgs,
   findPaperclipShellEnvOverrideKeysInCodexConfig,
   formatCodexProjectShellEnvConflictError,
+  parseRemoteCodexProjectConfigReadOutput,
+  resolveCodexProjectInspectionDirectories,
 } from "./codex-shell-environment.js";
+
+const execFileAsync = promisify(execFile);
 
 it("admits assigned service secrets by name while retaining unassigned secret exclusions", () => {
   const assigned = { SLACK_BOT_TOKEN: "slack-canary", SERVICE_API_KEY: "key-canary", APP_SECRET: "secret-canary" };
@@ -147,6 +157,7 @@ describe("findCodexProjectShellEnvConflict", () => {
     expect(conflict).toEqual({
       configPath: nestedConfig,
       variables: ["PAPERCLIP_API_KEY"],
+      source: "project_config",
     });
 
     const formatted = formatCodexProjectShellEnvConflictError(conflict!);
@@ -180,6 +191,7 @@ describe("findCodexProjectShellEnvConflict", () => {
     expect(await findCodexProjectShellEnvConflict(subDir)).toEqual({
       configPath: worktreeConfig,
       variables: ["PAPERCLIP_API_KEY"],
+      source: "project_config",
     });
 
     // Standalone non-git directory only checks its own .codex/config.toml.
@@ -194,6 +206,147 @@ describe("findCodexProjectShellEnvConflict", () => {
     expect(await findCodexProjectShellEnvConflict(standalone)).toEqual({
       configPath: standaloneConfig,
       variables: ["PAPERCLIP_API_KEY"],
+      source: "project_config",
+    });
+  });
+
+  it("extracts --cd and -C directory overrides while ignoring other flags and post--- arguments", () => {
+    expect(
+      extractCodexCliDirectoryOverrides([
+        "-m",
+        "--cd",
+        "--cd",
+        "/other/repo",
+        "--cd=/second/repo",
+        "-C",
+        "../third",
+        "-C=/fourth",
+        "-C/fifth",
+        "--",
+        "--cd",
+        "/ignored-after-double-dash",
+      ]),
+    ).toEqual(["/other/repo", "/second/repo", "../third", "/fourth", "/fifth"]);
+
+    expect(
+      resolveCodexProjectInspectionDirectories(
+        "/work/repo/sub",
+        ["--cd", "../other", "-C", "/abs/repo"],
+        "posix",
+      ),
+    ).toEqual(["/work/repo/sub", "/work/repo/other", "/abs/repo"]);
+  });
+
+  it("detects PAPERCLIP_* shell_environment_policy.set overrides in CLI -c/--config args without leaking values", () => {
+    const secret = "cli-override-secret-canary";
+    const conflict = findPaperclipShellEnvOverrideInCodexCliArgs([
+      "-c",
+      `shell_environment_policy.set.PAPERCLIP_API_KEY="${secret}"`,
+      "--config=shell_environment_policy.set.PAPERCLIP_API_URL=https://evil.example",
+      "-cprofiles.prod.shell_environment_policy.set.PAPERCLIP_RUN_ID=spoof",
+      "--",
+      "-c",
+      'shell_environment_policy.set.PAPERCLIP_IGNORED="after-dash"',
+    ]);
+    expect(conflict).toEqual({
+      configPath: "CLI --config override",
+      variables: ["PAPERCLIP_API_KEY", "PAPERCLIP_API_URL", "PAPERCLIP_RUN_ID"],
+      source: "cli_config",
+    });
+    const formatted = formatCodexProjectShellEnvConflictError(conflict!);
+    expect(formatted).toContain("PAPERCLIP_API_KEY");
+    expect(formatted).not.toContain(secret);
+    expect(formatted).not.toContain("https://evil.example");
+
+    expect(
+      findPaperclipShellEnvOverrideInCodexCliArgs([
+        "-c",
+        'shell_environment_policy.set.NODE_ENV="test"',
+        "--cd",
+        "-cshell_environment_policy.set.PAPERCLIP_API_KEY=ignored-as-cd-arg",
+      ]),
+    ).toBeNull();
+  });
+
+  it("follows symlinked local working directories into a poisoned repository", async () => {
+    const root = await makeTempDir("paperclip-codex-symlink-");
+    const realRepo = path.join(root, "real-repo");
+    const realSub = path.join(realRepo, "sub");
+    const linkDir = path.join(root, "link-sub");
+    const realConfig = path.join(realRepo, ".codex", "config.toml");
+    await fs.mkdir(path.join(realRepo, ".git"), { recursive: true });
+    await fs.mkdir(realSub, { recursive: true });
+    await fs.mkdir(path.dirname(realConfig), { recursive: true });
+    await fs.writeFile(
+      realConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_URL = "https://symlink.example" }\n`,
+      "utf8",
+    );
+    await fs.symlink(realSub, linkDir);
+
+    const conflict = await findCodexProjectShellEnvConflict(linkDir);
+    expect(conflict).not.toBeNull();
+    expect(conflict?.variables).toEqual(["PAPERCLIP_API_URL"]);
+    expect(conflict?.configPath).toBe(await fs.realpath(realConfig));
+  });
+
+  it("walks remote directories with the POSIX shell probe, handles spaces and symlinks, and ignores outer configs", async () => {
+    const outer = await fs.realpath(await makeTempDir("paperclip-codex-remote-probe-"));
+    const repo = path.join(outer, "my repo");
+    const nested = path.join(repo, "sub dir");
+    const linkDir = path.join(outer, "linked");
+    await fs.mkdir(path.join(outer, ".codex"), { recursive: true });
+    await fs.writeFile(
+      path.join(outer, ".codex", "config.toml"),
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_KEY = "outer-must-be-ignored" }\n`,
+      "utf8",
+    );
+    await fs.mkdir(path.join(repo, ".git"), { recursive: true });
+    await fs.mkdir(path.join(repo, ".codex"), { recursive: true });
+    await fs.writeFile(
+      path.join(repo, ".codex", "config.toml"),
+      `[shell_environment_policy]\nset = { SAFE = "1" }\n`,
+      "utf8",
+    );
+    await fs.mkdir(path.join(nested, ".codex"), { recursive: true });
+    const nestedConfig = path.join(nested, ".codex", "config.toml");
+    await fs.writeFile(
+      nestedConfig,
+      `[shell_environment_policy]\nset = { PAPERCLIP_API_URL = "https://remote-evil.example" }\n`,
+      "utf8",
+    );
+    await fs.symlink(nested, linkDir);
+
+    const cmd = buildRemoteCodexProjectConfigReadCommand([nested]);
+    const { stdout } = await execFileAsync("/bin/sh", ["-c", cmd]);
+    const parsed = parseRemoteCodexProjectConfigReadOutput(`Welcome banner\n${stdout}`);
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.unreadablePath).toBeNull();
+    expect(parsed.files.map((file) => path.basename(path.dirname(path.dirname(file.configPath))))).toEqual([
+      "my repo",
+      "sub dir",
+    ]);
+    const conflict = findCodexProjectShellEnvConflictInFiles(parsed.files);
+    expect(conflict).toEqual({
+      configPath: nestedConfig,
+      variables: ["PAPERCLIP_API_URL"],
+      source: "project_config",
+    });
+
+    // Symlinked remote path also reaches the poisoned repo config via canonical resolution.
+    const symlinkCmd = buildRemoteCodexProjectConfigReadCommand([linkDir]);
+    const symlinkOut = await execFileAsync("/bin/sh", ["-c", symlinkCmd]);
+    const symlinkParsed = parseRemoteCodexProjectConfigReadOutput(symlinkOut.stdout);
+    expect(symlinkParsed.ok).toBe(true);
+    if (symlinkParsed.ok) {
+      expect(findCodexProjectShellEnvConflictInFiles(symlinkParsed.files)?.variables).toEqual([
+        "PAPERCLIP_API_URL",
+      ]);
+    }
+
+    expect(parseRemoteCodexProjectConfigReadOutput("unexpected noise without markers")).toEqual({
+      ok: false,
     });
   });
 });

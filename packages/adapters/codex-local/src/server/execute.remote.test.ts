@@ -30,7 +30,12 @@ const {
   resolveCommandForLogs: vi.fn(async () => "/usr/bin/codex"),
   prepareWorkspaceForSshExecution: vi.fn(async () => ({ gitBacked: false })),
   restoreWorkspaceFromSshExecution: vi.fn(async () => undefined),
-  runSshCommand: vi.fn(async (_spec?: unknown, _command?: string) => ({ stdout: Buffer.from("{}").toString("base64"), stderr: "" })),
+  runSshCommand: vi.fn(async (_spec?: unknown, command?: string) => ({
+    stdout: command?.includes("__PAPERCLIP_CODEX_PROJECT_CONFIG_START__")
+      ? "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__\n__PAPERCLIP_CODEX_PROJECT_CONFIG_END__\n"
+      : Buffer.from("{}").toString("base64"),
+    stderr: "",
+  })),
   syncDirectoryToSsh: vi.fn(async (_input?: { localDir: string; remoteDir: string }) => undefined),
   startAdapterExecutionTargetPaperclipBridge: vi.fn(async () => ({
     env: {
@@ -268,7 +273,12 @@ describe("codex remote execution", () => {
       for (const dir of privateRoots) await expect(stat(dir)).rejects.toThrow("ENOENT");
     } finally {
       runChildProcess.mockImplementation(originalRun);
-      runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from("{}").toString("base64"), stderr: "" });
+      runSshCommand.mockReset().mockImplementation(async (_spec?: unknown, command?: string) => ({
+        stdout: command?.includes("__PAPERCLIP_CODEX_PROJECT_CONFIG_START__")
+          ? "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__\n__PAPERCLIP_CODEX_PROJECT_CONFIG_END__\n"
+          : Buffer.from("{}").toString("base64"),
+        stderr: "",
+      }));
       syncDirectoryToSsh.mockReset().mockResolvedValue(undefined);
     }
   });
@@ -297,7 +307,12 @@ describe("codex remote execution", () => {
       expect(await readFile(path.join(home, "auth.json"), "utf8")).toBe(refreshed);
       expect(runSshCommand).toHaveBeenCalledWith(expect.anything(), expect.stringContaining("rm -rf -- '/tmp/paperclip-ssh-runtime.selected'"), expect.anything());
     } finally {
-      runSshCommand.mockReset().mockResolvedValue({ stdout: Buffer.from("{}").toString("base64"), stderr: "" });
+      runSshCommand.mockReset().mockImplementation(async (_spec?: unknown, command?: string) => ({
+        stdout: command?.includes("__PAPERCLIP_CODEX_PROJECT_CONFIG_START__")
+          ? "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__\n__PAPERCLIP_CODEX_PROJECT_CONFIG_END__\n"
+          : Buffer.from("{}").toString("base64"),
+        stderr: "",
+      }));
     }
   });
 
