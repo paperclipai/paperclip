@@ -306,6 +306,29 @@ describe("isCodexTransientUpstreamError", () => {
     );
   });
 
+  it("reads a just-passed minute-precision reset clock as now, not the next day", () => {
+    const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM.";
+    const now = new Date(2026, 3, 22, 23, 31, 9);
+
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.getTime()).toBe(now.getTime());
+  });
+
+  it("reads a just-passed reset clock with a time zone hint as now", () => {
+    const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM (America/Chicago).";
+    const now = new Date("2026-04-23T04:31:09.000Z");
+
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.getTime()).toBe(now.getTime());
+  });
+
+  it("rolls a genuinely past reset clock to the next local day", () => {
+    const errorMessage = "You've hit your usage limit for GPT-5.3-Codex-Spark. Switch to another model now, or try again at 11:31 PM.";
+    const now = new Date(2026, 3, 22, 23, 36, 0);
+
+    expect(extractCodexRetryNotBefore({ errorMessage }, now)?.getTime()).toBe(
+      new Date(2026, 3, 23, 23, 31, 0, 0).getTime(),
+    );
+  });
+
   it("rolls a past subscription reset clock to the next local day", () => {
     const errorMessage = "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/codex/settings/usage to purchase more credits or try again at 8:13 PM.";
     vi.stubEnv("TZ", "America/Chicago");
