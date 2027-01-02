@@ -238,8 +238,10 @@ session's process configuration has not changed. A provider must then accept
 that `prepare` without state it kept in memory before the restart.
 
 Before relaunch, Core verifies the lease and registers the checkpoint writer.
-Registration can finish while the new run's checkpoint is held for authentication.
-Ordinary checkpoint writes still wait for that hold. If the host returns
+Registration and the authentication challenge can proceed while the new run's
+checkpoint is held. Core waits for the authenticated checkpoint to be saved
+before welcoming the Runner. If storage fails, the connection closes without
+a welcome. If the host returns
 `unavailable` before activation, Core can discard the provisional checkpoint
 and recover from the saved source.
 

@@ -1563,6 +1563,49 @@ it.each(["unsupported", "invalid cursor", "invalid proof"])("does not advance re
   }
 });
 
+it.each(["saved", "failed"])("challenges a held relaunch but waits for the checkpoint before welcoming the Runner (%s)", async outcome => {
+  const root = mkdtempSync(resolve(tmpdir(), "runner-relaunch-welcome-"));
+  const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
+  const hold = core.holdCheckpointPersistenceForRun(identity.runId, { releaseOnAuthentication: true });
+  let release!: () => void, started!: () => void;
+  const commit = new Promise<void>(done => { release = done; });
+  const writing = new Promise<void>(done => { started = done; });
+  const writes: DurablePrpCheckpoint[] = [];
+  core.setCheckpointPersistence(async snapshot => {
+    writes.push(snapshot);
+    started();
+    await commit;
+    if (outcome === "failed") throw new Error("Checkpoint storage unavailable");
+  });
+  try {
+    await core.start();
+    let welcomed = false;
+    const connecting = authenticate(core, core.issueBootstrapTicket()).then(client => {
+      welcomed = client !== null;
+      return client;
+    });
+    await Promise.race([writing, connecting]);
+    expect(writes).toHaveLength(1);
+    expect(core.activeRunnerConnectionCount()).toBe(1);
+    await new Promise<void>(done => setImmediate(done));
+    expect(welcomed).toBe(false);
+    release();
+    const client = await connecting;
+    if (outcome === "failed") {
+      expect(client).toBeNull();
+      return;
+    }
+    expect(client).not.toBeNull();
+    expect(writes[0]!.records.get("header")).toContain(client!.welcome.connectionLeaseId);
+    client!.socket.destroy();
+  } finally {
+    release();
+    hold.release();
+    await core.stop();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it("persists authentication and commands before the runner can observe them", async () => {
   const root = mkdtempSync(resolve(tmpdir(), "runner-external-journal-"));
   const core = new DurablePrpControlPlane({ stateDirectory: root, identity, expectedRunnerVersion, expectedRunnerDigest });
