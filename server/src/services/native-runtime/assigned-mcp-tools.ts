@@ -27,6 +27,7 @@ import {
   isIgnoringAssignedMcpNewUnboundProfileInsert,
 } from "../assigned-mcp-invalidation-guard.js";
 import { measureRunPhase } from "../execution-preparation-timing.js";
+import { listInitialAssignedCatalog } from "./assigned-mcp-tool-discovery-retry.js";
 import { deduplicateToolDescriptors, ToolGatewayHttpError, toolResultErrorDetails, type ToolGatewayDescriptor, type ToolGatewayService } from "../tool-gateway.js";
 import {
   acquireDigestCatalogEntry,
@@ -472,6 +473,7 @@ async function loadAssignedCatalog(input: {
   issueId?: string;
   expectedAssignmentDigest?: string;
   refreshTools?: boolean;
+  signal?: AbortSignal;
 }) {
   const startGeneration = input.companyId ? currentAssignedCatalogGeneration(input.companyId) : 0;
   // Synchronous pre-check so misses invoke listToolsForNamedGateway without an extra microtask yield.
@@ -494,6 +496,7 @@ async function loadAssignedCatalog(input: {
       gatewayPublicId: input.gatewayPublicId,
       bearerToken: input.bearerToken,
       expectedAssignmentDigest: candidate.expectedDigest,
+      signal: input.signal,
     });
     if (!valid) {
       evictDigestCatalogKey(candidate.digestKey);
@@ -515,9 +518,13 @@ async function loadAssignedCatalog(input: {
         : "catalog_evicted_after_validate";
     }
   }
-  const listed = await measureRunPhase("assigned_mcp.list_tools", () => input.gateway.listToolsForNamedGateway({
-    gatewayPublicId: input.gatewayPublicId,
-    bearerToken: input.bearerToken,
+  const listed = await measureRunPhase("assigned_mcp.list_tools", () => listInitialAssignedCatalog({
+    signal: input.signal,
+    listTools: signal => input.gateway.listToolsForNamedGateway({
+      gatewayPublicId: input.gatewayPublicId,
+      bearerToken: input.bearerToken,
+      signal,
+    }),
   }));
   const { listing, reviewPublicationTools } = await measureRunPhase("assigned_mcp.prepare_listing", async () => {
     const entries: AssignedListingEntry[] = [];
@@ -655,6 +662,7 @@ export async function createAssignedMcpTools(input: {
   issueId?: string;
   expectedAssignmentDigest?: string;
   refreshTools?: boolean;
+  signal?: AbortSignal;
   workMode?: WorkMode;
   /** Bound provider grammar complexity independently of protocol byte capacity. */
   delivery?: "on_demand";
