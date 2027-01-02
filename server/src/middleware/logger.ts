@@ -20,7 +20,7 @@ import {
 } from "./redact-sensitive.js";
 
 const sharedOpts = {
-  translateTime: "SYS:HH:MM:ss",
+  translateTime: "UTC:HH:MM:ss.l",
   ignore: "pid,hostname",
   singleLine: true,
 };
