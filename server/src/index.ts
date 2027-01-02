@@ -251,6 +251,7 @@ import { getBoardClaimWarningUrl, initializeBoardClaimChallenge } from "./board-
 import { maybePersistWorktreeRuntimePorts } from "./worktree-config.js";
 import { shutdownSkillPackageCacheTrims } from "./services/skill-package-store.js";
 import { shutdownGitHubCatalogRevalidations } from "./services/tool-access.js";
+import { shutdownFireDispatchQueue } from "./services/routines.js";
 import {
   createPluginWorkerTelemetrySink,
   getTelemetryClient,
@@ -2615,6 +2616,7 @@ async function startServerWithDatabaseTeardown(
         try { await appShutdown?.(); } finally {
           await shutdownSkillPackageCacheTrims(db).catch(() => {});
           await shutdownGitHubCatalogRevalidations(db).catch(() => {});
+          await shutdownFireDispatchQueue().catch(() => {});
           await runStartHandover?.stop().catch(() => {});
           registerRunStartHandover(null);
           try { await tailscaleNetworks.close(); } finally { await stopControllerInstanceLease(); }

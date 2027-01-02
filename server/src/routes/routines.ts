@@ -1500,7 +1500,7 @@ export function routineRoutes(
     if (idempotencyScope != null && idempotencyScope !== "trigger" && idempotencyScope !== "routine") {
       throw badRequest("X-Paperclip-Idempotency-Scope must be trigger or routine");
     }
-    const result = await svc.firePublicTrigger(req.params.publicId as string, {
+    const classified = await svc.classifyTriggerFire(req.params.publicId as string, {
       sourceRunToken: req.header("x-paperclip-source-run-token"),
       idempotencyScope: idempotencyScope as "trigger" | "routine" | undefined,
       authorizationHeader: req.header("authorization"),
@@ -1511,8 +1511,23 @@ export function routineRoutes(
       idempotencyKey: req.header("idempotency-key") ?? req.header("x-github-delivery"),
       rawBody: (req as { rawBody?: Buffer }).rawBody ?? null,
       payload: typeof req.body === "object" && req.body !== null ? req.body as Record<string, unknown> : null,
+      sourceIp: req.ip ?? null,
+      userAgent: req.header("user-agent") ?? null,
     });
-    res.status(202).json(result);
+    if ("error" in classified) throw classified.error;
+    if ("ignored" in classified) {
+      res.status(202).json({ status: "ignored", routineStarted: false, linkedIssueId: null });
+      return;
+    }
+    if (classified.testReceived) {
+      res.status(202).json({ status: "test_received", test: true, routineStarted: false, linkedIssueId: null });
+      return;
+    }
+    const inlineDispatch = svc.enqueueAcceptedFireDispatch(classified, {
+      idempotencyScope: idempotencyScope as "trigger" | "routine" | undefined,
+    });
+    if (inlineDispatch) await inlineDispatch;
+    res.status(202).json({ status: "accepted", queued: inlineDispatch === null, triggerId: classified.trigger.id, test: false });
   });
 
   return router;

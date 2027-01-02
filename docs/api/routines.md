@@ -275,9 +275,16 @@ const response = await fetch(process.env.WEBHOOK_URL, {
 console.log(response.status, await response.json());
 ```
 
-`202` returns the routine run, including its status and linked task. The task
-runs asynchronously, so acceptance does not mean the agent has finished.
-Concurrency policy can coalesce or skip a delivery while work is active.
+`202` acknowledges the delivery; the response body does not include the routine
+run. An accepted delivery is dispatched after the response: `queued: true` means
+dispatch continues asynchronously, `queued: false` means the dispatch queue was
+full and the delivery ran inline before the response. Test receipts answer
+`test_received`, ignored deliveries answer `ignored`. The run, its status, and
+its linked task appear in routine history and the activity log. A dispatch
+failure after acceptance is recorded as a `routine.webhook_dispatch_failed`
+activity entry. Acceptance does not mean the agent has finished or that
+dispatch succeeded. Concurrency policy can coalesce or skip a delivery while
+work is active.
 Payload fields or a nested `variables` object supply declared routine variables;
 nested values take precedence. The full payload is retained in run history.
 For app-webhook triggers, the sender's JSON is also copied into the execution
