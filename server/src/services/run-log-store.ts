@@ -464,8 +464,8 @@ export function createDurableRunLogStore(options: DurableRunLogStoreOptions): Ru
     async begin(input) {
       const [companyId, agentId] = safeSegments(input.companyId, input.agentId);
       const runId = safeSegments(input.runId)[0]!;
-      const relDir = path.join(companyId, agentId);
-      const relPath = path.join(relDir, `${runId}.ndjson`);
+      const relDir = path.posix.join(companyId, agentId);
+      const relPath = path.posix.join(relDir, `${runId}.ndjson`);
       await ensureDir(relDir);
       const absPath = resolveWithin(basePath, relPath);
       await retireInflightMirror(relPath);
@@ -721,7 +721,8 @@ export function resolveRunLogS3(): DurableRunLogStoreOptions["s3"] {
 }
 
 export function runLogBaseRef(handle: RunLogHandle): string {
-  const base = handle.store === "local_file" ? handle.logRef.replace(/\.ndjson$/, "") : handle.logRef.replace(/\.archive$/, "");
+  const logRef = handle.logRef.replace(/\\/g, "/");
+  const base = handle.store === "local_file" ? logRef.replace(/\.ndjson$/, "") : logRef.replace(/\.archive$/, "");
   if (!/^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/.test(base)) throw new Error("Invalid run log reference");
   return base;
 }

@@ -95,6 +95,30 @@ describe("createDurableRunLogStore", () => {
     await expect(store.remove!({ store: "s3_segments", logRef: "co1/ag1/run1" })).rejects.toThrow("Object run log storage is not configured");
   });
 
+  it("creates local log references with forward slashes on every platform", async () => {
+    const store = composeRunLogStore(createDurableRunLogStore({ basePath: baseDir }), null);
+    const handle = await store.begin(begin);
+    expect(handle.logRef).toBe("co1/ag1/run1.ndjson");
+    await store.append(handle, { stream: "stdout", chunk: "tool result content", ts: "t1" });
+    await store.finalize(handle);
+    await store.remove!(handle);
+    await expect(fs.stat(path.join(baseDir, "co1", "ag1", "run1.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("removes a local log whose stored reference has Windows separators", async () => {
+    const { provider, objects } = createMemoryProvider();
+    const local = createDurableRunLogStore({ basePath: baseDir, s3: { provider } });
+    const store = composeRunLogStore(local, null);
+    const handle = await store.begin(begin);
+    await store.append(handle, { stream: "stdout", chunk: "tool result content", ts: "t1" });
+    await store.finalize(handle);
+    expect(objects.size).toBe(1);
+    await store.remove!({ store: "local_file", logRef: "co1\\ag1\\run1.ndjson" });
+    expect(objects.size).toBe(0);
+    await expect(fs.stat(path.join(baseDir, "co1", "ag1", "run1.ndjson"))).rejects.toMatchObject({ code: "ENOENT" });
+    await expect(store.remove!({ store: "local_file", logRef: "..\\escape.ndjson" })).rejects.toThrow("Invalid run log reference");
+  });
+
   it("removes a finalized log from local disk and its object mirror", async () => {
     const { provider, objects } = createMemoryProvider();
     const store = createDurableRunLogStore({ basePath: baseDir, s3: { provider } });
