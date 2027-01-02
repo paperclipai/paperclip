@@ -82,6 +82,8 @@ Validates:
 - Storage configuration
 - Missing key files
 
+`doctor` exits with code 1 when any check fails. Warnings alone exit with code 0.
+
 ## `paperclipai configure`
 
 Update configuration sections:
