@@ -116,8 +116,13 @@ describe("explicit GitHub mentions", () => {
   it("treats fences inside blockquotes as code", () => {
     expect(githubBodyMentionsBot("> ~~~\n> @maya example\n> ~~~", "maya[bot]")).toBe(false);
     expect(githubBodyMentionsBot("> ```\n> @maya example\n> ```", "maya[bot]")).toBe(false);
-    // Lazy continuation lines inside a quoted fence stay code.
-    expect(githubBodyMentionsBot("> ~~~\n@maya example\n> ~~~", "maya[bot]")).toBe(false);
+    // A quoted fence ends with its blockquote: fences have no lazy
+    // continuation lines, so an unquoted line is outside content.
+    expect(githubBodyMentionsBot("> ~~~\n@maya example\n> ~~~", "maya[bot]")).toBe(true);
+    expect(githubBodyMentionsBot("> ~~~\n> log\n\n@maya please help", "maya[bot]")).toBe(true);
+    // A blank line does not by itself end the blockquote; quoted content on
+    // the following line stays inside the fence.
+    expect(githubBodyMentionsBot("> ~~~\n> a\n\n> @maya\n> ~~~", "maya[bot]")).toBe(false);
     // Quoted prose mentions still count.
     expect(githubBodyMentionsBot("> @maya please look", "maya[bot]")).toBe(true);
     // A quote marker inside an unquoted fence is literal content.
