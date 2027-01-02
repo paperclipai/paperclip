@@ -1,3 +1,4 @@
+import os from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as executionTargets from "@paperclipai/adapter-utils/execution-target";
 import type { AdapterEnvironmentTestContext } from "@paperclipai/adapter-utils";
@@ -116,6 +117,28 @@ describe("managed Runner connection test status", () => {
     const result = await testConnection();
     expect(result.status).toBe("fail");
     expect(result.checks).toContainEqual(expect.objectContaining({ code: "ai_connection_validation_incomplete" }));
+  });
+  it("counts a self-managed readiness declaration as the provider hello receipt", async () => {
+    vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture"); verifiedClaude();
+    claudeProbe.mockResolvedValue({ adapterType: "claude_local", status: "pass", testedAt: checkedAt,
+      checks: [{ code: "claude_readiness_self_managed", level: "info", message: "The configured command runs its own readiness check." }] });
+    const result = await testConnection({ config: { ...context.config, selfManagedReadiness: true } });
+    expect(result.status).not.toBe("fail");
+    expect(result.checks.map((check: { code: string }) => check.code)).not.toContain("ai_connection_validation_incomplete");
+    expect(() => assertHarnessTestPassed(result)).not.toThrow();
+  });
+  it("does not repeat the provider probe after a self-managed readiness receipt", async () => {
+    const service = agentEnvironmentTestService({} as Db);
+    claudeProbe.mockResolvedValue({ adapterType: "claude_local", status: "pass", testedAt: checkedAt,
+      checks: [{ code: "claude_readiness_self_managed", level: "info", message: "The configured command runs its own readiness check." }] });
+    const result = await service.testManagedEnvironment("claude_local",
+      { companyId: "company-1", adapterType: "claude_local", executionTarget: null,
+        config: { command: "acme-claude", model: "claude-opus-5-5", env: {}, cwd: os.tmpdir(), selfManagedReadiness: true, managedAiConnection: { method: "subscription" } } },
+      { provider: "anthropic", method: "subscription", mode: "responsible_user" },
+      { identity: "fixture-identity", attribution: { provider: "anthropic", connectionId: "connection-1", grantId: "grant-1" } } as Parameters<typeof service.testManagedEnvironment>[3]);
+    expect(claudeProbe).toHaveBeenCalledTimes(1);
+    expect(result.status).toBe("pass");
+    expect(result.checks.map((check: { code: string }) => check.code)).not.toContain("ai_connection_validation_incomplete");
   });
   it("passes a managed API-key connection only after provider re-verification", async () => {
     vi.stubEnv("PAPERCLIP_CLOUD_TENANT_SERVER_TOKEN", "managed-fixture"); verifiedClaude();
