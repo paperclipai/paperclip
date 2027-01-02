@@ -78,7 +78,8 @@ Custom models use `PAPERCLIP_PI_PROVIDERS`, an explicit JSON object in Pi's
 `models.json` providers format. The runner writes it into the private Pi home,
 forwards explicitly bound credential references, and includes its digest in
 recovery identity. Credential commands and control-plane credential references
-are rejected. General AWS IAM keys are excluded; Bedrock uses `AWS_BEARER_TOKEN_BEDROCK`. Choose a thinking level supported by the selected model (`off`
+are rejected, including `$NAME` and `${NAME}` references inside a key or header
+value. General AWS IAM keys are excluded; Bedrock uses `AWS_BEARER_TOKEN_BEDROCK`. Choose a thinking level supported by the selected model (`off`
 for a model without reasoning).
 
 The DeepSeek model IDs throughout the historical qualification results below

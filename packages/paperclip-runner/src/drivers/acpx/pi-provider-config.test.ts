@@ -42,6 +42,22 @@ describe("Pi caller-selected providers and models", () => {
     expect(() => piProviderConfiguration({ PAPERCLIP_PI_PROVIDERS: JSON.stringify({ custom: { apiKey } }) })).toThrow();
   });
 
+  it.each([
+    "$PAPERCLIP_GITHUB_BROKER_TOKEN", "${PAPERCLIP_GITHUB_BRIDGE_TOKEN}", "Bearer $PAPERCLIP_GITHUB_BROKER_TOKEN", "$$$PAPERCLIP_GITHUB_BROKER_TOKEN",
+    "$OPENAI_API_KEY-${PAPERCLIP_AGENT_PRIVATE_KEY}", "$paperclip_github_broker_token", "$NODE_OPTIONS", "$BASH_ENV", "$AWS_SECRET_ACCESS_KEY",
+  ])("rejects the reserved variable reference %s in every value that Pi interpolates", value => {
+    for (const custom of [{ apiKey: value }, { headers: { "X-Key": value } }, { models: [{ id: "m", headers: { "X-Key": value } }] }, { modelOverrides: { m: { headers: { "X-Key": value } } } }]) {
+      expect(() => piProviderConfiguration({ PAPERCLIP_PI_PROVIDERS: JSON.stringify({ custom }) }), JSON.stringify(custom)).toThrow("Pi custom providers require");
+    }
+  });
+
+  it("keeps provider credential references and escaped dollar signs", () => {
+    for (const value of ["$OPENAI_API_KEY", "Bearer ${CUSTOM_MODEL_KEY}", "$$PAPERCLIP_GITHUB_BROKER_TOKEN", "costs $5"]) {
+      const custom = { apiKey: value, headers: { "X-Key": value } };
+      expect(JSON.parse(piProviderConfiguration({ PAPERCLIP_PI_PROVIDERS: JSON.stringify({ custom }) })!.json).providers.custom).toEqual(custom);
+    }
+  });
+
   it("reserves loader and shell controls at the controller boundary", async () => {
     const names = JSON.parse(await readFile(new URL("../../../test-fixtures/pi-acp/reserved-credential-names.json", import.meta.url), "utf8"));
     for (const apiKey of names) {

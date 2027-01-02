@@ -311,7 +311,7 @@ impl AcpxSidecarTransport {
             // The sidecar checks this controller-minted provider/session marker.
             keys.push("PAPERCLIP_ACPX_CREDENTIAL_BINDING");
         }
-        if agent == "claude" {
+        if matches!(agent, "claude" | "pi") {
             if std::env::var("PAPERCLIP_GITHUB_LAUNCHER_DIR")
                 .is_ok_and(|directory| !directory.trim().is_empty())
             {
@@ -327,6 +327,10 @@ impl AcpxSidecarTransport {
                 "ZDOTDIR",
                 "GH_CONFIG_DIR",
                 "PAPERCLIP_GITHUB_LAUNCHER_DIR",
+            ]);
+        }
+        if agent == "claude" {
+            keys.extend_from_slice(&[
                 "ANTHROPIC_BASE_URL",
                 "CLAUDE_CODE_ENABLE_TELEMETRY",
                 "CLAUDE_CODE_ENHANCED_TELEMETRY_BETA",
