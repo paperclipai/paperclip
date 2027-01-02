@@ -64,7 +64,7 @@ import {
   type ActivityPublication,
 } from "../services/activity-log.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../services/delivery-work-notifications.js";
-import { notifyDotIssueCommentWrite } from "../services/issue-comment-writes.js";
+import { prepareIssueCommentInsert } from "../services/issue-comment-writes.js";
 import { issueTreeControlService } from "../services/issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "../services/issues.js";
 import { extractClaimToken, verifyClaimToken } from "../services/headless-task-queue.js";
@@ -788,9 +788,8 @@ export function headlessChannelsSchemasRoutes(
         }
 
         const now = new Date();
-        await notifyDotIssueCommentWrite(tx, targetIssue.companyId);
-        const [inserted] = await tx
-          .insert(issueComments)
+        const insertComment = await prepareIssueCommentInsert(tx, targetIssue.companyId);
+        const [inserted] = await insertComment
           .values({
             id: mintTimeOrderedUuid(now.getTime()),
             companyId: targetIssue.companyId,

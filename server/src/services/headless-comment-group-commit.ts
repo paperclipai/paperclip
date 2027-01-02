@@ -28,7 +28,7 @@ import {
   createAdaptiveCompanyBatcher,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
-import { notifyDotIssueCommentWrite } from "./issue-comment-writes.js";
+import { prepareIssueCommentInsert } from "./issue-comment-writes.js";
 import { forEachPostCommitSafely } from "./headless-board-events-write.js";
 import {
   appendBoardEvents,
@@ -193,9 +193,8 @@ async function runCoalescedCommentsBatch(
 
       const firstXid = lockedIssues[0]?.xid;
       if (firstXid) primeDatabaseWorkTransactionId(tx, firstXid);
-      await notifyDotIssueCommentWrite(tx, companyId);
-      const insertedRows = await tx
-        .insert(issueComments)
+      const insertComments = await prepareIssueCommentInsert(tx, companyId);
+      const insertedRows = await insertComments
         .values(
           plannedComments.map(({ entry: { item }, commentId, createdAt }) => ({
             id: commentId,

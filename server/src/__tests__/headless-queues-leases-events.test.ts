@@ -329,11 +329,19 @@ describeEmbeddedPostgres("headless queues, fenced leases, events & interactions"
       await complete(idle.id);
       expect(wakes).not.toHaveBeenCalled();
       await complete(active.id);
-      const [current] = await db.select({ status: issues.status, executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
+      const readCheckout = () => db.select({ status: issues.status, executionRunId: issues.executionRunId, checkoutRunId: issues.checkoutRunId })
         .from(issues).where(eq(issues.id, active.id));
+      const [current] = await readCheckout();
       expect(current).toEqual({ status: "done", executionRunId: run!.id, checkoutRunId: run!.id });
       expect((await db.select({ status: heartbeatRuns.status }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id)))[0])
         .toEqual({ status: "running" });
+      expect(wakes).toHaveBeenCalledOnce();
+      const reopened = await fetch(`${baseUrl}/api/issues/${active.id}/reopen`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ status: "backlog", comment: "A reopen note" }),
+      });
+      expect(reopened.status).toBe(200);
+      expect(await readCheckout()).toEqual([{ status: "backlog", executionRunId: null, checkoutRunId: null }]);
       expect(wakes).toHaveBeenCalledOnce();
     } finally {
       unsubscribe();

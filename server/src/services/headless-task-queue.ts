@@ -40,7 +40,7 @@ import {
 } from "@paperclipai/shared";
 import { badRequest, conflict, forbidden, notFound, unprocessable } from "../errors.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
-import { notifyDotIssueCommentWrite } from "./issue-comment-writes.js";
+import { prepareIssueCommentInsert } from "./issue-comment-writes.js";
 import { ensureChannel, validateWritableKvLabelsOrThrow } from "./headless-channels.js";
 import { issueTreeControlService } from "./issue-tree-control.js";
 import { listIssueDependencyReadinessMap } from "./issues.js";
@@ -1320,10 +1320,10 @@ export async function completeTaskClaim(
         (schemaBlocks.length > 0
           ? formatBlocksAsFencedJson(schemaBlocks)
           : `Completed (${input.prUrl})`);
-      if (issue.checkoutRunId !== null || issue.executionRunId !== null) {
-        await notifyDotIssueCommentWrite(tx, issue.companyId);
-      }
-      await tx.insert(issueComments).values({
+      const insertComment = issue.checkoutRunId !== null || issue.executionRunId !== null
+        ? await prepareIssueCommentInsert(tx, issue.companyId)
+        : tx.insert(issueComments);
+      await insertComment.values({
         companyId: issue.companyId,
         issueId: issue.id,
         body,
