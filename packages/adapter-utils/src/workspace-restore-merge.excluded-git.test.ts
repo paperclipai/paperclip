@@ -38,7 +38,7 @@ describe("workspace restore merge with excluded git entries", () => {
         Object.assign(new Error("ENOENT: no such file or directory"), { code: "ENOENT" }),
       );
       try {
-        await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target })).resolves.toBeUndefined();
+        await expect(mergeDirectoryWithBaseline({ checkRepositories: false, baseline, sourceDir: source, targetDir: target })).resolves.toEqual({ matchedBaseline: false });
       } finally { readdirSpy.mockRestore(); }
       expect(await readFile(path.join(target, "independent"), "utf8")).toBe("applied");
       expect(await readFile(path.join(target, "repo"), "utf8")).toBe("replacement");
