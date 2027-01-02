@@ -10936,7 +10936,7 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       onExecuteRunAttemptStart: () => allowCheckout.promise,
     });
     const execute = mockAdapterExecute.getMockImplementation()!;
-    let atDispatch: Awaited<ReturnType<typeof selectRecoveryIssueById>> = null;
+    let atDispatch: typeof issues.$inferSelect | null = null;
     mockAdapterExecute.mockImplementationOnce(async input => {
       atDispatch = await selectRecoveryIssueById(issueId);
       return execute(input);
