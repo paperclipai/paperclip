@@ -192,13 +192,14 @@ Within the watched subtree, a watchdog run may perform only mutations that resto
 - assign or reassign included issues to active, invokable, same-company agents when normal assignment checks and scoped assignment grants allow it
 - move included issues among `todo`, `in_progress`, `in_review`, and `blocked` when the transition is needed to restore a valid action path
 - reopen `done` or `cancelled` included issues only with explicit resume metadata and an audit comment when evidence shows the stopped disposition is wrong or incomplete
+- resolve or clear stranded recovery actions on included issues when the recovery owner is unavailable and the change restores a live or waiting path (or cancels a leaf that should not keep blocking the subtree)
 - add, replace, or clear blockers on included issues when the blocker target is in the same company and the change makes the waiting path more accurate
 - set or refresh a one-shot monitor on an included issue when the current assignee owns the future check
 - resolve issue-thread interactions through the ordinary resolver-audience path
   when the watchdog agent otherwise has issue access and the effective policy allows it
 - update the reusable watchdog issue itself to `done`, `in_review`, or `blocked` with the evidence for the watchdog decision
 
-Every watchdog-triggered mutation must write activity with the watchdog id, source issue id, watchdog issue id when present, run id, and stop fingerprint. Mutations still use the normal status-transition, blocker, assignment, budget, and company-boundary guards.
+Every watchdog-triggered mutation must write activity with the watchdog id, source issue id, watchdog issue id when present, run id, and stop fingerprint. Mutations still use the normal status-transition, blocker, assignment, budget, and company-boundary guards. Active-run output watchdog decisions (`snooze` / `continue` / `dismissed_false_positive`) remain out of scope.
 
 ### Disallowed watchdog mutations
 
