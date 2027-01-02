@@ -2032,9 +2032,6 @@ export class PaperclipRunnerToolAuthority {
     try {
       result = await execute(key);
     } catch (error) {
-      // A refusal before fetch was invoked cannot have applied a mutation.
-      // Release only this invocation's reservation. Any ambiguity after
-      // transport starts, a crash, or a failed settlement preserves the fence.
       if (!dispatchAttempted) {
         await this.db.transaction(async (tx) => {
           const [run] = await tx.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, this.binding.runId)).for("no key update");
