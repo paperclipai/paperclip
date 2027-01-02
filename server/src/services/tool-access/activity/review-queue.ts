@@ -57,6 +57,38 @@ function resolveResponsibleUserId(
     null
   );
 }
+function resolveReviewBrandKey(
+  connection: typeof toolConnections.$inferSelect | undefined,
+  application: typeof toolApplications.$inferSelect | undefined,
+): string | null {
+  const connConfig = connection?.config as Record<string, unknown> | null | undefined;
+  const connTransport = connection?.transportConfig as Record<string, unknown> | null | undefined;
+  const appMeta = application?.metadata as Record<string, unknown> | null | undefined;
+  const candidates = [
+    connConfig?.sourceTemplateKey,
+    connTransport?.sourceTemplateKey,
+    appMeta?.sourceTemplateKey,
+    appMeta?.galleryKey,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === "string" && candidate.trim()) {
+      return candidate.trim();
+    }
+  }
+  const appKey = application?.applicationKey?.trim();
+  if (appKey) {
+    const galleryPrefix = "app-gallery:";
+    if (appKey.startsWith(galleryPrefix)) {
+      const slug = appKey.slice(galleryPrefix.length).split(":")[0]?.trim() || null;
+      if (slug && slug !== "link") return slug;
+    } else if (!appKey.startsWith("plugin:")) {
+      return appKey;
+    }
+  }
+  const appName = application?.name?.trim();
+  return appName || null;
+}
+
 /** Pending requests stay hidden until signing completes; invalid signatures are cancelled. */
 export function createToolActionReviewQueue(db: Db) {
   return {
@@ -399,6 +431,7 @@ export function createToolActionReviewQueue(db: Db) {
           connectionId: connection?.id ?? invocation?.connectionId ?? null,
           connectionName: connection?.name ?? null,
           applicationName: application?.name ?? null,
+          brandKey: resolveReviewBrandKey(connection, application),
           riskLevel: catalogEntry?.riskLevel ?? null,
           requestedByAgentId: request.requestedByAgentId ?? null,
           requestedByAgent: agent

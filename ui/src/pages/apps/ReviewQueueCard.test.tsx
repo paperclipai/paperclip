@@ -59,7 +59,9 @@ vi.mock("@/lib/router", () => ({
   ),
 }));
 vi.mock("./AppLogo", () => ({
-  AppLogo: () => <span data-app-logo />,
+  AppLogo: ({ name, brandKey }: { name: string; brandKey?: string }) => (
+    <span data-app-logo data-app-logo-name={name} data-app-logo-brand-key={brandKey ?? ""} />
+  ),
 }));
 vi.mock("@/components/MarkdownBody", () => ({
   MarkdownBody: ({ children }: { children: ReactNode }) => <div>{children}</div>,
@@ -74,6 +76,7 @@ function makeInteraction(overrides?: Partial<RequestConfirmationInteraction["pay
     kind: "request_confirmation",
     status: "pending",
     title: "Approve tool action",
+    summary: "This action needs your approval before it runs.",
     prompt: "This action needs your approval before it runs.",
     createdByAgentId: "agent-1",
     createdByUserId: null,
@@ -142,7 +145,8 @@ function makeItem(overrides?: Partial<ToolActionRequestListItem>): ToolActionReq
     toolTitle: "Start a pull request assessment",
     connectionId: "conn-1",
     connectionName: "GitHub bot",
-    applicationName: "GitHub bot",
+    applicationName: "GitHub",
+    brandKey: "github",
     riskLevel: "write",
     requestedByAgentId: "agent-1",
     requestedByAgent: {
@@ -198,7 +202,7 @@ describe("ReviewQueueCard provenance and polish", () => {
     container.remove();
   });
 
-  it("shows requesting agent link, responsible user, originating task link, and no trailing separator on linked interaction cards", async () => {
+  it("renders simplified /apps/review card layout with heading + connection icon on the left, agent + user attribution on the right, and unwrapped action body", async () => {
     const item = makeItem();
     api.listActionRequests.mockResolvedValue({ actionRequests: [item] });
     api.listInteractions.mockResolvedValue([makeInteraction({ expiresAt: null })]);
@@ -216,18 +220,50 @@ describe("ReviewQueueCard provenance and polish", () => {
       expect(container.querySelector('[data-review-originating-task="issue-1"]')).not.toBeNull();
     });
 
-    // Requesting agent avatar + profile link
-    const agentLink = container.querySelector<HTMLAnchorElement>('[data-review-requester-agent="agent-1"]');
+    // 1. "Plugin review" removed; "from <agent>" moved to right-side attribution next to "for <user>"
+    expect(container.textContent).not.toContain("Plugin review");
+    const rightContext = container.querySelector('[data-review-provenance] [data-attention-context]');
+    expect(rightContext).not.toBeNull();
+    const agentLink = rightContext?.querySelector<HTMLAnchorElement>('[data-review-requester-agent="agent-1"]');
     expect(agentLink).not.toBeNull();
     expect(agentLink?.getAttribute("href")).toBe("/agents/mayer");
     expect(agentLink?.textContent).toContain("Mayer");
     expect(agentLink?.querySelector('[data-slot="agent-avatar"]')).not.toBeNull();
 
-    // Responsible user avatar + name
-    const userBadge = container.querySelector('[data-review-responsible-user="user-1"]');
+    // Responsible user avatar + name in the same right-side attribution container
+    const userBadge = rightContext?.querySelector('[data-review-responsible-user="user-1"]');
     expect(userBadge).not.toBeNull();
     expect(userBadge?.textContent).toContain("Alex Morgan");
     expect(userBadge?.querySelector('[data-slot="avatar"]')).not.toBeNull();
+
+    // 2 & 3. Heading moved into top row as "Approve tool action from <connection name>" with connection icon to its right
+    const heading = container.querySelector('[data-review-provenance] h2');
+    expect(heading).not.toBeNull();
+    expect(heading?.textContent).toBe("Approve tool action from GitHub bot");
+    const logo = heading?.querySelector('[data-app-logo]');
+    expect(logo).not.toBeNull();
+    expect(logo?.getAttribute("data-app-logo-name")).toBe("GitHub bot");
+    expect(logo?.getAttribute("data-app-logo-brand-key")).toBe("github");
+    // No duplicate heading inside the interaction body
+    expect(container.querySelectorAll('[data-decision-prompt]')).toHaveLength(1);
+
+    // 4 & 5. Helper subtitle and "Runs once when you allow it" removed
+    expect(container.textContent).not.toContain("This action needs your approval before it runs.");
+    expect(container.textContent).not.toContain("Runs once when you allow it");
+
+    // 6. Inner shaded panel container removed; action details and Arguments render unwrapped
+    expect(container.querySelector('[data-needs-you-panel]')).toBeNull();
+    const body = container.querySelector('[data-review-tool-action-body]');
+    expect(body).not.toBeNull();
+    expect(body?.textContent).toContain("Start a pull request assessment");
+    const details = body?.querySelector("details");
+    expect(details).not.toBeNull();
+    expect(details?.open).toBe(false);
+    await act(async () => {
+      details?.querySelector("summary")?.click();
+    });
+    expect(details?.open).toBe(true);
+    expect(details?.textContent).toContain("paperclipai/paperclip");
 
     // Originating task clickable link with identifier + title
     const taskLink = container.querySelector<HTMLAnchorElement>('[data-review-originating-task="issue-1"]');
@@ -238,10 +274,6 @@ describe("ReviewQueueCard provenance and polish", () => {
 
     // No extra agents.list fetch needed when requestedByAgent is already provided
     expect(api.listAgents).not.toHaveBeenCalled();
-
-    // No trailing separator artifact when expiresAt is absent
-    expect(container.textContent).toContain("Runs once when you allow it");
-    expect(container.textContent).not.toContain("Runs once when you allow it ·");
   });
 
   it("renders fallback decision cards with full provenance and graceful fallbacks when optional fields are missing", async () => {
@@ -268,6 +300,9 @@ describe("ReviewQueueCard provenance and polish", () => {
       requestedByAgentId: null,
       requestedByAgent: null,
       responsibleUser: null,
+      connectionName: null,
+      applicationName: null,
+      brandKey: null,
       task: null,
     });
 
@@ -287,19 +322,24 @@ describe("ReviewQueueCard provenance and polish", () => {
       expect(container.querySelector('[data-review-originating-task="issue-1"]')).not.toBeNull();
     });
 
-    // Fallback decision card renders agent link, user initials fallback, and task link
+    // Fallback decision card renders heading + icon, agent link, user initials fallback, task link, and no inner panel
+    const articles = container.querySelectorAll("article");
+    expect(articles.length).toBe(2);
+    expect(articles[0]!.querySelector('[data-review-provenance] h2')?.textContent).toBe("Approve tool action from GitHub bot");
+    expect(articles[0]!.querySelector('[data-review-provenance] [data-app-logo]')).not.toBeNull();
+    expect(articles[0]!.querySelector('[data-needs-you-panel]')).toBeNull();
     expect(container.querySelector('[data-review-requester-agent="agent-1"]')?.getAttribute("href")).toBe("/agents/mayer");
     const userBadge = container.querySelector('[data-review-responsible-user="user-2"]');
     expect(userBadge?.textContent).toContain("Sam Rivera");
     expect(userBadge?.textContent).toContain("SR");
     expect(container.querySelector('[data-review-originating-task="issue-1"]')?.getAttribute("href")).toBe("/issues/PAP-16328");
 
-    // Minimal item renders cleanly without crashing or showing orphan links
-    const articles = container.querySelectorAll("article");
-    expect(articles.length).toBe(2);
-    expect(articles[1].querySelector("[data-review-requester-agent]")).toBeNull();
-    expect(articles[1].querySelector("[data-review-responsible-user]")).toBeNull();
-    expect(articles[1].querySelector("[data-review-originating-task]")).toBeNull();
+    // Minimal item gracefully falls back to "Approve tool action" with no icon or orphan links
+    expect(articles[1]!.querySelector('[data-review-provenance] h2')?.textContent).toBe("Approve tool action");
+    expect(articles[1]!.querySelector('[data-review-provenance] [data-app-logo]')).toBeNull();
+    expect(articles[1]!.querySelector("[data-review-requester-agent]")).toBeNull();
+    expect(articles[1]!.querySelector("[data-review-responsible-user]")).toBeNull();
+    expect(articles[1]!.querySelector("[data-review-originating-task]")).toBeNull();
   });
 
   it("falls back to fetching company agents when requestedByAgentId is present without requestedByAgent", async () => {

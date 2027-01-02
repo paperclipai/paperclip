@@ -149,7 +149,7 @@ interface IssueThreadInteractionCardProps {
   interaction: IssueThreadInteraction;
   /** Reuse the resolver without the task timeline's audit/header chrome. */
   footerSlot?: ReactNode;
-  presentationVariant?: "default" | "coordinator-decision" | "task-question";
+  presentationVariant?: "default" | "coordinator-decision" | "task-question" | "apps-review";
   /**
    * The Needs You card's audience line already says who may answer, so the
    * compact decision keeps its own clause for screen readers only (PAP-767).
@@ -2274,12 +2274,14 @@ function RequestToolActionCard({
   interaction,
   state,
   compact = false,
+  appsReview = false,
   onAcceptInteraction,
   onRejectInteraction,
   externalReferences,
 }: {
   footerSlot?: ReactNode;
   compact?: boolean;
+  appsReview?: boolean;
   interaction: RequestConfirmationInteraction;
   state: ToolActionCardState;
   onAcceptInteraction?: IssueThreadInteractionCardProps["onAcceptInteraction"];
@@ -2322,39 +2324,55 @@ function RequestToolActionCard({
 
   if (compact) {
     // Paper "Approve tool or secret access": the tool and its target in the
-    // panel, Deny and Allow once in the footer.
+    // panel, Deny and Allow once in the footer. On /apps/review (`appsReview`),
+    // the card header already renders the heading + connection icon, and the
+    // action details render unwrapped directly in the card body.
     const appName = payload.appDisplayName || null;
     const ask = interaction.title ?? `Allow ${appName ? `${appName} · ` : ""}${payload.toolDisplayName}?`;
     // A one-line preview names the target, so it is the row's meta.
     const preview = payload.previewMarkdown?.trim() ?? "";
     const previewIsLine = Boolean(preview) && !preview.includes("\n") && preview.length <= 120;
+    const actionDetails = (
+      <>
+        <NeedsYouPanelRow icon={<Lock />} title={appName ? `${appName} · ${payload.toolDisplayName}` : payload.toolDisplayName} meta={previewIsLine ? preview.replace(/[*_`]/g, "") : toolArgumentsLine(payload.argumentsSummaryJson)} />
+        {preview && !previewIsLine ? (
+          <div
+            data-testid="tool-action-preview"
+            className={cn(
+              "max-h-(--tc-tool-action-preview-max-h) overflow-auto overscroll-y-contain text-sm text-foreground",
+              appsReview ? "pt-1" : "border-t border-border/60 pt-2",
+            )}
+          >
+            <MarkdownBody className={appsReview ? undefined : "paperclip-markdown-on-accent"} externalReferences={externalReferences}>{preview}</MarkdownBody>
+          </div>
+        ) : null}
+        {isPending ? inspectableArguments ? <details>
+          <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Arguments</summary>
+          <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{formatBoundedJsonText(inspectableArguments)}</pre>
+          <ToolActionAuditHashCopy hash={payload.argumentsHash} />
+        </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
+        {isPending && !appsReview ? (
+          <NeedsYouPanelNote>
+            {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it{payload.expiresAt ? <> · Expires {formatShortDate(payload.expiresAt)}</> : null}
+          </NeedsYouPanelNote>
+        ) : null}
+      </>
+    );
     return (
       <div className={cn("space-y-4 text-foreground", ANALYTICS_MASK_CLASS)}>
-        <div className="space-y-3">
-          <CompactDecisionAsk>{ask}</CompactDecisionAsk>
-          <CompactDecisionNote note={compactDecisionNote(interaction, [ask, payload.previewMarkdown])} />
-          <DecisionPanel>
-            <NeedsYouPanelRow icon={<Lock />} title={appName ? `${appName} · ${payload.toolDisplayName}` : payload.toolDisplayName} meta={previewIsLine ? preview.replace(/[*_`]/g, "") : toolArgumentsLine(payload.argumentsSummaryJson)} />
-            {preview && !previewIsLine ? (
-              <div
-                data-testid="tool-action-preview"
-                className="max-h-(--tc-tool-action-preview-max-h) overflow-auto overscroll-y-contain border-t border-border/60 pt-2 text-sm text-foreground"
-              >
-                <MarkdownBody className="paperclip-markdown-on-accent" externalReferences={externalReferences}>{preview}</MarkdownBody>
-              </div>
-            ) : null}
-            {isPending ? inspectableArguments ? <details>
-              <summary className="cursor-pointer text-xs font-medium text-muted-foreground">Arguments</summary>
-              <pre className={cn("mt-2 max-h-72 overflow-auto overscroll-y-contain whitespace-pre-wrap break-words font-mono text-xs text-foreground", ANALYTICS_MASK_CLASS)}>{formatBoundedJsonText(inspectableArguments)}</pre>
-              <ToolActionAuditHashCopy hash={payload.argumentsHash} />
-            </details> : <p className="text-xs text-muted-foreground">Request arguments are unavailable.</p> : null}
-            {isPending ? (
-              <NeedsYouPanelNote>
-                {payload.risk === "destructive" ? "Destructive action. " : ""}Runs once when you allow it{payload.expiresAt ? <> · Expires {formatShortDate(payload.expiresAt)}</> : null}
-              </NeedsYouPanelNote>
-            ) : null}
-          </DecisionPanel>
-        </div>
+        {appsReview ? (
+          <div className="flex min-w-0 flex-col gap-2" data-review-tool-action-body>
+            {actionDetails}
+          </div>
+        ) : (
+          <div className="space-y-3">
+            <CompactDecisionAsk>{ask}</CompactDecisionAsk>
+            <CompactDecisionNote note={compactDecisionNote(interaction, [ask, payload.previewMarkdown])} />
+            <DecisionPanel>
+              {actionDetails}
+            </DecisionPanel>
+          </div>
+        )}
         {isPending ? (
           <DecisionCardFooter leading={footerSlot}>
             <Button size="sm" variant="ghost" disabled={!onRejectInteraction || working !== null} onClick={() => void decide("reject")}>
@@ -4735,7 +4753,8 @@ export function IssueThreadInteractionCard({
     interaction.status === "accepted" || interaction.status === "answered",
   );
   const taskQuestion = presentationVariant === "task-question";
-  const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion;
+  const appsReview = presentationVariant === "apps-review";
+  const compactDecision = presentationVariant === "coordinator-decision" || taskQuestion || appsReview;
   // Single enforcement point (PAP-424, plan from PAP-420; extended by PAP-437):
   // a card that should never be drawn — a degenerate `ask_user_questions`
   // (placeholder junk like the onboarding `Test / A` card, no genuine question)
@@ -5124,6 +5143,7 @@ export function IssueThreadInteractionCard({
               interaction={interaction}
               state={toolActionState}
               compact={compactDecision}
+              appsReview={appsReview}
               onAcceptInteraction={onAcceptInteraction}
               onRejectInteraction={onRejectInteraction}
               externalReferences={externalReferences}

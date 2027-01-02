@@ -1293,6 +1293,7 @@ export interface ToolActionRequestListItem {
   connectionId: string | null;
   connectionName: string | null;
   applicationName: string | null;
+  brandKey?: string | null;
   riskLevel: ToolRiskLevel | null;
   requestedByAgentId: string | null;
   requestedByAgent?: ToolActionRequestAgentSummary | null;

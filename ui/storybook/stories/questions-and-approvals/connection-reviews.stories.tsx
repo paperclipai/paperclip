@@ -485,7 +485,8 @@ function QueueScreen({
         toolName: "github:start_pr_assessment",
         connectionId: "github-bot-connection",
         connectionName: "GitHub bot",
-        applicationName: "GitHub bot",
+        applicationName: "GitHub",
+        brandKey: "github",
         riskLevel: "write",
         requestedByAgentId: githubInteraction.createdByAgentId,
         requestedByAgent: {
