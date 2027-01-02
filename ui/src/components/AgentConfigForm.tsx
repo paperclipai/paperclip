@@ -92,7 +92,7 @@ import {
   resolveManagedSandboxEnvironmentId,
 } from "../lib/adapter-test-environment";
 import { environmentDisplayLabel } from "../lib/managed-sandbox-environment";
-import { adapterCuratesModelOrder, extractModelName, extractProviderId } from "../lib/model-utils";
+import { adapterCuratesModelOrder, extractModelName, extractProviderId, manualModelValidationError } from "../lib/model-utils";
 import { queryKeys } from "../lib/queryKeys";
 import { useCompany } from "../context/CompanyContext";
 import {
@@ -2656,6 +2656,7 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
                 groupByProvider={!connectionModels && (adapterType === "opencode_local" || adapterType === "pi_local")}
                 preserveOrder={Boolean(connectionModels) || adapterCuratesModelOrder(adapterType) || runnerAcpxAgent === "antigravity"}
                 groupModel={runnerAcpxAgent === "antigravity" && !connectionModels ? antigravityPickerGroup : undefined}
+                adapterType={isRunnerHarness ? harnessType : adapterType}
                 creatable
                 detectedModel={connectionModels ? undefined : detectedModel}
                 detectedModelCandidates={[]}
@@ -5036,6 +5037,7 @@ export function ModelDropdown({
   required,
   groupByProvider,
   preserveOrder,
+  adapterType,
   creatable,
   detectedModel,
   detectedModelCandidates,
@@ -5059,6 +5061,8 @@ export function ModelDropdown({
   groupByProvider: boolean;
   /** Keep the adapter's list order (curated lists) instead of sorting ungrouped entries by id. */
   preserveOrder?: boolean;
+  /** Adapter that owns the model field. OpenCode manual models need provider/model form. */
+  adapterType?: string;
   creatable?: boolean;
   detectedModel?: string | null;
   detectedModelCandidates?: string[];
@@ -5079,11 +5083,14 @@ export function ModelDropdown({
   const [detectingModel, setDetectingModel] = useState(false);
   const selected = models.find((m) => m.id === value);
   const manualModel = modelSearch.trim();
+  const manualModelError = creatable ? manualModelValidationError(adapterType, manualModel) : null;
   const canCreateManualModel = Boolean(
     creatable &&
       manualModel &&
+      !manualModelError &&
       !models.some((m) => m.id.toLowerCase() === manualModel.toLowerCase()),
   );
+  const customModelError = creatable ? manualModelValidationError(adapterType, value) : null;
   // Model IDs already shown as detected/candidate badges — exclude from regular list
   const promotedModelIds = useMemo(() => {
     const set = new Set<string>();
@@ -5185,7 +5192,8 @@ export function ModelDropdown({
           <label className="mt-3 block space-y-1 text-xs text-muted-foreground">
             Model ID
             <Input aria-label="Model ID" value={value} onChange={event => onChange(event.target.value)}
-              placeholder="Enter model ID or alias" autoFocus required={required} />
+              placeholder="Enter model ID or alias" autoFocus required={required} aria-invalid={Boolean(customModelError)} />
+            {customModelError && <span role="alert" className="block text-destructive">{customModelError}</span>}
           </label>
         )}
         {loadingModels && <p role="status" className="mt-2 text-xs text-muted-foreground">Loading models…</p>}
@@ -5344,6 +5352,9 @@ export function ModelDropdown({
               >
                 Default
               </button>
+            )}
+            {manualModelError && (
+              <p role="alert" className="px-2 py-1.5 text-xs text-destructive">{manualModelError}</p>
             )}
             {canCreateManualModel && (
               <button
