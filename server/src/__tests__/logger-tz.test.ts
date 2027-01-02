@@ -1,18 +1,20 @@
 import { describe, expect, it, vi, beforeEach } from "vitest";
 
 /**
- * Regression test for https://github.com/paperclipai/paperclip/issues/2879
+ * Journal timestamps render in UTC with millisecond precision
+ * ("UTC:HH:MM:ss.l") so journal lines correlate exactly with UTC
+ * storage (activity_log, routine run rows) across hosts and timezones.
  *
- * pino-pretty's `translateTime: "HH:MM:ss"` formats all timestamps in UTC
- * regardless of the process's TZ env var. The `SYS:` prefix instructs
- * pino-pretty to use the local system timezone, so operators in non-UTC
- * zones see correct wall-clock times in their logs.
+ * This supersedes the TZ-local wall clock chosen in
+ * https://github.com/paperclipai/paperclip/issues/2879: cross-source
+ * forensics showed a host-local journal clock next to UTC database
+ * rows manufacturing phantom time-matches (hour-shifted correlations).
  *
  * We verify that:
- * 1. The logger module initialises pino-pretty with "SYS:HH:MM:ss".
- * 2. The pino-pretty SYS: prefix resolves to a timezone-sensitive format
- *    string — confirmed via pino-pretty's own asynchronous formatter, which
- *    applies translateTime to a known epoch under different TZ values.
+ * 1. The logger module initialises pino-pretty with "UTC:HH:MM:ss.l".
+ * 2. The pino-pretty UTC: prefix resolves to a timezone-INdependent
+ *    format — the same epoch renders identically whatever the process
+ *    TZ is set to.
  */
 
 const mockTransport = vi.hoisted(() => vi.fn((_options: { target: string; options: Record<string, unknown> }) => ({ write: vi.fn() })));
@@ -55,14 +57,14 @@ describe("logger translateTime respects TZ environment variable", () => {
     vi.clearAllMocks();
   });
 
-  it("configures pino-pretty with SYS:HH:MM:ss so timestamps honour the TZ env var", async () => {
+  it("configures pino-pretty with UTC:HH:MM:ss.l so journal timestamps are timezone-independent and correlate with UTC storage", async () => {
     vi.stubEnv("NODE_ENV", "development");
     await import("../middleware/logger.js");
 
     expect(mockTransport).toHaveBeenCalledOnce();
     const transport = mockTransport.mock.calls[0]![0];
     expect(transport.target).toBe("pino-pretty");
-    expect(transport.options.translateTime).toBe("SYS:HH:MM:ss");
+    expect(transport.options.translateTime).toBe("UTC:HH:MM:ss.l");
   });
 
   it("does not construct a pretty transport in production", async () => {
@@ -73,33 +75,15 @@ describe("logger translateTime respects TZ environment variable", () => {
     expect(mockPino).toHaveBeenCalledWith(expect.objectContaining({ level: "info" }));
   });
 
-  it("SYS: prefix produces timezone-sensitive output: UTC epoch formats differently under UTC vs UTC+8", () => {
-    // Verifies the contract that SYS: relies on: formatting the same epoch
-    // with different explicit timezones (mirroring what the process TZ env
-    // var does at the OS level) must yield different results.
-    const EPOCH_MS = 946_684_800_000; // 2000-01-01 00:00:00 UTC
-
-    const fmtUtc = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "UTC",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(EPOCH_MS);
-
-    const fmtSgt = new Intl.DateTimeFormat("en-GB", {
-      timeZone: "Asia/Singapore", // UTC+8
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(EPOCH_MS);
-
-    // UTC midnight = 00:00:00; the same instant in SGT = 08:00:00.
-    // SYS: picks up whichever of these the process TZ is set to — which is
-    // exactly what the fix enables by switching from HH:MM:ss (UTC-only).
-    expect(fmtUtc).toBe("00:00:00");
-    expect(fmtSgt).toBe("08:00:00");
-    expect(fmtUtc).not.toBe(fmtSgt);
+  it("UTC: prefix renders the epoch UTC-pinned regardless of the host timezone", async () => {
+    // Uses pino-pretty's own formatter — the real dependency behind the
+    // transport target — with an explicit epoch: 2000-01-01 00:00:00 UTC
+    // must render as 00:00:00.000 whether the host clock is UTC or not,
+    // which is exactly the property the storage correlation contract needs
+    // (a SYS:-rendered clock would move with the host timezone instead).
+    const { prettyFactory } = await import("pino-pretty");
+    const format = prettyFactory({ translateTime: "UTC:HH:MM:ss.l" });
+    const line = format({ level: 30, time: 946_684_800_000, msg: "checkpoint" });
+    expect(line).toContain("[00:00:00.000]");
   });
 });
