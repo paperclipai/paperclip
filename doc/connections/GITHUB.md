@@ -222,7 +222,7 @@ to a personal access token. A successful retry preserves the chosen audience.
 New and existing hosted GitHub connections start with **Basic**, which requests
 GitHub's default tools plus Actions (`default,actions`). On an existing connection,
 open **Permissions → Manage toolsets** and choose **Custom** to add selected
-toolsets or **All toolsets** to discover the full available catalog.
+toolsets or **All toolsets** to request every GitHub toolset.
 
 **Save and discover** uses the current GitHub sign-in. Newly discovered actions
 stay Off until you review and grant access. Existing action choices are preserved.
@@ -231,7 +231,10 @@ operations GitHub permits.
 
 For repository advisory reads, add **Security advisories**, then configure
 **List repository security advisories** for the intended agent and repository.
-Use **Test** with that agent and repository to check the grant.
+Use **Test** with that agent and repository to check the grant. Private
+advisory reads on the built-in connection use repository scope. For GitHub
+Apps, the action uses an installation token restricted to that repository
+and **Repository security advisories: Read**.
 
 ## GitHub Actions tools
 

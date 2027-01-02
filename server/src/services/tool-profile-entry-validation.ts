@@ -1,5 +1,5 @@
 import { toolApplications, toolCatalogEntries, toolConnections, type Db } from "@paperclipai/db";
-import type { CreateToolProfileEntryForProfile } from "@paperclipai/shared";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION, isHostedGitHubOrgAdvisoryAction, type CreateToolProfileEntryForProfile } from "@paperclipai/shared";
 import { and, eq, inArray, or } from "drizzle-orm";
 import { badRequest, notFound, unprocessable } from "../errors.js";
 
@@ -39,6 +39,7 @@ export async function assertProfileEntryInputs(
   const connectionIds = new Set<string>();
   const connectionUids = new Set<string>();
   const catalogEntries = new Set<string>();
+  const organizationAdvisories = new Map<string, string>();
   const references = (key: "applicationId" | "connectionId" | "catalogEntryId") =>
     [...new Set(entries.flatMap(entry => entry[key] ? [entry[key]!] : []))];
 
@@ -61,9 +62,22 @@ export async function assertProfileEntryInputs(
     }
   }
   for (const ids of referenceBatches(references("catalogEntryId"))) {
-    const rows = await db.select({ id: toolCatalogEntries.id }).from(toolCatalogEntries)
+    const rows = await db.select({ id: toolCatalogEntries.id, toolName: toolCatalogEntries.toolName, connectionId: toolCatalogEntries.connectionId }).from(toolCatalogEntries)
       .where(and(eq(toolCatalogEntries.companyId, companyId), inArray(toolCatalogEntries.id, ids)));
-    for (const row of rows) catalogEntries.add(row.id.toLowerCase());
+    for (const row of rows) {
+      const id = row.id.toLowerCase();
+      catalogEntries.add(id);
+      if (row.toolName === GITHUB_ORGANIZATION_ADVISORY_ACTION) organizationAdvisories.set(id, row.connectionId);
+    }
+  }
+  const blockedAdvisoryConnections = new Set<string>();
+  for (const ids of referenceBatches([...new Set(organizationAdvisories.values())])) {
+    const rows = await db.select({ id: toolConnections.id, transport: toolConnections.transport,
+      config: toolConnections.config, transportConfig: toolConnections.transportConfig }).from(toolConnections)
+      .where(and(eq(toolConnections.companyId, companyId), inArray(toolConnections.id, ids)));
+    for (const row of rows) {
+      if (isHostedGitHubOrgAdvisoryAction(row, GITHUB_ORGANIZATION_ADVISORY_ACTION)) blockedAdvisoryConnections.add(row.id);
+    }
   }
 
   for (const entry of entries) {
@@ -77,6 +91,10 @@ export async function assertProfileEntryInputs(
     }
     if (entry.catalogEntryId && !catalogEntries.has(entry.catalogEntryId.toLowerCase())) {
       throw unprocessable("Tool profile catalog entry selector must belong to the same company");
+    }
+    const advisoryConnection = entry.catalogEntryId && organizationAdvisories.get(entry.catalogEntryId.toLowerCase());
+    if (entry.effect !== "exclude" && advisoryConnection && blockedAdvisoryConnections.has(advisoryConnection)) {
+      throw badRequest("Disabled actions cannot be enabled");
     }
   }
 }

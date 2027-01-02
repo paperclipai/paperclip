@@ -31,7 +31,7 @@ import { notifyChatRunMilestones } from "./chat-run-milestone-notifications.js";
 import { McpSkillVerificationError, mcpSkillContentBytes, mcpSkillManifestFile, mcpSkillsService, verifyMcpSkillFileBytes, verifyMcpSkillFrontmatter, type McpSkillRow } from "./mcp-skills.js";
 import { writeToolConnectionHealthChange } from "./tool-connection-health-notifications.js";
 import { githubAdvisoryRepositoryFromArguments, isBuiltInGitHubAdvisoryAction } from "./connectors/github/advisory-access.js";
-import { GITHUB_REPOSITORY_ADVISORY_ACTION } from "@paperclipai/shared";
+import { GITHUB_REPOSITORY_ADVISORY_ACTION, isHostedGitHubOrgAdvisoryAction } from "@paperclipai/shared";
 import { withIgnoredAssignedMcpBackgroundRefreshInvalidation } from "./assigned-mcp-invalidation-guard.js";
 import { notifyApprovalWork, writeApprovalChange } from "./approval-work-notifications.js";
 import { resolvableApprovalStatuses } from "../lib/approval-records.js";
@@ -2520,6 +2520,7 @@ export function createToolGatewayService(
             pluginApps.isAvailable(connectionSourceSlug(connection)) &&
             (!featureSettings || isConnectorFeatureEnabled(getAppDefinitionForApplicationKey(application.applicationKey), featureSettings)) &&
             !isRetiredComposioConnection(connection) &&
+            !isHostedGitHubOrgAdvisoryAction(connection, catalogEntry.toolName) &&
             !(nativeProviderCatalogFor(connection) && !nativeProviderCatalogFor(connection)!.isCurrentEntry(catalogEntry)) &&
             !(restConnectorFor(connection) && !restConnectorFor(connection)!.isCurrent(catalogEntry)) &&
             !(isRailwayEndpoint(connection.config.url) && (isRailwayToolBlocked(catalogEntry.toolName) || (normalizeRailwayToolName(catalogEntry.toolName).startsWith(RAILWAY_TOOL_PREFIX) && connection.config.railwayApiStatus !== "available"))) &&
@@ -7768,6 +7769,9 @@ export function createToolGatewayService(
     }
     if (isRetiredComposioConnection(connection)) {
       throw new ToolGatewayHttpError(422, RETIRED_COMPOSIO_MESSAGE, "composio_broker_retired");
+    }
+    if (isHostedGitHubOrgAdvisoryAction(connection, entry.toolName)) {
+      throw new ToolGatewayHttpError(403, "Organization-wide repository security advisories are unavailable on this GitHub connection.", "deny_policy_block");
     }
     if (!connection.enabled || connection.status !== "active") {
       throw new ToolGatewayHttpError(

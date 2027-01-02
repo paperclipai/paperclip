@@ -1,5 +1,6 @@
 import { writeToolConnectionHealthChange } from "../../tool-connection-health-notifications.js";
 import { connectorToolPolicy } from "../../connectors/tool-policy.js";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION } from "@paperclipai/shared";
 
 function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> | null }) {
   const declared = descriptor.annotations?.paperclipRisk;
@@ -8,8 +9,8 @@ function pluginDeclaredRisk(descriptor: { annotations?: Record<string, unknown> 
 import { ADD_APP_URL, CREDENTIAL_DESTINATION_CHANGED } from "../../connection-credential-destination.js";
 import { connectionSetupUrl, connectionReconnectUrl } from "../identifiers.js";
 import { createToolRuntimeSlots } from "../runtime/slots.js";
-import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
-import { connectionMethodForConnection } from "../connection-methods.js";
+import type { ActorInfo, DbTransaction, ToolAccessMutationDb } from "../types.js";
+import { connectionMethodForConnection, remoteEndpointValue } from "../connection-methods.js";
 import { stableHash, descriptorHash } from "../../tool-catalog-hash.js";
 import { nativeProviderCatalogFor } from "../../native-provider-catalogs.js";
 import { restConnectorFor } from "../../connectors/rest-registry.js";
@@ -103,6 +104,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       throw unprocessable("Toolset selection is available on active GitHub connections");
     }
     const savedGitHubToolsets = hostedGitHub ? readGitHubToolsetSelection(connection.config.githubToolsets) : undefined;
+    const savedGitHubEndpoint = hostedGitHub ? remoteEndpointValue(connection.config) : undefined;
     const selectedGitHubToolsets = refreshOptions.githubToolsets ?? savedGitHubToolsets;
     const refreshedAt = now();
     const unavailableServices: string[] = [];
@@ -141,7 +143,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       }));
     }
 
-    const commitCatalog = (database: Db, storedConnection: typeof connection) =>
+    const commitCatalog = (database: Db | DbTransaction, storedConnection: typeof connection) =>
       publishDiscoveredCatalog(database, storedConnection, descriptors, unavailableServices, hostedGitHub ? now() : refreshedAt, refreshOptions, actor);
     const published = savedGitHubToolsets
       ? await db.transaction(async tx => {
@@ -153,14 +155,14 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
             .where(and(eq(toolConnections.id, connection.id), eq(toolConnections.companyId, connection.companyId)))
             .for("update");
           if (!current || !isHostedGitHubToolsetConnection(current)
-            || current.config.url !== connection.config.url
+            || remoteEndpointValue(current.config) !== savedGitHubEndpoint
             || current.status !== connection.status || current.enabled !== connection.enabled
             || gitHubToolsetHeader(readGitHubToolsetSelection(current.config.githubToolsets)) !== gitHubToolsetHeader(savedGitHubToolsets)) {
             throw conflict("The GitHub connection changed while discovering actions. Refresh and try again.", {
               code: "github_toolsets_changed",
             });
           }
-          return commitCatalog(tx as unknown as Db, current);
+          return commitCatalog(tx, current);
         })
       : await commitCatalog(db, connection);
     await refreshSkills(published.updatedConnection, actor);
@@ -182,7 +184,7 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
   }
 
   async function publishDiscoveredCatalog(
-    db: Db,
+    db: Db | DbTransaction,
     connection: typeof toolConnections.$inferSelect,
     descriptors: McpToolDescriptor[],
     unavailableServices: string[],
@@ -199,7 +201,9 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
         .for("update");
       return write(tx);
     });
-    descriptors = [...new Map(descriptors.map(descriptor => [descriptor.name, descriptor])).values()];
+    const hostedGitHub = isHostedGitHubToolsetConnection(connection);
+    descriptors = [...new Map(descriptors.map(descriptor => [descriptor.name, descriptor])).values()]
+      .filter(descriptor => !hostedGitHub || descriptor.name !== GITHUB_ORGANIZATION_ADVISORY_ACTION);
     const existingRows = await db
       .select()
       .from(toolCatalogEntries)
@@ -207,7 +211,16 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
     const existingByName = new Map(
       existingRows.map((entry) => [entry.toolName, entry]),
     );
-    const hostedGitHub = isHostedGitHubToolsetConnection(connection);
+    const blockedGitHubEntries = hostedGitHub
+      ? existingRows.filter(entry => entry.toolName === GITHUB_ORGANIZATION_ADVISORY_ACTION)
+      : [];
+    const blockedGitHubEntryIds = new Set(blockedGitHubEntries.map(entry => entry.id));
+    const newlyBlockedGitHubEntryIds = blockedGitHubEntries.filter(entry => entry.status !== "disabled" || entry.quarantineReason !== null)
+      .map(entry => entry.id);
+    if (newlyBlockedGitHubEntryIds.length) await publish(tx => tx.update(toolCatalogEntries)
+      .set({ status: "disabled", quarantineReason: null, quarantinedAt: null, updatedAt: refreshedAt })
+      .where(and(eq(toolCatalogEntries.companyId, connection.companyId), eq(toolCatalogEntries.connectionId, connection.id),
+        inArray(toolCatalogEntries.id, newlyBlockedGitHubEntryIds))));
     const reviewGitHubDiscoveries = hostedGitHub
       && (refreshOptions.githubToolsets !== undefined || connection.config.githubToolsets !== undefined);
     const nativeProvider = Boolean(nativeProviderCatalogFor(connection) || restConnectorFor(connection));
@@ -231,7 +244,8 @@ export function createToolCatalogPublication(db: Db, { now, audit, getConnection
       // Preserve only consent-filtered actions, not failed-service catalogs or
       // tools a successful, sufficiently authorized discovery actually removed.
       const removedStatus = nativeProvider ? "removed" : "disabled";
-      const removedIds = existingRows.filter((entry) => !discoveredNames.has(entry.toolName) && entry.status !== removedStatus
+      const removedIds = existingRows.filter((entry) => !blockedGitHubEntryIds.has(entry.id)
+        && !discoveredNames.has(entry.toolName) && entry.status !== removedStatus
         && !(otherWorkspaceGrants.some((scopes) => isGoogleWorkspaceToolGranted(entry.toolName, scopes))
           && !isGoogleWorkspaceToolGranted(entry.toolName, selectedWorkspaceScopes)
           && !unavailableServices.includes(googleWorkspaceToolTarget(entry.toolName)?.service ?? ""))).map((entry) => entry.id);

@@ -127,6 +127,8 @@ test("expands an existing GitHub App and lets only Low Trust Plain Support read 
     expect.objectContaining({ toolName: readAdvisories, status: "quarantined" }),
     expect.objectContaining({ toolName: "list_global_security_advisories", status: "quarantined" }),
   ]));
+  expect(discovered.catalog.map(({ toolName }) => toolName)).not.toContain("list_org_repository_security_advisories");
+  await expect(page.getByRole("article", { name: "List organization repository security advisories", exact: true })).toHaveCount(0);
   const advisoryEntry = discovered.catalog.find(({ toolName }) => toolName === readAdvisories)!;
   const grantPath = `${connectionPath}/catalog/${advisoryEntry.id}/github-advisory-access`;
   expect(await json(await request.get(grantPath))).toEqual({ grant: null });
@@ -180,6 +182,7 @@ test("expands an existing GitHub App and lets only Low Trust Plain Support read 
   const scopedAction = supportActions.find(({ upstreamToolName }) => upstreamToolName === readAdvisories);
   expect(scopedAction).toBeDefined();
   expect(supportActions.map(({ upstreamToolName }) => upstreamToolName)).not.toContain("list_global_security_advisories");
+  expect(supportActions.map(({ upstreamToolName }) => upstreamToolName)).not.toContain("list_org_repository_security_advisories");
   const otherActions = await listActions(otherHeaders);
   expect(otherActions.map(({ upstreamToolName }) => upstreamToolName)).not.toContain(readAdvisories);
 

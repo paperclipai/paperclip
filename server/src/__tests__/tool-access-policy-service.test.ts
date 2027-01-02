@@ -35,7 +35,7 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
-import { GITHUB_REPOSITORY_ADVISORY_ACTION } from "@paperclipai/shared";
+import { GITHUB_ORGANIZATION_ADVISORY_ACTION, GITHUB_REPOSITORY_ADVISORY_ACTION } from "@paperclipai/shared";
 import { githubAdvisoryAccessService } from "../services/connectors/github/advisory-access.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { createToolGatewayService, ToolGatewayHttpError } from "../services/tool-gateway.js";
@@ -2065,6 +2065,43 @@ describeEmbeddedPostgres("tool access policy service", () => {
       })),
     );
   }
+
+  it("blocks previously enabled organization advisories only on the built-in hosted GitHub connection", async () => {
+    const company = await createCompany(db);
+    const agent = await createAgent(db, company.id);
+    const { application, connection, catalogEntry } = await createTool(db, company.id, {
+      riskLevel: "read", toolName: GITHUB_ORGANIZATION_ADVISORY_ACTION,
+    });
+    const [globalEntry] = await db.insert(toolCatalogEntries).values({
+      companyId: company.id, applicationId: application.id, connectionId: connection.id,
+      name: "list_global_security_advisories", toolName: "list_global_security_advisories", riskLevel: "read",
+      versionHash: "global-advisory-test",
+    }).returning();
+    await toolAccessService(db).finishGalleryAppConnection(company.id, connection.id, {
+      enabledCatalogEntryIds: [catalogEntry.id, globalEntry!.id], askFirstCatalogEntryIds: [], access: { agentIds: [agent.id] },
+    });
+    const policy = toolAccessPolicyService(db);
+    await policy.createPolicy(company.id, {
+      name: "Broad allow on the advisory connection", policyType: "allow", enabled: true,
+      priority: 1, selectors: { connectionId: connection.id },
+    });
+    const input = {
+      companyId: company.id,
+      actor: { actorType: "agent" as const, actorId: agent.id, agentId: agent.id },
+      request: { connectionId: connection.id, catalogEntryId: catalogEntry.id, toolName: catalogEntry.toolName, arguments: { org: "paperclipai" } },
+    };
+    expect(await policy.decide(input)).toMatchObject({ allowed: true });
+
+    await db.update(toolConnections).set({
+      config: { sourceTemplateKey: "github", url: "https://api.githubcopilot.com/mcp/" },
+    }).where(eq(toolConnections.id, connection.id));
+    expect(await policy.decide(input)).toMatchObject({ allowed: false, reasonCode: "deny_policy_block" });
+    expect(await policy.decide(input, { forListing: true })).toMatchObject({ allowed: false });
+    expect(await policy.decide({ ...input, actor: { actorType: "user", actorId: "board", agentId: agent.id } }, { forConnectionTest: true }))
+      .toMatchObject({ allowed: false, reasonCode: "deny_policy_block" });
+    expect(await policy.decide({ ...input, request: { ...input.request, catalogEntryId: globalEntry!.id, toolName: globalEntry!.toolName, arguments: {} } }))
+      .toMatchObject({ allowed: true });
+  });
 
   it("limits an expanded GitHub advisory action to its installed agent and repository", async () => {
     const company = await createCompany(db);

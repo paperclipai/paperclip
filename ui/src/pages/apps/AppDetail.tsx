@@ -198,11 +198,13 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
     refetchOnWindowFocus: false,
   });
   const configuredConnection = connectionQuery.data;
-  const hasGitHubToolsets = Boolean(
-    configuredConnection?.status === "active"
-    && configuredConnection.enabled
+  const isHostedGitHubConnection = Boolean(
+    configuredConnection
     && configuredConnection.connectionPurpose !== "ai"
     && isHostedGitHubToolsetConnection({ ...configuredConnection, config: configuredConnection.config ?? {} }),
+  );
+  const hasGitHubToolsets = Boolean(
+    isHostedGitHubConnection && configuredConnection?.status === "active" && configuredConnection.enabled,
   );
   const needsAgentAccess = activeTab === "permissions" || (activeTab === "review" && hasGitHubToolsets);
   const applicationsQuery = useQuery({
@@ -395,7 +397,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       canChange: active.filter(entry => !entry.isReadOnly),
     };
   }, [catalogQuery.data]);
-  const scopedAdvisoryEntry = hasGitHubToolsets
+  const scopedAdvisoryEntry = isHostedGitHubConnection
     ? catalog.find((entry) => entry.toolName === GITHUB_REPOSITORY_ADVISORY_ACTION
       && (entry.status === "active" || entry.status === "quarantined"))
     : undefined;
@@ -1063,7 +1065,7 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       }}
     />
   ) : undefined;
-  const scopedAdvisoryControls = scopedAdvisoryEntry && canConfigureConnection ? (
+  const scopedAdvisoryControls = scopedAdvisoryEntry && hasGitHubToolsets && canConfigureConnection ? (
     <GitHubAdvisoryActionControls
       entry={scopedAdvisoryEntry}
       connectionId={connectionId}
@@ -1071,6 +1073,8 @@ function StandardAppDetail({ renderActions, renderAgentSettings, renderConnectio
       agents={scopedAdvisoryAgents}
       disabled={pending || refreshTools.isPending}
     />
+  ) : scopedAdvisoryEntry && !hasGitHubToolsets ? (
+    <span className="text-xs text-muted-foreground">This connection must be active to change advisory access.</span>
   ) : null;
   const scopedAdvisoryReview = scopedAdvisoryEntry ? (
     <GitHubAdvisoryActionReview entry={scopedAdvisoryEntry} controls={scopedAdvisoryControls} />

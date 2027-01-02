@@ -6,7 +6,7 @@ import { restConnectorFor } from "../../connectors/rest-registry.js";
 import { desc, eq } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { toolCatalogEntries, toolConnections } from "@paperclipai/db";
-import type { ToolCatalogEntry } from "@paperclipai/shared";
+import { isHostedGitHubOrgAdvisoryAction, type ToolCatalogEntry } from "@paperclipai/shared";
 
 import { logger } from "../../../middleware/logger.js";
 import { isIdleTaskDrainActive, trackIdleWork } from "../../task-admission.js";
@@ -123,6 +123,7 @@ export function createToolCatalogReader(db: Db, options: { catalogCacheTtlMs?: n
       // Even failed discovery must not keep retired native tools visible.
       // Their database rows remain available to historical invocation records.
       return rows
+        .filter(row => !isHostedGitHubOrgAdvisoryAction(connection, row.toolName))
         .filter((row) => !nativeRest || (row.status !== "removed" && (
           nativeProvider ? nativeProvider.isToolName(row.toolName) : restConnector!.tools.some(tool => tool.name === row.toolName)
         )))

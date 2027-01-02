@@ -8,6 +8,7 @@ import { and, asc, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import type { Db } from "@paperclipai/db";
 import { agents, issues, projects, routines, teams, toolCatalogEntries, toolConnections, toolMcpGateways, toolProfileBindings, toolProfileEntries, toolProfiles } from "@paperclipai/db";
 import { readCachedCompanyToolApplications } from "../../tool-access-read-cache.js";
+import { isHostedGitHubOrgAdvisoryAction } from "@paperclipai/shared";
 import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfile, CreateToolProfileWithEntries, DeleteToolProfile, DuplicateToolProfile, ToolProfile, ToolProfileBinding, ToolProfileEntry, ToolProfileListItem, ToolProfileNewToolReviewItem, ToolProfileNewToolsReview, ToolProfileNewToolsReviewResult, ToolProfileSummary, ToolProfileWithDetails, ReviewToolProfileNewTools, UpdateToolProfileEntry, UpdateToolProfileWithEntries, UnbindToolProfileBinding } from "@paperclipai/shared";
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
@@ -145,20 +146,23 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .orderBy(asc(toolCatalogEntries.toolName)),
       readCachedCompanyToolApplications(db, profile.companyId),
       db
-        .select({ id: toolConnections.id, name: toolConnections.name })
+        .select({ id: toolConnections.id, name: toolConnections.name, transport: toolConnections.transport,
+          config: toolConnections.config, transportConfig: toolConnections.transportConfig })
         .from(toolConnections)
         .where(eq(toolConnections.companyId, profile.companyId)),
     ]);
+    const connectionsById = new Map(connections.map(connection => [connection.id, connection]));
     const tools = pendingNewToolsForProfile({
       profile,
       entries,
-      catalog,
+      catalog: catalog.filter(entry => {
+        const connection = connectionsById.get(entry.connectionId);
+        return !connection || !isHostedGitHubOrgAdvisoryAction(connection, entry.toolName);
+      }),
       applicationsById: new Map(
         applications.map((application) => [application.id, application]),
       ),
-      connectionsById: new Map(
-        connections.map((connection) => [connection.id, connection]),
-      ),
+      connectionsById,
     });
     return {
       profileId: profile.id,

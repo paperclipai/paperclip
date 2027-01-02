@@ -111,9 +111,9 @@ import { defaultConnectionAgentInstructions, paperclipPeerAgentInstructions, pap
 import { isBrowserUseConnection } from "./browser-use-client.js";
 
 import { COGNEE_STDIO_TEMPLATE } from "./cognee-connection.js";
-import { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByProvider, isRemoteMcpConnectorMethod, type AwsConnectionSetup } from "@paperclipai/shared";
+import { isCatalogEntryBlocked, isCatalogEntryOffered, isCatalogEntryRemovedByProvider, isHostedGitHubOrgAdvisoryAction, isRemoteMcpConnectorMethod, type AwsConnectionSetup } from "@paperclipai/shared";
 import { isBuiltInGitHubAdvisoryAction } from "./connectors/github/advisory-access.js";
-import { gitHubToolsetHeader, gitHubToolsetSelectionSchema, isHostedGitHubToolsetConnection, readGitHubToolsetSelection } from "@paperclipai/shared";
+import { GITHUB_BASIC_TOOLSET_SELECTION, gitHubToolsetHeader, gitHubToolsetSelectionSchema, isHostedGitHubToolsetConnection } from "@paperclipai/shared";
 
 import { githubBotRequest } from "./chat-github-client.js";
 import { syncConnectionCredentialBindings } from "./connection-credential-bindings.js";
@@ -3937,7 +3937,7 @@ export function toolAccessService(
       connection.id,
       input.askFirstCatalogEntryIds,
     );
-    if (enabledRows.some(isCatalogEntryBlocked)) {
+    if (enabledRows.some(entry => isCatalogEntryBlocked(entry) || isHostedGitHubOrgAdvisoryAction(connection, entry.toolName))) {
       throw badRequest("Disabled actions cannot be enabled");
     }
     if (enabledRows.some((entry) => isBuiltInGitHubAdvisoryAction(connection, entry.toolName))) {
@@ -3949,6 +3949,9 @@ export function toolAccessService(
         connection.id,
         reviewedIds,
       );
+      if (reviewedRows.some(entry => isHostedGitHubOrgAdvisoryAction(connection, entry.toolName))) {
+        throw badRequest("Disabled actions cannot be reviewed");
+      }
       const quarantinedRows = (await db
         .select({ id: toolCatalogEntries.id, toolName: toolCatalogEntries.toolName })
         .from(toolCatalogEntries)
@@ -3958,7 +3961,8 @@ export function toolAccessService(
             eq(toolCatalogEntries.connectionId, connection.id),
             eq(toolCatalogEntries.status, "quarantined"),
           ),
-        )).filter((entry) => !isBuiltInGitHubAdvisoryAction(connection, entry.toolName));
+        )).filter((entry) => !isBuiltInGitHubAdvisoryAction(connection, entry.toolName)
+          && !isHostedGitHubOrgAdvisoryAction(connection, entry.toolName));
       const reviewedIdSet = new Set(reviewedRows.filter((entry) => !isCatalogEntryRemovedByProvider(entry)).map((entry) => entry.id));
       if (
         quarantinedRows.length !== reviewedIdSet.size ||
@@ -5746,6 +5750,9 @@ export function toolAccessService(
       let applicationNamespace = input.applicationName ?? input.name;
       const transport = input.transport;
       if (!transport) throw badRequest("Tool connection transport is required");
+      if (input.config?.githubToolsets !== undefined || input.transportConfig?.githubToolsets !== undefined) {
+        throw badRequest("Use the GitHub toolsets setting to change which actions are discovered");
+      }
       // This path writes only tool connections. Channel setup has its own
       // services. Reject other purposes here, before any row is written, so the
       // database purpose/transport check never turns them into a 500.
@@ -5895,17 +5902,6 @@ export function toolAccessService(
       managementContext?: ConnectionManagementContext,
     ): Promise<ToolConnection> => {
       const existing = await getConnectionRow(connectionId);
-      const hostedGitHub = isHostedGitHubToolsetConnection(existing);
-      if (hostedGitHub) {
-        const savedToolsets = gitHubToolsetHeader(readGitHubToolsetSelection(existing.config.githubToolsets));
-        for (const supplied of [input.config?.githubToolsets, input.transportConfig?.githubToolsets]) {
-          if (supplied === undefined) continue;
-          const parsed = gitHubToolsetSelectionSchema.safeParse(supplied);
-          if (!parsed.success || gitHubToolsetHeader(parsed.data) !== savedToolsets) {
-            throw badRequest("Use the GitHub toolsets setting to change which actions are discovered");
-          }
-        }
-      }
       if (managementContext?.actor.type === "agent" && existing.connectionPurpose === "channel"
         && (input.credentialRefs !== undefined || input.credentialSecretRefs !== undefined)) {
         throw forbidden("Use chat endpoint setup to change channel credentials; verification keys require human entry", {
@@ -5913,7 +5909,7 @@ export function toolAccessService(
         });
       }
       if (existing.connectionPurpose === "ai" && (input.config || input.transportConfig || input.credentialRefs || input.credentialSecretRefs || (input.credentialPolicy && input.credentialPolicy !== existing.credentialPolicy))) throw badRequest("Use AI account reconnect to change credentials. Provider, sign-in method, and ownership cannot be changed.");
-      const config = normalizeGoogleSheetsConnectionConfig(
+      const { githubToolsets: _configToolsets, ...config } = normalizeGoogleSheetsConnectionConfig(
         input.config ?? input.transportConfig ?? existing.config,
       );
       if (input.config?.methodConfig !== undefined && typeof config.sourceTemplateKey === "string") {
@@ -5946,7 +5942,14 @@ export function toolAccessService(
         stage: "company_only",
       });
       await managementContext?.reauthorize();
-      const transportConfig = isGoogleSheetsConnectionConfig(config) ? config : (input.transportConfig ?? config);
+      const existingGitHubTransportConfig = input.config === undefined && isHostedGitHubToolsetConnection(existing)
+        ? existing.transportConfig
+        : config;
+      const { githubToolsets: _transportToolsets, ...transportConfig } = isGoogleSheetsConnectionConfig(config)
+        ? config
+        : (input.transportConfig ?? existingGitHubTransportConfig);
+      const hostedAfterUpdate = isHostedGitHubToolsetConnection({ transport: existing.transport, config, transportConfig });
+      const suppliedToolsets = [input.config?.githubToolsets, input.transportConfig?.githubToolsets].filter((value) => value !== undefined);
       const write = async (database: Db) => {
         const nextDestinations = await destinationsAfterSettingsChange(database, connectionId, { config, transportConfig }, {
           supplied: [...(input.credentialRefs ?? []), ...(input.credentialSecretRefs ?? [])],
@@ -5959,6 +5962,23 @@ export function toolAccessService(
           allowExistingToolConnectionReuse: true,
           db: database,
         });
+        const [current] = hostedAfterUpdate ? await database.select({
+          transport: toolConnections.transport,
+          config: toolConnections.config,
+          transportConfig: toolConnections.transportConfig,
+        }).from(toolConnections).where(and(eq(toolConnections.id, connectionId), eq(toolConnections.companyId, existing.companyId))) : [];
+        const remainsHostedGitHub = current && isHostedGitHubToolsetConnection(current);
+        const savedToolsets = remainsHostedGitHub ? gitHubToolsetSelectionSchema.safeParse(current.config.githubToolsets) : null;
+        if (suppliedToolsets.length > 0) {
+          const savedHeader = gitHubToolsetHeader(savedToolsets?.success ? savedToolsets.data : GITHUB_BASIC_TOOLSET_SELECTION);
+          if (suppliedToolsets.some((value) => {
+            const parsed = gitHubToolsetSelectionSchema.safeParse(value);
+            return !remainsHostedGitHub || !parsed.success || gitHubToolsetHeader(parsed.data) !== savedHeader;
+          })) {
+            throw badRequest("Use the GitHub toolsets setting to change which actions are discovered");
+          }
+        }
+        const githubToolsets = savedToolsets?.success ? { githubToolsets: savedToolsets.data } : {};
         return database
           .update(toolConnections)
           .set({
@@ -5967,12 +5987,8 @@ export function toolAccessService(
             status: input.status ?? existing.status,
             enabled: input.enabled ?? existing.enabled,
             ...(input.agentInstructions !== undefined ? { agentInstructions: input.agentInstructions } : {}),
-            config: hostedGitHub
-              ? sql`(${JSON.stringify(config)}::jsonb - 'githubToolsets') || jsonb_strip_nulls(jsonb_build_object('githubToolsets', ${toolConnections.config}->'githubToolsets'))`
-              : config,
-            transportConfig: hostedGitHub
-              ? sql`(${JSON.stringify(transportConfig)}::jsonb - 'githubToolsets') || jsonb_strip_nulls(jsonb_build_object('githubToolsets', ${toolConnections.transportConfig}->'githubToolsets'))`
-              : transportConfig,
+            config: { ...config, ...githubToolsets },
+            transportConfig: { ...transportConfig, ...githubToolsets },
             credentialRefs: input.credentialRefs ?? existing.credentialRefs,
             credentialSecretRefs:
               input.credentialSecretRefs ?? existing.credentialSecretRefs,

@@ -40,6 +40,9 @@ async function fixtureMcpResponse(init, headers) {
           readTool("list_issues", "List issues", repositoryInput),
           ...(expanded ? [
             readTool(repoAdvisoryTool, "List repository security advisories", repositoryInput),
+            readTool("list_org_repository_security_advisories", "List organization repository security advisories", {
+              type: "object", properties: { org: { type: "string" } }, required: ["org"],
+            }),
             readTool("list_global_security_advisories", "List global security advisories"),
           ] : []),
         ],
