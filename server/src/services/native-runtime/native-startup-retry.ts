@@ -35,8 +35,10 @@ function limitEvidence(failure: ProviderFailure | null, observedAt: Date, source
  * from one that was revoked or removed, does not hold work.
  */
 export type ProviderLimitCredential =
-  /** No managed AI connection: the harness signs in with the host's own account. */
-  | { kind: "host" }
+  /** No managed AI connection: the harness signs in with the host's own account.
+   *  Each harness has its own host sign-in, so when `harness` is named, limit
+   *  evidence recorded on another harness does not hold this one. */
+  | { kind: "host"; harness?: string }
   /** The managed connection grants the next run may use. */
   | { kind: "grants"; grantIds: readonly string[] }
   /** A managed connection whose account is chosen only when the run starts. */
@@ -91,6 +93,26 @@ function recordedGrantId(contextSnapshot: unknown): string | null {
   const connection = snapshot.aiConnection && typeof snapshot.aiConnection === "object"
     ? snapshot.aiConnection as Record<string, unknown> : {};
   return typeof connection.grantId === "string" && UUID_PATTERN.test(connection.grantId) ? connection.grantId : null;
+}
+
+
+/** The harness a saved run executed, when its records name one. */
+function evidenceHarness(providerFailure: unknown, executedProvider: unknown): string | null {
+  const executed = executedProvider && typeof executedProvider === "object"
+    ? executedProvider as Record<string, unknown> : {};
+  if (executed.kind === "codex") return "codex_local";
+  if (executed.kind === "opencode") return "opencode_local";
+  if (executed.kind === "grok_bot") return "grok_local";
+  if (executed.kind === "acpx") {
+    return ({ codex: "codex_local", claude: "claude_local", grok: "grok_local", cursor: "cursor_local",
+      pi: "pi_local", kimi: "kimi_local", antigravity: "antigravity_runtime", copilot: "copilot_runtime" }
+      as Record<string, string>)[String(executed.agent)] ?? null;
+  }
+  const failure = readProviderFailure(providerFailure);
+  return ({ openai: "codex_local", codex: "codex_local", anthropic: "claude_local", claude: "claude_local",
+    opencode: "opencode_local", grok: "grok_local", xai: "grok_local", cursor: "cursor_local",
+    kimi: "kimi_local", moonshot: "kimi_local", pi: "pi_local", antigravity: "antigravity_runtime" }
+    as Record<string, string>)[failure?.provider ?? ""] ?? null;
 }
 
 /**
@@ -173,6 +195,7 @@ export async function agentProviderLimitCooldown(db: Db, input: {
       errorCode: heartbeatRuns.errorCode,
       observedAt: sql<Date>`coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.updatedAt})`.mapWith(heartbeatRuns.updatedAt),
       providerFailure: sql<unknown>`${heartbeatRuns.resultJson} -> 'providerFailure'`,
+      executedProvider: sql<unknown>`${heartbeatRuns.runnerProfileJson} -> 'nativeExecutionInput' -> 'provider'`,
       retryNotBefore: sql<string | null>`${heartbeatRuns.resultJson} ->> 'retryNotBefore'`,
       contextSnapshot: sql<unknown>`jsonb_build_object('aiConnection', ${heartbeatRuns.contextSnapshot} -> 'aiConnection')`,
     })
@@ -216,6 +239,13 @@ export async function agentProviderLimitCooldown(db: Db, input: {
     const grantId = recordedGrantId(row.contextSnapshot);
     // Another credential's outcome says nothing about this one.
     if (!evidenceApplies(grantId, input.credential, activeGrantIds)) continue;
+    // On the host sign-in each harness has its own account: a limit (or a
+    // success) recorded on another harness says nothing about this one.
+    // Evidence that names no harness keeps applying, as before.
+    if (input.credential.kind === "host" && input.credential.harness) {
+      const harness = evidenceHarness(row.providerFailure, row.executedProvider);
+      if (harness && harness !== input.credential.harness) continue;
+    }
     // The provider accepted work after this point, so its allowance was restored.
     if (row.status === "succeeded") break;
     // Enabling paid credits on the connection supersedes earlier quota-exhaustion evidence.

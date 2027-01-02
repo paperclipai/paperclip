@@ -4,6 +4,7 @@ import { agents, companies, connectionGrants, createDb, heartbeatRuns, toolAppli
 import { eq } from "drizzle-orm";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import { agentProviderLimitCooldown, planNativeStartupRetry } from "./native-startup-retry.js";
+import { agentService } from "../agents.js";
 
 const HOUR_MS = 60 * 60_000;
 /** These agents sign in with the host's own account. */
@@ -194,5 +195,72 @@ describe("native provider limit cooldown", () => {
       category: "quota_exhausted",
       grantId,
     });
+  });
+
+  async function heldRetry(adapterType: string, adapterConfig: Record<string, unknown> = {}) {
+    const [agent] = await db.insert(agents).values({
+      companyId, name: "Held agent", adapterType, adapterConfig, runtimeConfig: {},
+    }).returning();
+    const [held] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, status: "cancelled", errorCode: "provider_limit_wait",
+      resultJson: { providerLimitWait: {} },
+    }).returning();
+    const resetAt = new Date(Date.now() + HOUR_MS);
+    const [retry] = await db.insert(heartbeatRuns).values({
+      companyId, agentId: agent.id, status: "scheduled_retry", retryOfRunId: held.id,
+      scheduledRetryAt: resetAt, scheduledRetryReason: "provider_limit_wait", contextSnapshot: {},
+    }).returning();
+    return { agent, retry, resetAt };
+  }
+
+  it("rechecks a parked run when the agent changes harness on the host sign-in", async () => {
+    const { agent, retry, resetAt } = await heldRetry("codex_local");
+    await agentService(db).update(agent.id, { adapterType: "claude_local" });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(after.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime());
+    expect(after.scheduledRetryAt!.getTime()).toBeLessThanOrEqual(Date.now());
+  });
+
+  it("rechecks when a runner agent changes provider harness", async () => {
+    const { agent, retry, resetAt } = await heldRetry("paperclip_runner", { provider: "codex", model: "gpt-5.6-sol" });
+    await agentService(db).update(agent.id, { adapterConfig: { provider: "claude", model: "claude-sonnet-4-5" } });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(after.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime());
+  });
+
+  it("rechecks when a runner agent switches between acpx harnesses", async () => {
+    const { agent, retry, resetAt } = await heldRetry("paperclip_runner", { provider: "acpx", acpxAgent: "cursor" });
+    await agentService(db).update(agent.id, { adapterConfig: { provider: "acpx", acpxAgent: "kimi" } });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(after.scheduledRetryAt!.getTime()).toBeLessThan(resetAt.getTime());
+  });
+
+  it("keeps the wait when only the model changes on the same harness", async () => {
+    const { agent, retry, resetAt } = await heldRetry("paperclip_runner", { provider: "codex", model: "gpt-5.6-sol" });
+    await agentService(db).update(agent.id, { adapterConfig: { provider: "codex", model: "gpt-5.6-luna" } });
+    const [after] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, retry.id));
+    expect(after.scheduledRetryAt!.getTime()).toBe(resetAt.getTime());
+  });
+
+  it("does not hold a changed harness for the previous harness's host limit at dispatch", async () => {
+    const agentId = randomUUID();
+    await db.insert(agents).values({ id: agentId, companyId, name: "Switched agent",
+      adapterType: "claude_local", adapterConfig: {}, runtimeConfig: {} });
+    const resetAt = new Date(Date.now() + HOUR_MS);
+    await db.insert(heartbeatRuns).values({
+      companyId, agentId, status: "failed", startedAt: new Date(Date.now() - 60_000), finishedAt: new Date(),
+      errorCode: "native_provider_usage_limit",
+      resultJson: { retryNotBefore: resetAt.toISOString(), providerFailure: {
+        schema: "paperclip.provider-failure.v1", provider: "openai", phase: "turn",
+        category: "quota_exhausted", message: "Usage limit reached.", retryability: "requires_action",
+        retryAt: resetAt.toISOString(),
+      } },
+    });
+    const now = new Date();
+    // The Codex host account is out of allowance; the Claude host account is not.
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, now,
+      credential: { kind: "host", harness: "claude_local" } })).toBeNull();
+    expect(await agentProviderLimitCooldown(db, { companyId, agentId, now,
+      credential: { kind: "host", harness: "codex_local" } })).toMatchObject({ resetAt });
   });
 });

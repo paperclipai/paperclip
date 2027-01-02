@@ -4,7 +4,7 @@ import type { Db } from "@paperclipai/db";
 import { agents, heartbeatRuns } from "@paperclipai/db";
 import { logger } from "../../middleware/logger.js";
 import { AI_CONNECTION_POOL_WAIT_RETRY_REASON, PROVIDER_LIMIT_WAIT_RETRY_REASON } from "../../modules/run-dispatch/index.js";
-import { aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
+import { agentRuntimeSettingsHarness, aiRuntimeConnectionBindingSchema } from "@paperclipai/shared";
 import {
   agentHasProviderLimitEvidence, agentProviderLimitCooldown, runProviderLimitCredential, runProviderQuotaScope, type ProviderLimitCredential,
 } from "../native-runtime/native-startup-retry.js";
@@ -183,11 +183,12 @@ async function agentProviderLimitCredential(
   db: Db, agent: Agent, responsibleUserId: string | null, ssh: SshAuthentication,
 ): Promise<ProviderLimitCredential> {
   const saved = parseObject(agent.runtimeConfig).aiConnection;
-  if (saved === undefined || saved === null) return { kind: "host" };
+  const host = { kind: "host", harness: agentRuntimeSettingsHarness(agent.adapterType, parseObject(agent.adapterConfig)) } as const;
+  if (saved === undefined || saved === null) return host;
   // Run admission ignores the saved account when the harness uses the host's
   // own sign-in: an SSH host that keeps its login, or a preconfigured home.
   if (ssh === "host" || (ssh !== "managed" && agent.adapterType === "paperclip_runner"
-    && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return { kind: "host" };
+    && parseObject(agent.adapterConfig).homeMode === "preconfigured")) return host;
   const parsed = aiRuntimeConnectionBindingSchema.safeParse(saved);
   if (!parsed.success || parsed.data.mode === "router") return { kind: "unresolved" };
   const binding = parsed.data;
@@ -209,6 +210,8 @@ async function agentProviderLimitCredential(
 export type ProviderLimitWaitRelease =
   /** The agent's AI connection changed, so its next run may use another account. */
   | "ai_connection_changed"
+  /** The agent changed harness, so its next run signs in to another account. */
+  | "harness_changed"
   /** An account was revoked or removed, so limits reported on it no longer apply. */
   | "ai_connection_revoked"
   /** Someone replied on the task; the reply rechecks the wait now. */
