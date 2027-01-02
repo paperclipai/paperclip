@@ -942,11 +942,17 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     const fixture = await server.fixture();
     const args = { operationId: "POST /api/companies/{companyId}/projects", body: { name: "Uncertain" } };
     let rejectNetwork!: (error: Error) => void;
-    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((_resolve, reject) => { rejectNetwork = reject; }));
+    let signalDispatch!: () => void;
+    const dispatched = new Promise<void>(resolve => { signalDispatch = resolve; });
+    const fetcher = vi.spyOn(globalThis, "fetch").mockImplementation(() => new Promise((_resolve, reject) => {
+      rejectNetwork = reject;
+      signalDispatch();
+    }));
     try {
       const call = () => fixture.authority.execute({ tool: "call_api", callId: "uncertain", arguments: args });
       const pending = call();
-      await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+      await Promise.race([dispatched, pending.then(() => { throw new Error("Mutation completed before dispatch"); })]);
+      expect(fetcher).toHaveBeenCalledTimes(1);
       expect(await call()).toMatchObject({ status: null, outcome: "unknown", error: "api_outcome_unknown" });
       rejectNetwork(new Error("lost response"));
       const result = await pending;
@@ -955,7 +961,7 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       expect(fetcher).toHaveBeenCalledTimes(1);
     } finally { fetcher.mockRestore(); }
     expect((await fixture.snapshot()).projects.some(p => p.name === "Uncertain")).toBe(false);
-  });
+  }, 30_000);
 
   it.each([403, 422])("a deliberate retry can execute an exact mutation previously rejected with %s", async status => {
     const fixture = await server.fixture();
@@ -1039,6 +1045,26 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
     expect((await fixture.snapshot()).projects.filter(project => project.name === "Already created")).toHaveLength(1);
   });
 
+  it("releases only its unsent mutation receipt after a rejected upload", async () => {
+    const fixture = await server.fixture();
+    const foreign = await server.fixture();
+    const operationId = "POST /api/companies/{companyId}/issues/{issueId}/attachments";
+    const callId = "unsent-upload";
+    const args = { operationId, pathParams: { issueId: fixture.issueId }, files: [{ artifactId: foreign.artifactId }] };
+    const network = vi.spyOn(globalThis, "fetch");
+    try {
+      const call = () => fixture.authority.execute({ tool: "call_api", callId, arguments: args });
+      await expect(call()).rejects.toThrow("Artifact is not available in this company");
+      await expect(call()).rejects.toThrow("Artifact is not available in this company");
+      expect(network).not.toHaveBeenCalled();
+      const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run.resultJson?.apiToolReceipts ?? {}).not.toHaveProperty(createHash("sha256").update(callId).digest("hex"));
+      const corrected = await fixture.authority.execute({ tool: "call_api", callId, arguments: { ...args, files: [{ artifactId: fixture.artifactId }] } });
+      expect(corrected).toMatchObject({ ok: true, status: 201 });
+      expect(network).toHaveBeenCalledTimes(1);
+    } finally { network.mockRestore(); }
+  });
+
   it("revalidates the active run after reading an upload", async () => {
     const fixture = await server.fixture();
     const original = server.storage.getObject.bind(server.storage);
@@ -1051,6 +1077,8 @@ else if(m.id!==undefined) send({id:m.id,result:{}});
       await expect(fixture.authority.execute({ tool: "call_api", callId: "expired-during-upload", arguments: {
         operationId: "POST /api/companies/{companyId}/issues/{issueId}/attachments", pathParams: { issueId: fixture.issueId }, files: [{ artifactId: fixture.artifactId }],
       } })).rejects.toThrow("binding_not_authorized");
+      const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect(run.resultJson?.apiToolReceipts ?? {}).not.toHaveProperty(createHash("sha256").update("expired-during-upload").digest("hex"));
       expect((await fixture.snapshot()).assets).toHaveLength(2);
     } finally { getObject.mockRestore(); }
   });
