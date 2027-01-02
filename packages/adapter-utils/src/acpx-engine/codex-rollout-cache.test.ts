@@ -21,17 +21,19 @@ it.skipIf(process.platform === "win32")("keeps a rollout in memory for its owner
     await writeFile(path.join(original, "sessions", filename), "synthetic history", { mode: 0o600 });
     await cache.capture(original, owner, id);
     await rm(original, { recursive: true });
-    await expect(cache.restore(foreign, otherOwner, id)).resolves.toBe(false);
-    await expect(cache.restore(foreign, owner, "different-session")).resolves.toBe(false);
+    await expect(cache.takeAndRestore(foreign, otherOwner, id)).resolves.toBe(false);
+    await expect(cache.takeAndRestore(foreign, owner, "different-session")).resolves.toBe(false);
     await mkdir(next);
-    await expect(cache.restore(next, owner, id)).resolves.toBe(true);
+    await expect(cache.takeAndRestore(next, owner, id)).resolves.toBe(true);
     const restored = path.join(next, "sessions", filename);
     expect(await readFile(restored, "utf8")).toBe("synthetic history");
     expect((await lstat(restored)).isSymbolicLink()).toBe(false);
     expect((await lstat(restored)).mode & 0o777).toBe(0o600);
+    await expect(cache.takeAndRestore(expired, owner, id)).resolves.toBe(false);
+    await expect(cache.capture(next, owner, id)).resolves.toBe(true);
     await rm(next, { recursive: true });
     await vi.advanceTimersByTimeAsync(30 * 60 * 1000);
-    await expect(cache.restore(expired, owner, id)).resolves.toBe(false);
+    await expect(cache.takeAndRestore(expired, owner, id)).resolves.toBe(false);
   } finally {
     vi.useRealTimers();
     await rm(root, { force: true, recursive: true });
@@ -52,13 +54,16 @@ it.skipIf(process.platform === "win32")("does not capture a linked file or resto
     await mkdir(target);
     await writeFile(external, "keep outside the cache");
     await symlink(external, linked);
-    await cache.capture(source, "owner", id);
-    await expect(cache.restore(target, "owner", id)).resolves.toBe(false);
+    await expect(cache.capture(source, "owner", id)).resolves.toBe(false);
+    await expect(cache.takeAndRestore(target, "owner", id)).resolves.toBe(false);
     await rm(linked);
     await writeFile(linked, "synthetic history");
     await cache.capture(source, "owner", id);
     await symlink(root, path.join(target, "sessions"), "dir");
-    await expect(cache.restore(target, "owner", id)).resolves.toBe(false);
+    await expect(cache.takeAndRestore(target, "owner", id)).resolves.toBe(false);
+    const fresh = path.join(root, "fresh");
+    await mkdir(fresh);
+    await expect(cache.takeAndRestore(fresh, "owner", id)).resolves.toBe(false);
     await expect(lstat(path.join(root, filename))).rejects.toMatchObject({ code: "ENOENT" });
   } finally {
     await rm(root, { force: true, recursive: true });

@@ -4736,7 +4736,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         const priorSessionId = identityMatches ? asString(previousParams.acpSessionId, "") || undefined : undefined;
         const managedRollout = prepared.managedCodexRollout;
         const restored = !managedRollout || Boolean(priorSessionId && await managedCodexRollouts
-          .restore(managedRollout.home, managedRollout.scope, priorSessionId).catch(() => false));
+          .takeAndRestore(managedRollout.home, managedRollout.scope, priorSessionId).catch(() => false));
         managedCodexRolloutMissing = Boolean(priorSessionId && !restored);
         const canResume = identityMatches && restored;
         const resumeSessionId = canResume ? priorSessionId : undefined;
@@ -6220,10 +6220,6 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             throw new Error("run coordinator reproduced a result before the run recorded one");
           }
           clearTimeout(stopTimer);
-          const rollout = prepared.managedCodexRollout;
-          if (rollout && capturedResult.exitCode === 0 && capturedResult.sessionId && runtimeStopConfirmed) {
-            await managedCodexRollouts.capture(rollout.home, rollout.scope, capturedResult.sessionId).catch(() => {});
-          }
           let providerExited = false;
           const providerPid = processIdentitySink?.latest?.pid;
           if (ctx.signal?.aborted && providerPid && !prepared.processSessionBridge) {
@@ -6233,12 +6229,28 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               await new Promise((resolve) => setTimeout(resolve, 25));
             }
           }
+          const stopAcknowledged = ctx.signal?.aborted === true && providerExited && (runtimeStopConfirmed || forcedStop);
+          const restoreFailed = "workspaceRestoreFailure" in workspaceRestoreFailureField;
+          let interruptedSessionPreserved = stopAcknowledged && safeInterruptedSession && !forcedStop && !restoreFailed;
+          const rollout = prepared.managedCodexRollout;
+          const rolloutSessionId = asString(capturedResult.sessionParams?.acpSessionId, "");
+          if (rollout && rolloutSessionId) {
+            const preserve = !forcedStop && !capturedResult.clearSession && (runtimeStopConfirmed || providerExited)
+              && !restoreFailed && (interruptedSessionPreserved || (capturedResult.exitCode === 0 && !ctx.signal?.aborted));
+            const saved = preserve && await managedCodexRollouts
+              .capture(rollout.home, rollout.scope, rolloutSessionId).catch(() => false);
+            if (!saved) {
+              managedCodexRollouts.invalidate(rollout.scope, rolloutSessionId);
+              interruptedSessionPreserved = false;
+              capturedResult = { ...capturedResult, clearSession: true };
+            }
+          }
           // A forced process exit can reject ACP close after the OS has already
           // confirmed termination. Acknowledge Stop, but never grant replay.
-          if (ctx.signal?.aborted && providerExited && (runtimeStopConfirmed || forcedStop)) {
+          if (stopAcknowledged) {
             capturedResult = {
               ...capturedResult,
-              ...(safeInterruptedSession && !forcedStop && !("workspaceRestoreFailure" in workspaceRestoreFailureField)
+              ...(interruptedSessionPreserved
                 ? { executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
                     sessionParams: { ...capturedResult.sessionParams, interruptedCheckpoint: true } }
                 : {}),

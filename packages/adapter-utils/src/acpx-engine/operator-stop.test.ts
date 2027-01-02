@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { afterEach, expect, it } from 'vitest';
 import type { AdapterExecutionContext } from '../types.js';
 import { createAcpxEngineExecutor } from './execute.js';
+import { managedAiHomeEnvironment } from '../managed-ai-runtime-env.js';
 import { sessionCodec } from './session-codec.js';
 const fixture = fileURLToPath(new URL('../../../../scripts/mcp-fixtures/servers/acp-stop-agent.mjs', import.meta.url));
 const roots: string[] = [];
@@ -69,6 +70,69 @@ it('does not dispatch a provider when Stop precedes startup', async () => {
   expect(await execute(ctx)).toMatchObject({ errorCode: 'cancelled', executionRecovery: { kind: 'bootstrap', providerWorkStarted: false } });
   await expect(fs.access(path.join(root, 'prompts'))).rejects.toThrow();
 });
+
+it.skipIf(process.platform === 'win32').each([
+  ['preserved Stop', 'read', false, true],
+  ['unsafe Stop', 'write', false, false],
+  ['missing latest rollout', 'read', true, false],
+] as const)('settles the managed Codex rollout after %s', async (_name, tool, dropRollout, preserved) => {
+  const { root, ctx, abort, started, execute } = await setup(tool);
+  const run = async (runId: string, sessionParams?: Record<string, unknown> | null, signal?: AbortSignal) => {
+    const home = await fs.mkdtemp(path.join(root, 'credential-'));
+    try {
+      return await execute({
+        ...ctx, runId, signal, runtime: { sessionParams },
+        config: {
+          ...ctx.config, agent: 'codex',
+          managedAiConnection: { identity: 'fixture-connection', sessionIdentity: 'fixture-connection' },
+          env: {
+            ...(ctx.config.env as object), ...managedAiHomeEnvironment(home),
+            PAPERCLIP_STOP_FIXTURE_CODEX_ROLLOUT: '1',
+            ...(dropRollout ? { PAPERCLIP_STOP_FIXTURE_DROP_ROLLOUT: '1' } : {}),
+          },
+        },
+      });
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  };
+
+  const seed = await run('codex-rollout-seed');
+  expect(seed.exitCode).toBe(0);
+  expect(seed.clearSession).not.toBe(true);
+  const running = run('codex-rollout-stop', seed.sessionParams, abort.signal);
+  await started;
+  abort.abort(new Error('Operator Stop'));
+  const stopped = await running;
+  expect(stopped.resultJson?.executionCancellation).toMatchObject({ state: 'acknowledged', forced: false });
+  expect(stopped.sessionId).toBe(seed.sessionId);
+  if (preserved) {
+    expect(stopped.executionRecovery).toMatchObject({ kind: 'interrupted', sessionPreserved: true });
+    expect(stopped.sessionParams?.interruptedCheckpoint).toBe(true);
+  } else {
+    expect(stopped.executionRecovery).toBeUndefined();
+    expect(stopped.clearSession).toBe(true);
+    expect(stopped.sessionParams?.interruptedCheckpoint).toBeUndefined();
+  }
+
+  const followUp = await run('codex-rollout-follow-up', preserved ? stopped.sessionParams : seed.sessionParams);
+  expect(followUp.exitCode).toBe(0);
+  const loads = (await fs.readFile(path.join(root, 'loaded-rollouts'), 'utf8'))
+    .trim().split('\n').map(line => JSON.parse(line));
+  expect(loads.filter(load => load.runId === 'codex-rollout-stop')).toEqual([
+    { runId: 'codex-rollout-stop', content: 'seed history\n' },
+  ]);
+  if (preserved) {
+    expect(followUp.sessionId).toBe(seed.sessionId);
+    expect(loads.filter(load => load.runId === 'codex-rollout-follow-up')).toEqual([
+      { runId: 'codex-rollout-follow-up', content: 'seed history\ninterrupted history\n' },
+    ]);
+  } else {
+    expect(followUp.sessionId).not.toBe(seed.sessionId);
+    expect(loads.some(load => load.runId === 'codex-rollout-follow-up')).toBe(false);
+    expect(followUp.resultJson?.sessionReset).toMatchObject({ code: 'acpx_managed_codex_history_unavailable' });
+  }
+}, 15000);
 
 it.each(['missing session', 'changed configuration'])('starts a new turn when the interrupted session cannot resume: %s', async (change) => {
   const { root, ctx, abort, started, execute } = await setup();

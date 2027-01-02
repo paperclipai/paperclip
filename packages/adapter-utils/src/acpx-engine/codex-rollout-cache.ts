@@ -45,19 +45,22 @@ export function createManagedCodexRolloutCache() {
     size -= entry.bytes.length;
   };
   return {
-    async capture(home: string, scope: string, id: string) {
-      if (!/^[\da-z-]{1,80}$/i.test(id)) return;
+    invalidate(scope: string, id: string) {
+      remove(`${scope}:${id}`);
+    },
+    async capture(home: string, scope: string, id: string): Promise<boolean> {
+      if (!/^[\da-z-]{1,80}$/i.test(id)) return false;
       const key = `${scope}:${id}`;
       remove(key);
       const file = await findRollout(home, id);
-      if (!file) return;
+      if (!file) return false;
       const handle = await open(path.join(home, ...file.directories, file.name), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
       try {
         const stat = await handle.stat();
-        if (!stat.isFile() || stat.nlink !== 1 || stat.size === 0 || stat.size > maxRolloutBytes) return;
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size === 0 || stat.size > maxRolloutBytes) return false;
         const bytes = Buffer.alloc(stat.size);
         const { bytesRead } = await handle.read(bytes);
-        if (bytesRead !== stat.size || (await handle.stat()).size !== stat.size) return;
+        if (bytesRead !== stat.size || (await handle.stat()).size !== stat.size) return false;
         remove(key);
         while (entries.size >= maxCachedSessions || size + bytes.length > maxCachedBytes) {
           const oldest = entries.keys().next().value;
@@ -68,13 +71,16 @@ export function createManagedCodexRolloutCache() {
         timer.unref();
         entries.set(key, { ...file, bytes, timer });
         size += bytes.length;
+        return true;
       } finally {
         await handle.close();
       }
     },
-    async restore(home: string, scope: string, id: string): Promise<boolean> {
-      const entry = entries.get(`${scope}:${id}`);
+    async takeAndRestore(home: string, scope: string, id: string): Promise<boolean> {
+      const key = `${scope}:${id}`;
+      const entry = entries.get(key);
       if (!entry) return false;
+      remove(key);
       let destination = home;
       for (const component of entry.directories) {
         destination = path.join(destination, component);
