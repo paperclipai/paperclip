@@ -6,6 +6,9 @@ const websocketState = vi.hoisted(() => ({
   connectionAttempts: 0,
   failConnectAttempts: 0,
   failAgentRequests: 0,
+  agentStatus: "ok",
+  failWaitRequests: 0,
+  waitRunIds: [] as Array<string | undefined>,
   events: [] as string[],
   messages: [] as string[],
   assistantChunks: [] as Array<{ delta: string; text?: string }>,
@@ -38,8 +41,9 @@ vi.mock("ws", async () => {
     }
 
     send(payload: string) {
-      const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string } };
+      const request = JSON.parse(payload) as { id: string; method: string; params?: { message?: string; runId?: string } };
       if (request.method === "agent") websocketState.messages.push(request.params?.message ?? "");
+      if (request.method === "agent.wait") websocketState.waitRunIds.push(request.params?.runId);
       websocketState.events.push(`send:${request.method}`);
       if (request.method === "agent" && websocketState.failAgentRequests > 0) {
         websocketState.failAgentRequests--;
@@ -48,9 +52,30 @@ vi.mock("ws", async () => {
         });
         return;
       }
+      if (request.method === "agent.wait" && websocketState.failWaitRequests > 0) {
+        websocketState.failWaitRequests--;
+        queueMicrotask(() => {
+          this.emit("message", JSON.stringify({
+            type: "res",
+            id: request.id,
+            ok: false,
+            error: {
+              code: "UNAVAILABLE",
+              message: "agent.wait unavailable during gateway restart",
+              retryable: true,
+              retryAfterMs: 1000,
+              details: { method: "agent.wait", reason: "gateway-restarting" },
+            },
+          }));
+          this.emit("close", 1006, Buffer.from("gateway restart"));
+        });
+        return;
+      }
       const responsePayload = request.method === "connect"
         ? { protocol: 3 }
-        : { status: "ok", runId: "remote-run-1", summary: "done" };
+        : request.method === "agent"
+          ? { status: websocketState.agentStatus, runId: "remote-run-1", summary: "done" }
+          : { status: "ok", runId: "remote-run-1", summary: "done" };
       queueMicrotask(() => {
         if (request.method === "agent") {
           for (const data of websocketState.assistantChunks) {
@@ -117,6 +142,8 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     websocketState.connectionAttempts = 0;
     websocketState.failConnectAttempts = 0;
     websocketState.failAgentRequests = 0;
+    websocketState.agentStatus = "ok";
+    websocketState.failWaitRequests = 0;
     websocketState.events = [];
     websocketState.messages = [];
     websocketState.assistantChunks = [];
@@ -234,6 +261,34 @@ describe("openclaw_gateway execute dispatch boundary", () => {
     expect(websocketState.connectionAttempts).toBe(2);
     expect(onDispatch).toHaveBeenCalledTimes(1);
     expect(authorityChangeSettled).toBe(true);
+  });
+
+  it("re-attaches to the accepted run when a gateway restart interrupts agent.wait", async () => {
+    vi.useFakeTimers();
+    websocketState.agentStatus = "accepted";
+    websocketState.failWaitRequests = 1;
+    let resolveReattach!: () => void;
+    const reattachReached = new Promise<void>((resolve) => {
+      resolveReattach = resolve;
+    });
+    const onDispatch = vi.fn();
+    const resultPromise = execute(createContext({
+      onDispatch,
+      onLog: async (_stream, chunk) => {
+        if (chunk.includes("re-attaching to run")) resolveReattach();
+      },
+    }));
+
+    await reattachReached;
+    await vi.advanceTimersByTimeAsync(1_000);
+    const result = await resultPromise;
+
+    expect(result).toMatchObject({ exitCode: 0 });
+    expect(websocketState.events.filter((event) => event === "send:agent")).toHaveLength(1);
+    expect(websocketState.events.filter((event) => event === "send:agent.wait")).toHaveLength(2);
+    expect(websocketState.waitRunIds).toEqual(["remote-run-1", "remote-run-1"]);
+    expect(websocketState.connectionAttempts).toBe(2);
+    expect(onDispatch).toHaveBeenCalledTimes(1);
   });
 
   it("does not retry after the remote-work boundary has been crossed", async () => {
