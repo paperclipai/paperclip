@@ -148,7 +148,9 @@ const nativeRunnerSuites = [
 const nativeRunnerSuiteRunsInRustCachedLane = process.env.GITHUB_WORKFLOW === PR_WORKFLOW_NAME
   || process.env.GITHUB_WORKFLOW === "Merge queue checks";
 const nightlyOnlySuitesPath = resolveNightlyOnlySuitesPath({ repoRoot });
-const strictlySerialServerTests = new Set([]);
+const strictlySerialServerTests = new Set([
+  "server/src/__tests__/warm-prepare-before-environment-fastpath.test.ts",
+]);
 
 let allNightlyOnlySuites;
 try {
@@ -507,8 +509,10 @@ async function runVitest(args, label, exactFiles = false) {
     });
     child.once("error", reject);
     child.once("close", (code, signal) => {
-      if (code === 0) resolve();
-      else reject(new Error(`${label} failed (${signal ?? code})`));
+      if (code === 0) return resolve();
+      const error = new Error(`${label} failed (${signal ?? code})`);
+      error.exitCode = code;
+      reject(error);
     });
   });
 }
@@ -647,22 +651,7 @@ async function runGeneralGroup(routeTests, groupName, shardIndex = null, shardCo
         return;
       }
 
-      const workers = resolveWorkers("general");
-      await runVitest(
-        [
-          "--project",
-          "@paperclipai/server",
-          // Files have separate fork processes, isolated homes/configs, and
-          // disposable per-file databases on the shared test PostgreSQL server.
-          // Keep each file's cases serial; overlap independent files across workers.
-          // An explicit shared mutable test database cannot be isolated this way.
-          ...(hasSharedTestDatabase
-            ? serializedServerVitestArgs
-            : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${workers}`]),
-          ...shardFiles,
-        ],
-        `${groupName} shard ${shardIndex + 1}/${shardCount}`,
-      );
+      await runServerFiles(shardFiles, "general", `${groupName} shard ${shardIndex + 1}/${shardCount}`);
       return;
     }
 
@@ -732,57 +721,38 @@ async function runSerializedSuites(suites, shardIndex, shardCount) {
     `\n[test:run] serialized shard ${shardIndex + 1}/${shardCount} running ${shardTests.length} of ${suites.length} suites`,
   );
 
-  if (shardTests.length === 0) {
-    return;
+  await runServerFiles(
+    shardTests.map((test) => test.repoPath),
+    "serialized",
+    `serialized shard ${shardIndex + 1}/${shardCount}`,
+  );
+}
+
+async function runServerFiles(files, lane, label, exactFiles = false) {
+  if (files.length === 0) return;
+  const args = ["--project", "@paperclipai/server", "--pool=forks", "--isolate"];
+  const workers = hasSharedTestDatabase ? 1 : resolveWorkers(lane);
+  const serial = [];
+  const parallel = [];
+  for (const file of files) {
+    if (workers === 1 || strictlySerialServerTests.has(file)) serial.push(file);
+    else parallel.push(file);
   }
 
-  if (hasSharedTestDatabase) {
-    await runVitest(
-      [
-        "--project",
-        "@paperclipai/server",
-        ...shardTests.map((test) => test.repoPath),
-        "--pool=forks",
-        "--isolate",
-        ...serializedServerVitestArgs,
-      ],
-      `serialized shard ${shardIndex + 1}/${shardCount}`,
-    );
-    return;
+  const failures = [];
+  for (const [batch, flags, name] of [
+    [serial, serializedServerVitestArgs, `${label} (strictly serial)`],
+    [parallel, ["--fileParallelism", `--maxWorkers=${workers}`], label],
+  ]) {
+    if (batch.length === 0) continue;
+    try {
+      await runVitest([...args, ...flags, ...batch], name, exactFiles);
+    } catch (error) {
+      if (error.exitCode !== 1) throw error;
+      failures.push(error);
+    }
   }
-
-  const parallelTests = shardTests.filter((test) => !strictlySerialServerTests.has(test.repoPath));
-  const serialOnlyTests = shardTests.filter((test) => strictlySerialServerTests.has(test.repoPath));
-
-  if (parallelTests.length > 0) {
-    const workers = resolveWorkers("serialized");
-    await runVitest(
-      [
-        "--project",
-        "@paperclipai/server",
-        ...parallelTests.map((test) => test.repoPath),
-        "--pool=forks",
-        "--isolate",
-        "--fileParallelism",
-        `--maxWorkers=${workers}`,
-      ],
-      `serialized shard ${shardIndex + 1}/${shardCount}`,
-    );
-  }
-
-  if (serialOnlyTests.length > 0) {
-    await runVitest(
-      [
-        "--project",
-        "@paperclipai/server",
-        ...serialOnlyTests.map((test) => test.repoPath),
-        "--pool=forks",
-        "--isolate",
-        ...serializedServerVitestArgs,
-      ],
-      `serialized shard ${shardIndex + 1}/${shardCount} (strictly serial)`,
-    );
-  }
+  if (failures.length) throw new AggregateError(failures, failures.map((error) => error.message).join("\n"));
 }
 
 const allServerTestFiles = walk(serverTestsDir);
@@ -962,14 +932,12 @@ try {
   } else if (selection) {
     for (const [project, files] of Object.entries(selection)) {
       if (files.length === 0) continue;
-      const serverArgs = project !== "@paperclipai/server" ? []
-        : hasSharedTestDatabase
-          ? ["--pool=forks", "--isolate", ...serializedServerVitestArgs]
-          : options.mode === serializedModeName
-            ? ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("serialized")}`]
-            : ["--pool=forks", "--isolate", "--fileParallelism", `--maxWorkers=${resolveWorkers("general")}`];
-      await runVitest(["--project", project, ...serverArgs, ...files],
-        `selected ${project}: ${files.length} files`, true);
+      const label = `selected ${project}: ${files.length} files`;
+      if (project === "@paperclipai/server") {
+        await runServerFiles(files, options.mode, label, true);
+      } else {
+        await runVitest(["--project", project, ...files], label, true);
+      }
     }
   } else {
     if (options.mode === generalModeName || options.mode === allModeName) {
