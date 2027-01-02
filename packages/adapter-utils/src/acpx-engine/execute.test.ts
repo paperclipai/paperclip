@@ -814,6 +814,20 @@ describe("shared ACPX engine runtime behavior", () => {
     expect(configOptions).toEqual([]);
   });
 
+  it.runIf(process.platform === "win32")("forwards Windows platform paths to the local Codex shell policy", async () => {
+    const { meta } = await runExecutor({ agent: "codex" });
+    const launch = meta[0]?.env as Record<string, string>;
+    const keys: string[] = JSON.parse(launch.CODEX_CONFIG).shell_environment_policy.include_only;
+    for (const name of ["SYSTEMROOT", "WINDIR", "LOCALAPPDATA"]) {
+      const hostKey = Object.keys(process.env).find((key) => key.toUpperCase() === name);
+      if (!hostKey) continue;
+      const launchKey = Object.keys(launch).find((key) => key.toUpperCase() === name);
+      expect(launchKey).toBeDefined();
+      expect(launch[launchKey!]).toBe(process.env[hostKey]);
+      expect(keys.map((key) => key.toUpperCase())).toContain(name);
+    }
+  });
+
   it.each(["claude", "codex", "gemini", "kimi", "custom"])("delivers the shared owned sections at the %s ACP turn boundary", async (agent) => {
     const root = await makeTempRoot();
     const context = createPromptContextFixture();

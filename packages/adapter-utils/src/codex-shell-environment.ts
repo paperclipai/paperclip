@@ -10,6 +10,26 @@ const IDENTITY_KEYS = ["PAPERCLIP_AGENT_KEY_ID", "PAPERCLIP_AGENT_PUBLIC_KEY", "
 // Paperclip's gh and git launchers in the shell fetch the run's GitHub credential with this capability.
 const GITHUB_LAUNCHER_KEYS = ["PAPERCLIP_GITHUB_BROKER_TOKEN", "PAPERCLIP_GITHUB_BRIDGE_TOKEN"];
 
+export function codexWindowsPlatformEnvironment(
+  environment: Record<string, string>,
+  inherited: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+  isRemote: boolean,
+): Record<string, string> {
+  if (platform !== "win32" || isRemote) return {};
+  const allowed = new Set(["SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "HOMEDRIVE", "HOMEPATH", "LOCALAPPDATA"]);
+  const present = new Set(Object.keys(environment).map((key) => key.toUpperCase()));
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(inherited)) {
+    const name = key.toUpperCase();
+    if (allowed.has(name) && !present.has(name) && typeof value === "string" && value.trim()) {
+      result[key] = value;
+      present.add(name);
+    }
+  }
+  return result;
+}
+
 /** Only resolved adapter configuration can opt a service secret into shell access.
  * The launch environment here is Paperclip-built, never ambient process.env.
  * Return names only: values must stay out of provider config and argv.

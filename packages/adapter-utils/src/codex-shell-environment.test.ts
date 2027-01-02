@@ -1,5 +1,47 @@
 import { expect, it } from "vitest";
-import { codexShellEnvironmentKeys } from "./codex-shell-environment.js";
+import { codexShellEnvironmentKeys, codexWindowsPlatformEnvironment } from "./codex-shell-environment.js";
+
+it("forwards only missing Windows platform paths for local Codex shells", () => {
+  const inherited = { SystemRoot: "C:\\Windows", WINDIR: "C:\\Windows", HOMEDRIVE: "C:", HOMEPATH: "\\Users\\test", HOST_TOKEN: "secret" };
+  const explicit = { SYSTEMROOT: "D:\\Windows" };
+  const platform = codexWindowsPlatformEnvironment(explicit, inherited, "win32", false);
+  expect(platform).toEqual({ WINDIR: "C:\\Windows", HOMEDRIVE: "C:", HOMEPATH: "\\Users\\test" });
+  expect(codexShellEnvironmentKeys({ ...explicit, ...platform }, {}, false)).toEqual(expect.arrayContaining(["SYSTEMROOT", "WINDIR", "HOMEDRIVE", "HOMEPATH"]));
+  expect(codexWindowsPlatformEnvironment({}, inherited, "win32", true)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, inherited, "linux", false)).toEqual({});
+});
+
+it("keeps the Windows sandbox profile path local and honors explicit overrides", () => {
+  const host = { LOCALAPPDATA: "D:\\Users\\Renée\\AppData\\Local", APPDATA: "unrelated", SERVICE_SECRET: "private" };
+  const local = codexWindowsPlatformEnvironment({}, host, "win32", false);
+  expect(local).toEqual({ LOCALAPPDATA: host.LOCALAPPDATA });
+  expect(codexShellEnvironmentKeys(local, {}, false)).toContain("LOCALAPPDATA");
+  expect(codexWindowsPlatformEnvironment({ LocalAppData: "override" }, host, "win32", false)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, { LOCALAPPDATA: "  " }, "win32", false)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, host, "win32", true)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, host, "linux", false)).toEqual({});
+});
+
+it("keeps the Windows system drive separate from the user home drive for local Codex shells", () => {
+  const host = { SystemDrive: "C:", HOMEDRIVE: "D:", ProgramData: "C:\\ProgramData" };
+  const local = codexWindowsPlatformEnvironment({}, host, "win32", false);
+  expect(local).toEqual({ SystemDrive: "C:", HOMEDRIVE: "D:" });
+  expect(codexShellEnvironmentKeys(local, {}, false)).toContain("SystemDrive");
+  expect(codexWindowsPlatformEnvironment({ SYSTEMDRIVE: "E:" }, host, "win32", false)).toEqual({ HOMEDRIVE: "D:" });
+  expect(codexWindowsPlatformEnvironment({}, host, "win32", true)).toEqual({});
+  expect(codexWindowsPlatformEnvironment({}, host, "linux", false)).toEqual({});
+});
+
+it("keeps a single usable Windows profile key without putting the profile value in shell policy", () => {
+  const profile = "C:\\Users\\Renée Test\\AppData\\Local";
+  const host = { LocalAppData: " ", localappdata: profile, LOCALAPPDATA: "D:\\other" };
+  const inherited = codexWindowsPlatformEnvironment({}, host, "win32", false);
+  expect(inherited).toEqual({ localappdata: profile });
+  const policy = codexShellEnvironmentKeys(inherited, {}, false);
+  expect(policy.filter((key) => key.toUpperCase() === "LOCALAPPDATA")).toEqual(["localappdata"]);
+  expect(JSON.stringify(policy)).not.toContain("Renée Test");
+  expect(codexWindowsPlatformEnvironment({ LOCALAPPDATA: "" }, host, "win32", false)).toEqual({});
+});
 
 it("admits assigned service secrets by name while retaining unassigned secret exclusions", () => {
   const assigned = { SLACK_BOT_TOKEN: "slack-canary", SERVICE_API_KEY: "key-canary", APP_SECRET: "secret-canary" };
