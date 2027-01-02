@@ -18,6 +18,15 @@ function isSourceContainmentRefusal(error: unknown) {
   return details?.code === "chat_failed_run_retry_not_authorized" && details.reason === undefined;
 }
 
+function isLeaseLockWait(error: unknown) {
+  let current: unknown = error;
+  for (let depth = 0; depth < 5 && current && typeof current === "object"; depth++) {
+    if ((current as { code?: unknown }).code === "55P03") return true;
+    current = (current as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
 /** A stop of the failed run's sandbox is in progress. Workspace recovery holds
  * one while it restarts the sandbox to save its files, and removes the stop
  * receipt until it stops it again. This only permits a wait: containment is
@@ -65,7 +74,7 @@ export async function awaitFailedChatRetrySourceStop<T>(db: Db, input: {
     try {
       return await attempt();
     } catch (error) {
-      if (!isSourceContainmentRefusal(error)) throw error;
+      if (!isSourceContainmentRefusal(error) && !isLeaseLockWait(error)) throw error;
       pendingAfter = await failedChatRetrySourceStopPending(db, input.companyId, sourceRunId);
       if ((!pendingBefore && !pendingAfter) || Date.now() >= deadline) throw error;
     }
