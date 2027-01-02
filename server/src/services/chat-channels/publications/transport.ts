@@ -2,6 +2,7 @@ import { discordPublicationCard } from "../discord/cards.js";
 import { teamsPublicationCard } from "../microsoft-teams/cards.js";
 import { slackPublicationCard } from "../slack/cards.js";
 import { isTelegramMessageNotModifiedError } from "../telegram/callback-dedupe.js";
+import { telegramEditFailure } from "../telegram/edit-failure.js";
 import { telegramPublicationCard } from "../telegram/interactions.js";
 import type { PublicationTransportInput } from "./types.js";
 import { createPhotonPublicationDelivery } from "../imessage-photon/publications.js";
@@ -114,6 +115,10 @@ function isProviderEditUnchangedError(
   return provider === "telegram" && isTelegramMessageNotModifiedError(error);
 }
 
+function providerEditFailure(provider: ChatProvider, error: unknown): unknown {
+  return provider === "telegram" ? telegramEditFailure(error) : error;
+}
+
 async function editOrPostProviderPublication<T>(
   provider: ChatProvider,
   edit: () => Promise<T>,
@@ -126,9 +131,9 @@ async function editOrPostProviderPublication<T>(
     if (notModifiedResult && isProviderEditUnchangedError(provider, error)) {
       return notModifiedResult();
     }
-    if (classifyChatPublicationError(error, 1).kind !== "resource_unavailable")
-      throw error;
-    return await post();
+    if (classifyChatPublicationError(error, 1).kind === "resource_unavailable")
+      return await post();
+    throw providerEditFailure(provider, error);
   }
 }
 

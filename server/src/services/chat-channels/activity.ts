@@ -6,6 +6,7 @@ import { githubRecoveryActivity } from "./github/activity.js";
 
 import {
   and,
+  asc,
   desc,
   eq,
   inArray,
@@ -43,6 +44,7 @@ import {
 } from "../../errors.js";
 
 import { chatProviderConversationUrl } from "../chat-provider-links.js";
+import { earlierPublicationBlocksLater } from "./publications/order.js";
 
 import type { EndpointRecord } from "./runtime-types.js";
 import { slackTaskStartActivityStatus } from "./slack/task-start.js";
@@ -290,39 +292,64 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
         inArray(chatActions.deliveryId, deliveries.map((row) => row.id)),
       )) : [];
     const ambiguousProviderEffectDeliveryIds = new Set(ambiguousEffects.map((row) => row.deliveryId));
-    const transferRows = publications.length
-      ? await db
-          .select(fileTransferProjectionColumns)
-          .from(chatTeamsFileTransfers)
-          .innerJoin(
-            chatPublications,
-            and(
-              eq(chatPublications.id, chatTeamsFileTransfers.publicationId),
-              eq(chatPublications.companyId, chatTeamsFileTransfers.companyId),
-              eq(
-                chatPublications.endpointId,
-                chatTeamsFileTransfers.endpointId,
+    const waitingIds = publications
+      .filter((row) => row.state === "pending" || row.state === "retry")
+      .map((row) => row.id);
+    const blocker = alias(chatPublications, "blocking_chat_publications");
+    const [transferRows, blockerRows] = await Promise.all([
+      publications.length
+        ? db
+            .select(fileTransferProjectionColumns)
+            .from(chatTeamsFileTransfers)
+            .innerJoin(
+              chatPublications,
+              and(
+                eq(chatPublications.id, chatTeamsFileTransfers.publicationId),
+                eq(chatPublications.companyId, chatTeamsFileTransfers.companyId),
+                eq(
+                  chatPublications.endpointId,
+                  chatTeamsFileTransfers.endpointId,
+                ),
+                eq(
+                  chatPublications.conversationId,
+                  chatTeamsFileTransfers.conversationId,
+                ),
               ),
-              eq(
-                chatPublications.conversationId,
-                chatTeamsFileTransfers.conversationId,
+            )
+            .where(
+              and(
+                eq(chatTeamsFileTransfers.companyId, publications[0]!.companyId),
+                eq(chatTeamsFileTransfers.endpointId, endpointId),
+                inArray(
+                  chatTeamsFileTransfers.publicationId,
+                  publications.map((row) => row.id),
+                ),
               ),
-            ),
-          )
-          .where(
-            and(
-              eq(chatTeamsFileTransfers.companyId, publications[0]!.companyId),
-              eq(chatTeamsFileTransfers.endpointId, endpointId),
-              inArray(
-                chatTeamsFileTransfers.publicationId,
-                publications.map((row) => row.id),
+            )
+        : [],
+      waitingIds.length
+        ? db
+            .selectDistinctOn([chatPublications.id], {
+              id: chatPublications.id,
+              blockerId: blocker.id,
+            })
+            .from(chatPublications)
+            .innerJoin(
+              blocker,
+              and(
+                eq(blocker.conversationId, chatPublications.conversationId),
+                eq(blocker.state, "delivery_unknown"),
+                earlierPublicationBlocksLater(blocker, chatPublications),
               ),
-            ),
-          )
-      : [];
+            )
+            .where(inArray(chatPublications.id, waitingIds))
+            .orderBy(chatPublications.id, asc(blocker.createdAt))
+        : [],
+    ]);
     const transfers = new Map(
       transferRows.map((row) => [row.publicationId, row]),
     );
+    const blockedBy = new Map(blockerRows.map((row) => [row.id, row.blockerId]));
     const cancellableConflicts = new Map<string, number>();
     for (const transfer of transferRows) {
       if (transfer.phase !== "conflict") continue;
@@ -428,7 +455,9 @@ export function createChatActivity(db: Db, options: ChatActivityOptions) {
           kind: "publication" as const,
           status: projected.state,
           summary,
-          detail: projected.redactedError ?? null,
+          detail: blockedBy.has(row.id)
+            ? `Waiting behind publication ${blockedBy.get(row.id)}, whose delivery is not confirmed. Resolve that item to release this conversation.`
+            : (projected.redactedError ?? null),
           createdAt: row.createdAt.toISOString(),
           replayable: !transfer && row.state === "failed",
           ...(projected.fileTransfer
