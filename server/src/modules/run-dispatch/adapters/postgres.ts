@@ -267,7 +267,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter & { canClaimLockedAssignment(run: HeartbeatRun): Promise<boolean> } {
+): ScheduledRetryReader & RunDispatchWriter & { canClaimLockedSelection(run: HeartbeatRun, source: "assignment" | "on_demand"): Promise<boolean> } {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -2149,10 +2149,11 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
-    async canClaimLockedAssignment(run) {
-      if (run.status !== "queued" || run.invocationSource !== "assignment" || run.contextSnapshot?.workspaceReconstructionActionId) return false;
+    async canClaimLockedSelection(run, source) {
+      if (run.status !== "queued" || run.invocationSource !== source || run.contextSnapshot?.workspaceReconstructionActionId) return false;
       const { facts, decision } = await decideCurrentRunStaleness(db, run, new Date());
-      return !!facts && !facts.isInteractionWake && !decision.stale;
+      return !!facts && !decision.stale && facts.isInteractionWake === (source === "on_demand") &&
+        facts.issueAssigneeAgentId === run.agentId;
     },
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,

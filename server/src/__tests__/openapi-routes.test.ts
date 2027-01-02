@@ -1588,7 +1588,11 @@ describe("openapi routes", () => {
       expect(operation.security).toEqual([{ BoardSessionAuth: [] }]);
       expect(operation.responses["409"]).toBeDefined();
     }
-    expect(pickup.post.requestBody.content["application/json"].schema.required).toContain("confirm");
+    const [task, message] = pickup.post.requestBody.content["application/json"].schema.oneOf;
+    expect(task.required).toContain("confirm");
+    expect(task.properties.expectedChat).toBeUndefined();
+    expect(message.required).toEqual(expect.arrayContaining(["kind", "expectedChat", "confirm"]));
+    expect(message.properties.expectedChat.required).toEqual(expect.arrayContaining(["commentId", "digest"]));
     expect(reconcileReads.requestBody.content["application/json"].schema).toMatchObject({
       additionalProperties: false, required: expect.arrayContaining(["boundary", "expectedRevision", "reviewId", "confirm"]),
     });

@@ -104,7 +104,7 @@ describe("Muse connection settings", () => {
     });
   }
 
-  it("explains original Todo offers on v11 and safe recovery on v10 after 341 seconds without contact", async () => {
+  it("explains original Todo and chat offers on v11 and safe recovery on v10 after 341 seconds without contact", async () => {
     expect(host.textContent).not.toContain("request or safety notice");
     const binding = {
       ...snapshot.binding!, status: "ready", credentialState: "active",
@@ -120,6 +120,9 @@ describe("Muse connection settings", () => {
     expect(host.textContent).toContain("Offer task in Muse on the queued Todo");
     expect(host.textContent).toContain("when they created it");
     expect(host.textContent).toContain("Later assignments");
+    expect(host.textContent).toContain("Offer message in Muse");
+    expect(host.textContent).toContain("a single original text message they sent directly to this agent");
+    expect(host.textContent).toContain("Edits, attachments, resets and combined requests don’t qualify");
     expect(host.textContent).toContain("keep the original request queued");
     expect(host.textContent).toContain("Don’t resend it");
     expect(recovery()?.href).toBe("https://github.com/paperclipai/paperclip/blob/master/doc/muse-personal-agent.md#when-background-checks-stop");
@@ -129,7 +132,7 @@ describe("Muse connection settings", () => {
     connection.mockResolvedValue({ ...snapshot, agentStatus: "idle", binding: { ...binding, clientVersion: "10" } });
     await act(async () => button("Refresh").click());
     await vi.waitFor(() => expect(host.textContent).toContain("v10 waits for detector checks"));
-    expect(host.textContent).not.toMatch(/Offer task in Muse|Later assignments/);
+    expect(host.textContent).not.toMatch(/Offer task in Muse|Offer message in Muse|Later assignments/);
     expect(host.textContent).toContain("Keep the original request queued");
     expect(recovery()).not.toBeNull();
     expect(host.querySelector('a[href$="#testing-the-v11-candidate"]')?.textContent).toContain("v11");
