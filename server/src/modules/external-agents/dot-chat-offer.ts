@@ -51,7 +51,7 @@ export function compactDotChatOffer({
   const prompt = replaceAdmittedPromptNote({
     admittedPrompt, prompt: model.task.prompt, noteStart: start, noteEnd: start + rendered.length,
     note: renderPaperclipChatModeDirective(companyPrefix, "standard", { compactReference: compactDotChatGuide(companyPrefix) }),
-    maskNote: redactRunnerGuideExample,
+    maskKnownNoteExamples: redactRunnerGuideExample,
   });
   if (prompt === undefined) return;
   return { offerView: DOT_COMPACT_CHAT_VIEW, text: JSON.stringify({ ...model, task: { ...model.task, prompt } }) };
