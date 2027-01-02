@@ -31,6 +31,7 @@ import {
   type PluginFreshWorkspace,
 } from "@paperclipai/plugin-sdk";
 import { callWorkspaceProvider } from "./plugin-workspace-preparation.js";
+import { SUPERSEDED_REUSABLE_SANDBOX_KEY } from "./environment-lease-handoff.js";
 import { findWorkspaceProviderFailure } from "./workspace-provider-failure.js";
 import { withPluginWorkspaceReplay } from "./plugin-workspace-replay-context.js";
 import { pluginRegistryService } from "./plugin-registry.js";
@@ -882,7 +883,7 @@ export async function resolvePluginWorkspaceFinalization(db: Db, workspace: Work
       const superseded =
         lease.metadata?.portableTaskSuccessor !== undefined ||
         lease.metadata?.reusableLeaseSuccessor !== undefined ||
-        lease.metadata?.reusableSandboxLeaseSuperseded !== undefined;
+        lease.metadata?.[SUPERSEDED_REUSABLE_SANDBOX_KEY] !== undefined;
       return lease.metadata?.pluginId === binding.pluginId &&
         lease.metadata?.agentId === context.agentId &&
         lease.metadata?.runnerTaskLease === true &&

@@ -45,6 +45,37 @@ function readString(value: unknown) {
   return typeof value === "string" && value.trim().length > 0 ? value.trim() : null;
 }
 
+const DEFINITIVE_PROVIDER_WORKSPACE_FAILURE_CAUSES = new Set([
+  "plugin_workspace_branch_mismatch",
+  "plugin_workspace_owner_mismatch",
+]);
+
+function canSafelyResolveMissingFinalizationTaskLease(input: {
+  priorOperations: Array<{ status: string; metadata?: Record<string, unknown> | null }>;
+  coordinatorFailureDetail: unknown;
+}): boolean {
+  const latest = input.priorOperations[0];
+  if (!latest) return true;
+  if (latest.status !== "failed") return false;
+  const operationCause = readString(record(record(latest.metadata).workspaceSync).cause);
+  const coordinatorCause =
+    input.priorOperations.length === 1
+      ? readString(record(input.coordinatorFailureDetail).failureCause)
+      : null;
+  const cause = operationCause ?? coordinatorCause;
+  if (!cause) return false;
+  if (
+    DEFINITIVE_PROVIDER_WORKSPACE_FAILURE_CAUSES.has(cause) ||
+    /^plugin_workspace_inspection_failed: kind=provider(?:\s+reason=[a-z_]+)?$/.test(cause)
+  ) {
+    return true;
+  }
+  return (
+    input.priorOperations.length === 1 &&
+    cause === "plugin_workspace_inspection_failed: kind=worker_unavailable"
+  );
+}
+
 function workspaceSyncFailure(
   code: "workspace_sync_out_failed" | "workspace_sync_out_unrecoverable",
   cause?: string,
@@ -171,6 +202,7 @@ export async function attemptNativeWorkspaceFinalization(input: {
     phase: nativeRunFinalizations.phase,
     nextAttemptAt: nativeRunFinalizations.nextAttemptAt,
     resultId: nativeRunFinalizations.resultId,
+    failureDetail: nativeRunFinalizations.failureDetail,
   }).from(nativeRunFinalizations).where(and(
     eq(nativeRunFinalizations.runId, input.runId),
     eq(nativeRunFinalizations.companyId, bound.companyId),
@@ -195,12 +227,13 @@ export async function attemptNativeWorkspaceFinalization(input: {
     await settleSuperseded(ownership, successful);
     return { kind: "completed", operation: successful } as const;
   }
-  const previous = await input.db.select().from(workspaceOperations).where(and(
+  const priorOperations = await input.db.select().from(workspaceOperations).where(and(
     eq(workspaceOperations.companyId, bound.companyId),
     eq(workspaceOperations.heartbeatRunId, input.runId),
     eq(workspaceOperations.issueId, bound.issueId),
     eq(workspaceOperations.phase, "workspace_finalize"),
-  )).orderBy(desc(workspaceOperations.createdAt)).limit(1).then((rows) => rows[0] ?? null);
+  )).orderBy(desc(workspaceOperations.createdAt)).limit(2);
+  const previous = priorOperations[0] ?? null;
 
   const persistedInput = record(
     record(bound.runnerProfileJson).nativeExecutionInput,
@@ -231,11 +264,19 @@ export async function attemptNativeWorkspaceFinalization(input: {
       const previousTaskLease = previous
         ? pluginWorkspaceParamsSchema.shape.taskLease.parse(previous.metadata?.pluginWorkspaceTaskLease)
         : undefined;
-      // An interrupted `running` operation from a pre-placement release already
-      // dispatched without `taskLease`, so keep `null` to replay its exact
-      // operationId. Once an attempt fails without a recorded `taskLease`, keep
-      // `undefined` so retries re-resolve the run's task lease from the database.
-      const taskLease = previousTaskLease ?? (previous?.status === "running" ? null : undefined);
+      // Preserve the original lease-less route (`null`) whenever an earlier save
+      // has an unknown outcome (such as an interrupted `running` operation or a
+      // `timeout` / `transport` / `worker_exited` failure whose reply was lost).
+      // Only re-resolve from the database when the recorded failure proves either
+      // no request was ever sent or the provider explicitly rejected the request.
+      const taskLease =
+        previousTaskLease ??
+        (canSafelyResolveMissingFinalizationTaskLease({
+          priorOperations,
+          coordinatorFailureDetail: admission.failureDetail,
+        })
+          ? undefined
+          : null);
       pluginFinalizationPlan = await resolvePluginWorkspaceFinalization(input.db, workspace, {
         runId: input.runId, agentId: bound.agentId, taskLease,
       });
