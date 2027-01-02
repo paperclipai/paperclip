@@ -8,7 +8,7 @@ import {
 import { assignedWorkSweep, ASSIGNED_WORK_CONTINUED_ACTION } from "../services/recovery/assigned-work-sweep.js";
 import { AUTOMATIC_FOLLOW_UPS_PER_MINUTE, createAutomaticFollowUpPacing } from "../services/recovery/automatic-follow-up-pacing.js";
 import { chatCompletionDeliveryService } from "../services/chat-completion-delivery.js";
-import { FRESH_CONTINUATION_SCHEMA } from "../services/fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_SCHEMA, FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, rearmLimitReachedFreshContinuationChecks } from "../services/fresh-continuation-fallback.js";
 import { issueService } from "../services/issues.js";
 import { requestTaskRetry } from "../services/task-retry.js";
 import { CONTINUATION_CAP, STALE_BLOCK_MS } from "../services/recovery/assigned-work-invariant.js";
@@ -192,6 +192,43 @@ describePostgres("assigned-work sweep refused continuations and block reverts", 
     expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0].status).toBe("in_progress");
     expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id)))[0])
       .toMatchObject({ status: "resolved", outcome: "restored" });
+  }, 60_000);
+
+  it("records the fresh continuation limit without replacing an existing recovery hold", async () => {
+    const f = await seedCompany();
+    let now = new Date();
+    const issueId = await f.issue();
+    const run = await f.run(issueId, { status: "failed", errorCode: "native_session_interrupted", livenessState: "failed",
+      issueId, runtimeMode: "native", nativeIssueId: issueId, contextSnapshot: { issueId, wakeReason: "issue_recovery_action_restored" },
+      createdAt: new Date(now.getTime() - 10 * 60_000), startedAt: new Date(now.getTime() - 10 * 60_000), finishedAt: new Date(now.getTime() - 9 * 60_000) });
+    await db.insert(issueRecoveryActions).values(Array.from({ length: 8 }, (_, index) => ({
+      companyId: f.companyId, sourceIssueId: issueId, kind: "active_run_watchdog" as const, status: "resolved" as const, outcome: "restored" as const,
+      ownerType: "system" as const, cause: "fresh_continuation", fingerprint: `fresh-continuation:${randomUUID()}`, nextAction: "continued",
+      evidence: { runId: randomUUID(), continuationDelivery: "delivered", freshContinuation: { schema: FRESH_CONTINUATION_SCHEMA,
+        sourceRunId: randomUUID(), recordedAt: new Date(now.getTime() - (index + 1) * 15 * 60_000).toISOString() } } })));
+    const nextAction = "Inspect the original recovery evidence.";
+    const [hold] = await db.insert(issueRecoveryActions).values({
+      companyId: f.companyId, sourceIssueId: issueId, kind: "stranded_assigned_issue", status: "active",
+      ownerType: "board", cause: "stranded_assigned_issue", fingerprint: `original:${randomUUID()}`, nextAction,
+      evidence: { runId: run.id, latestRunId: run.id, previousStatus: "in_progress", sentinel: "preserve" },
+    }).returning();
+    const enqueueWakeup = vi.fn(async () => null);
+    const sweep = assignedWorkSweep(db, { enqueueWakeup, now: () => now });
+    const check = () => sweep.checkIssue({ companyId: f.companyId, issueId });
+    expect(await check()).toMatchObject({ outcome: "left_to_hold_owner" });
+    const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+    expect(task.status).toBe("blocked");
+    const [saved] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    expect(saved).toMatchObject({ status: "active", ownerType: "board", cause: "stranded_assigned_issue", nextAction,
+      evidence: { sentinel: "preserve", runId: run.id, [FRESH_CONTINUATION_CHECK_KEY]: { reason: FRESH_CONTINUATION_LIMIT_REACHED_REASON, nextCheckAt: null } } });
+    now = new Date(now.getTime() + 16 * 60_000);
+    expect(await check()).toMatchObject({ outcome: "ok", verdict: { clause: "waiting", reason: "board_confirmation" } });
+    expect(enqueueWakeup).not.toHaveBeenCalled();
+    expect((await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId, issueId))).filter(a => ["active","escalated"].includes(a.status))).toHaveLength(1);
+    await db.transaction(tx => rearmLimitReachedFreshContinuationChecks(tx as unknown as typeof db, { companyId: f.companyId, issueId }, now));
+    const [rearmed] = await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.id, hold.id));
+    expect(rearmed).toMatchObject({ status: "active", cause: "stranded_assigned_issue", evidence: { sentinel: "preserve",
+      [FRESH_CONTINUATION_CHECK_KEY]: { nextCheckAt: now.getTime() } } });
   }, 60_000);
 
   describe("a chat that handed off the blocked task", () => {
