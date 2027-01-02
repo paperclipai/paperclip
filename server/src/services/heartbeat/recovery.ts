@@ -104,6 +104,7 @@ import {
   reconcileNativeFinalizations,
   reconcileRetainedNativeSessionCleanup,
 } from "../native-runtime/index.js";
+import { NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS, settleNativeRunAttachments } from "../native-runtime/native-run-attachments.js";
 import { settleUnstartedNativeSessionResume } from "../native-runtime/native-failed-run-owner-release.js";
 import { runningProcesses } from "../../adapters/index.js";
 import { parseObject } from "../../adapters/utils.js";
@@ -226,7 +227,7 @@ export interface HeartbeatRecoveryDependencies extends Pick<HeartbeatRetryDepend
   acknowledgeRemoteStop: (runId: string, companyId: string) => Promise<void>;
   resumeRemoteStopComments: (run: HeartbeatRun) => Promise<void>;
   dispatchPendingNativeStatusWakeups: () => Promise<unknown>;
-  cancelRunInternal: (runId: string, reason?: string, options?: Pick<CancelRunOptions, "resultJson" | "expectedStatus" | "errorCode">) => Promise<unknown>;
+  cancelRunInternal: (runId: string, reason?: string, options?: Pick<CancelRunOptions, "resultJson" | "expectedStatus" | "errorCode" | "nativeStopRecovery" | "suppressImmediateRecovery">) => Promise<unknown>;
   startNextQueuedRunForAgent: (agentId: string) => Promise<unknown>;
 }
 
@@ -1082,6 +1083,17 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
       );
       if (options?.trigger !== "same_run_retry") noteReattachRunsClaimed(claims.map(claim => claim.runId));
       for (const disposition of dispositions) {
+        if (disposition.kind === "settle_local_stop") {
+          try {
+            await cancelRunInternal(disposition.runId, "Recovered durable native run cancellation", {
+              expectedStatus: "running", nativeStopRecovery: { exitedBeforeDispatch: false }, suppressImmediateRecovery: true,
+            });
+          } catch (err) {
+            logger.warn({ err, runId: disposition.runId }, "Failed to settle a local Stop after restart");
+            if (disposition.retryAt) scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
+          }
+          continue;
+        }
         if ((disposition.kind === "awaiting_evidence" || disposition.kind === "blocked") && disposition.retryAt) {
           scheduleNativeSessionResumeDispatch(disposition.runId, disposition.retryAt, "restart");
         }
@@ -1222,6 +1234,7 @@ export function createHeartbeatRecovery(db: Db, dependencies: HeartbeatRecoveryD
     // the same turn.
     markHandedOffByThisController(run.id);
     const detachStartedAt = performance.now();
+    await settleNativeRunAttachments(NATIVE_ATTACHMENT_SHUTDOWN_WAIT_MS, run.id);
     await detachNativeSessionsForRestart([run.id]);
     if (timing) timing.detachMs = Math.round(performance.now() - detachStartedAt);
     const recoveryHistoryEntry = JSON.stringify({

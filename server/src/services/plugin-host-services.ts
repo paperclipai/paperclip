@@ -44,7 +44,7 @@ import { agentService } from "./agents.js";
 import { projectService } from "./projects.js";
 import { executionWorkspaceService } from "./execution-workspaces.js";
 import { instanceSettingsService } from "./instance-settings.js";
-import { notFound } from "../errors.js";
+import { forbidden, notFound } from "../errors.js";
 import { issueService } from "./issues.js";
 import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { goalService } from "./goals.js";
@@ -2793,6 +2793,20 @@ export function buildHostServices(
           status: issue.status,
         };
         if (params.action === "accept") {
+          if (
+            current.kind === "request_confirmation" &&
+            current.payload &&
+            typeof current.payload === "object" &&
+            "secretProposal" in current.payload &&
+            current.payload.secretProposal &&
+            typeof current.payload.secretProposal === "object" &&
+            "proposalId" in current.payload.secretProposal &&
+            typeof current.payload.secretProposal.proposalId === "string"
+          ) {
+            throw forbidden(
+              "Secret proposal confirmations must be approved in the Paperclip web app",
+            );
+          }
           const result = await interactions.acceptInteraction(
             {
               id: issue.id,

@@ -1,11 +1,12 @@
 import { copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { materializeAsset } from "./runtime-context.js";
+import { DurablePrpControlPlane } from "../../vendor/paperclip-runner/index.js";
 import { taskBridgeApiRequest } from "./paperclip-runner-tool-authority.js";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
+import { dotTaskIdentifiersForRun, executeWorkspaceTool, readAssignedSkill, readWorkspaceUploadFile, runnerBridgeDefinitions, runnerBridgeSchema, workspaceCommandSandboxAvailable, settleRunnerBridgeRead } from "./runner-bridge-tools.js";
 const roots: string[] = [];
 afterEach(async () => { await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true }))); });
 const root = async () => { const directory = await mkdtemp(join(tmpdir(), "dot-bridge-")); roots.push(directory); return directory; };
@@ -99,12 +100,78 @@ describe("Runner workspace bridge", () => {
     expect(comment?.description).toContain("not as already applied");
     expect((comment?.inputSchema as { properties?: Record<string, unknown> }).properties?.resume).toEqual({ type: "boolean" });
   });
+  it("requests posted comment counts only on opted-in task reads", () => {
+    const taskId = randomUUID();
+    expect(taskBridgeApiRequest("get_task", { taskId }, taskId)).not.toHaveProperty("query");
+    for (const ref of [taskId, "ACME-42"]) {
+      expect(taskBridgeApiRequest("get_task", { taskId: ref }, taskId, true)).toMatchObject({
+        pathParams: { id: ref }, query: { includeCommentCount: "true" },
+      });
+    }
+    expect(taskBridgeApiRequest("read_task_document", { taskId, key: "plan" }, taskId, true).query)
+      .toEqual({ includeAnnotationComments: "true" });
+  });
+
   it("forwards a comment's explicit resume intent to the comment API and omits it otherwise", () => {
     const taskId = "8ba8b5a2-066a-4bb2-b591-e396942ecdf5";
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "Set the headline to Launch sooner.", resume: true }, taskId).body)
       .toEqual({ body: "Set the headline to Launch sooner.", resume: true });
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only." }, taskId).body).toEqual({ body: "FYI only." });
     expect(taskBridgeApiRequest("comment_on_task", { taskId, body: "FYI only.", resume: false }, taskId).body).toEqual({ body: "FYI only." });
+  });
+
+  it.each([
+    { type: "run.attach", id: "dot_attach", profile: {}, exactReads: false },
+    { type: "run.prepare", id: "dot_prepare", profile: {}, exactReads: false },
+    { type: "run.attach", id: "dot_attach", profile: { dotTaskIdentifierReads: 1 }, exactReads: true },
+  ])("replays $id with its originally admitted catalog (exact reads: $exactReads)", async ({ type, id, profile, exactReads }) => {
+    const options = {
+      stateDirectory: await root(),
+      identity: { runId: randomUUID(), runnerInstanceId: randomUUID(), environmentLeaseId: randomUUID(),
+        normalizedSessionId: randomUUID(), turnId: randomUUID(), itemId: randomUUID() },
+      expectedRunnerVersion: "0.3.0",
+      expectedRunnerDigest: `sha256:${"a".repeat(64)}`,
+    };
+    const preparation = (dotTaskIdentifiers: boolean) => ({
+      authorizedTools: runnerBridgeDefinitions({ workspace: false, skills: false, api: true, mode: "standard", dotTaskIdentifiers }),
+    });
+    const source = new DurablePrpControlPlane(options);
+    const admitted = source.queueCommand(type, preparation(exactReads), id);
+    await source.flushCheckpoint();
+    await source.stop();
+
+    const recovered = new DurablePrpControlPlane(options);
+    try {
+      expect(() => recovered.queueCommand(type, preparation(!exactReads), id))
+        .toThrow("Durable PRP command replay conflicts with persisted state.");
+      expect(recovered.queueCommand(type, preparation(dotTaskIdentifiersForRun(profile, false)), id))
+        .toEqual(admitted);
+    } finally {
+      await recovered.stop();
+    }
+  });
+
+  it("selects the Dot read schema only for a fresh claim or a known saved version", () => {
+    expect(dotTaskIdentifiersForRun(null, true)).toBe(true);
+    expect(dotTaskIdentifiersForRun(null, false)).toBe(false);
+    expect(dotTaskIdentifiersForRun({ dotTaskIdentifierReads: 1 }, false)).toBe(true);
+    expect(dotTaskIdentifiersForRun({ dotTaskIdentifierReads: 2 }, true)).toBe(false);
+  });
+
+  it("advertises and validates exact identifiers only for the two Dot task reads", () => {
+    const options = { workspace: false, skills: false, api: true, mode: "standard" };
+    const regular = runnerBridgeDefinitions(options);
+    const dot = runnerBridgeDefinitions({ ...options, dotTaskIdentifiers: true });
+    expect(dot.filter((tool, index) => JSON.stringify(tool) !== JSON.stringify(regular[index])).map(tool => tool.name))
+      .toEqual(["get_task", "read_task_document"]);
+    for (const [tool, args] of [
+      ["get_task", { taskId: "ACME-42" }],
+      ["read_task_document", { taskId: "ACME-42", key: "report" }],
+    ] as const) {
+      expect(runnerBridgeSchema(tool)?.safeParse(args).success).toBe(false);
+      expect(runnerBridgeSchema(tool, true)?.safeParse(args).success).toBe(true);
+      expect(runnerBridgeSchema(tool, true)?.safeParse({ ...args, taskId: "ACME-42/documents" }).success).toBe(false);
+    }
   });
 
   it.skipIf(process.platform === "linux")("does not expose or execute commands without descendant containment", async () => {

@@ -86,4 +86,147 @@ describe("ProjectIconColorPicker", () => {
       container.remove();
     }
   });
+
+  it("filters icons by name, space-separated words, and domain keywords, and supports clearing search", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const onSelectIcon = vi.fn();
+    try {
+      await act(async () => {
+        root.render(
+          <ProjectIconColorPicker
+            icon="folder"
+            color="#6366f1"
+            onSelectIcon={onSelectIcon}
+            onSelectColor={vi.fn()}
+            defaultOpen
+          />,
+        );
+      });
+      const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search icons"]')!;
+      expect(searchInput).not.toBeNull();
+
+      const setSearchValue = async (value: string) => {
+        await act(async () => {
+          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, value);
+          searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+        });
+      };
+
+      // Keyword synonym search ("marketing" matches megaphone)
+      await setSearchValue("marketing");
+      expect(document.querySelector('button[aria-label="Select megaphone icon"]')).not.toBeNull();
+
+      // Space-separated hyphenated name search ("piggy bank" matches piggy-bank)
+      await setSearchValue("piggy bank");
+      const piggyButton = document.querySelector<HTMLButtonElement>('button[aria-label="Select piggy-bank icon"]')!;
+      expect(piggyButton).not.toBeNull();
+      await act(async () => piggyButton.click());
+      expect(onSelectIcon).toHaveBeenCalledWith("piggy-bank");
+
+      // Clear search button resets filter
+      const clearButton = document.querySelector<HTMLButtonElement>('button[aria-label="Clear icon search"]')!;
+      expect(clearButton).not.toBeNull();
+      await act(async () => clearButton.click());
+      expect(searchInput.value).toBe("");
+      expect(document.querySelector('button[aria-label="Select folder icon"]')).not.toBeNull();
+
+      // Non-matching query shows empty state
+      await setSearchValue("zzzz-no-such-icon");
+      expect(document.body.textContent).toContain("No matching icons");
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("caps initial mounted icon buttons and reveals more on scroll or Show more", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <ProjectIconColorPicker
+            icon="folder"
+            color="#6366f1"
+            onSelectIcon={vi.fn()}
+            onSelectColor={vi.fn()}
+            defaultOpen
+          />,
+        );
+      });
+      const grid = document.querySelector<HTMLElement>('[role="group"][aria-label="Project icons"]')!;
+      const countIconButtons = () => grid.querySelectorAll('button[aria-label^="Select "]').length;
+
+      expect(countIconButtons()).toBe(56);
+
+      // Scrolling near the bottom reveals the next batch
+      Object.defineProperty(grid, "scrollHeight", { value: 400, configurable: true });
+      Object.defineProperty(grid, "clientHeight", { value: 224, configurable: true });
+      Object.defineProperty(grid, "scrollTop", { value: 160, configurable: true });
+      await act(async () => {
+        grid.dispatchEvent(new Event("scroll", { bubbles: false }));
+      });
+      expect(countIconButtons()).toBe(112);
+
+      // Clicking "Show more" reveals another batch
+      const showMoreButton = Array.from(grid.querySelectorAll("button")).find((btn) =>
+        btn.textContent?.includes("Show more"),
+      )!;
+      expect(showMoreButton).toBeDefined();
+      await act(async () => {
+        showMoreButton.click();
+      });
+      expect(countIconButtons()).toBe(168);
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
+
+  it("clears the search query on Escape without closing the popover, then closes on a second Escape", async () => {
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    try {
+      await act(async () => {
+        root.render(
+          <ProjectIconColorPicker
+            icon="folder"
+            color="#6366f1"
+            onSelectIcon={vi.fn()}
+            onSelectColor={vi.fn()}
+            defaultOpen
+          />,
+        );
+      });
+      const searchInput = document.querySelector<HTMLInputElement>('input[aria-label="Search icons"]')!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(searchInput, "marketing");
+        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(searchInput.value).toBe("marketing");
+
+      // First Escape clears search and keeps the popover open
+      await act(async () => {
+        searchInput.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      });
+      const inputAfterFirstEscape = document.querySelector<HTMLInputElement>('input[aria-label="Search icons"]');
+      expect(inputAfterFirstEscape).not.toBeNull();
+      expect(inputAfterFirstEscape!.value).toBe("");
+
+      // Second Escape with empty search closes the popover
+      await act(async () => {
+        inputAfterFirstEscape!.dispatchEvent(
+          new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }),
+        );
+      });
+      expect(document.querySelector('input[aria-label="Search icons"]')).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      container.remove();
+    }
+  });
 });

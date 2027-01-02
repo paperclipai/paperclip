@@ -1,4 +1,5 @@
 import { preserveAcceptedRunUsageProjectionSql } from "../usage-receipts.js";
+import { answerDocumentQuestions } from "../document-questions.js";
 import { isContextCompactionRun } from "../context-compaction.js";
 import { isProviderInputLimitError, PROVIDER_INPUT_LIMIT_ERROR_CODE } from "../provider-input-limit.js";
 import { providerFailureFromError } from "../../vendor/paperclip-runner/index.js";
@@ -64,13 +65,18 @@ import { ANTIGRAVITY_SWARM_UNAVAILABLE } from "../antigravity-swarm-refusal.js";
 import { PaperclipRunnerProviderProfileError } from "../native-runtime/provider-profile.js";
 import { NativeRuntimeEligibilityError } from "../native-runtime/runtime-mode.js";
 import { isDotBindingUnavailableReason } from "../dot-runner-broker.js";
+import { DOT_SUBSCRIPTION_EXPIRED, dotSubscriptionExpiredConfiguration, isDotSubscriptionExpiredConfiguration } from "../configuration-incomplete.js";
 import { McpOAuthError } from "../public-mcp/oauth.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES, isHeartbeatRunTerminalStatus } from "./run-lifecycle.js";
 import { ChatControlRecoveryUnresolvedError } from "./queue.js";
 import { readTransientRecoveryContractFromRun, readHeartbeatRunErrorFamily, isTransientWorkspacePreparationCode } from "./retries.js";
 import { isInteractionOwnedTransientSetupCode } from "../failed-preparation-retry.js";
-import { hasPendingChatCompletionOutboxRetry } from "../chat-completion-delivery.js";
-import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError } from "../remote-workspace-transport.js";
+import {
+  CHAT_COMPLETION_SUPERSEDED_CODE,
+  ChatCompletionSupersededError,
+  hasPendingChatCompletionOutboxRetry,
+} from "../chat-completion-delivery.js";
+import { RemoteWorkspacePreparationTimeoutError, REMOTE_WORKSPACE_RESTORE_FAILED_CODE, findRemoteWorkspaceRestoreError, isRemoteWorkspaceGitAuthFailedError, isRemoteWorkspaceGitNetworkFailedError, isRemoteWorkspaceSandboxDiskFullError, readRemoteWorkspaceGitAuthRepoUrl } from "../remote-workspace-transport.js";
 import { isPluginWorkspaceLifecycleChangedError, PLUGIN_WORKSPACE_LIFECYCLE_CHANGED_CODE } from "../plugin-workspace-lifecycle-error.js";
 import { isRemoteWorkspaceAuthorityChangedError, REMOTE_WORKSPACE_AUTHORITY_CHANGED_CODE } from "../remote-workspace-authority-error.js";
 import { escalateRemoteWorkspaceRestoreFailure } from "../remote-workspace-restore-recovery.js";
@@ -81,9 +87,8 @@ import { EnvironmentRunError } from "../environment-run-orchestrator.js";
 import { ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE, findEnvironmentProviderUnavailableError, findTransientEnvironmentRpcUnavailableError } from "../environment-provider-unavailable-error.js";
 import { REPOSITORY_CATALOG_UNAVAILABLE_CODE, findRepositoryCatalogUnavailableError } from "../repository-catalog-unavailable-error.js";
 import { ManagedProjectAuthCheckUnavailableError } from "../managed-project-auth-check-unavailable-error.js";
-import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode, findWorkspaceProviderFailure,
-  findWorkspaceProviderFailureSummary, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_RUNTIME_UPDATING_RETRY,
-  WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
+import { findPermanentWorkspaceProviderFailureCode, findRetryableWorkspaceStorageSetupCode,
+  findWorkspaceProviderFailureSummary, workspaceRuntimeWaitRetry, WORKSPACE_STORAGE_RETRY_CODES } from "../workspace-provider-failure.js";
 import { isRunnerRevisionMismatch, RUNNER_REVISION_MISMATCH_CODE, RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import {
   RUNNER_REVISION_MISMATCH_EXHAUSTED_MESSAGE,
@@ -330,6 +335,7 @@ export interface FailHeartbeatRunInput extends RunCompletionInput {
   nativeRestartRecovery?: NativeRestartRecoveryClaim;
   nativeLeaseOwner?: string;
   nativeResumeClaim?: { leaseOwner: string; attempt: number };
+  preparingNativeResume?: boolean;
   goalCheckpointSession: { current: { params: Record<string, unknown>; displayId: string } | null };
   previousSessionDisplayId: string | null;
   taskSession: TaskSession;
@@ -344,6 +350,7 @@ export interface FailHeartbeatRunSetupInput {
   signal: AbortSignal;
   /** True once a legacy adapter or native dispatch began provider work. */
   providerDispatchStarted: boolean;
+  preparingNativeResume?: boolean;
   /** See FailHeartbeatRunInput.nativeDispatchMayHaveStarted. */
   nativeDispatchMayHaveStarted?: boolean;
   identityRedactor: Pick<ReturnType<typeof createAgentIdentityRedactor>, "redact">;
@@ -361,6 +368,23 @@ function mapErrorInCauseChain<T>(
   return null;
 }
 
+function isChatCompletionSupersededFailure(
+  error: unknown,
+  thrownFailureCause: string | null,
+): boolean {
+  if (thrownFailureCause === CHAT_COMPLETION_SUPERSEDED_CODE) return true;
+  return Boolean(
+    mapErrorInCauseChain(error, (cause) =>
+      cause instanceof ChatCompletionSupersededError ||
+      (typeof cause === "object" &&
+        cause !== null &&
+        (cause as { code?: unknown }).code === CHAT_COMPLETION_SUPERSEDED_CODE)
+        ? true
+        : null,
+    ),
+  );
+}
+
 function findSecretProviderAccessDenied(error: unknown): boolean {
   return Boolean(
     mapErrorInCauseChain(error, (cause) =>
@@ -370,13 +394,20 @@ function findSecretProviderAccessDenied(error: unknown): boolean {
 }
 
 function findGitConnectionFailure(error: unknown) {
-  return mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  const failure = mapErrorInCauseChain(error, (cause) => readGitConnectionFailure(cause));
+  if (failure) return failure;
+  if (!isRemoteWorkspaceSandboxDiskFullError(error) && isRemoteWorkspaceGitAuthFailedError(error)) {
+    return {
+      schemaVersion: 1 as const,
+      provider: "git" as const,
+      operation: "clone" as const,
+      reason: "authentication_failed" as const,
+    };
+  }
+  return null;
 }
 
 function findGitAuthenticationFailureCode(error: unknown): string | null {
-  if (isRemoteWorkspaceGitAuthFailedError(error)) {
-    return "github_auth_required";
-  }
   const failure = findGitConnectionFailure(error);
   return failure?.provider === "git" && failure.reason === "authentication_failed"
     ? "github_auth_required"
@@ -393,6 +424,20 @@ function findConfigurationIncompleteFailure(error: unknown): ConfigurationIncomp
   return mapErrorInCauseChain(error, (value) =>
     value instanceof ConfigurationIncompleteFailure ? value : null,
   );
+}
+
+function findEnvironmentInactiveOrNotFoundFailure(error: unknown): ConfigurationIncompleteFailure | null {
+  return mapErrorInCauseChain(error, (value) => {
+    if (value instanceof EnvironmentRunError && (value.code === "environment_inactive" || value.code === "environment_not_found")) {
+      return new ConfigurationIncompleteFailure(value.message, {
+        configurationIncomplete: {
+          reason: value.code,
+          environmentId: value.environmentId ?? null,
+        },
+      });
+    }
+    return null;
+  });
 }
 
 function findWorkspaceValidationFailure(error: unknown) {
@@ -552,7 +597,7 @@ function mergeAdapterRecoveryMetadata(input: {
 }
 
 type DotConfigurationIncompleteReason =
-  | "dot_subscription_expired"
+  | typeof DOT_SUBSCRIPTION_EXPIRED
   | "dot_pairing_required"
   | "dot_disabled"
   | "dot_config_invalid";
@@ -572,10 +617,16 @@ function dotConfigIncompleteFailure(
     }
   }
   if (!reason) return null;
+  const message = error instanceof Error ? error.message : "Dot configuration is incomplete.";
+  if (reason === DOT_SUBSCRIPTION_EXPIRED) {
+    return new ConfigurationIncompleteFailure(message, {
+      configurationIncomplete: dotSubscriptionExpiredConfiguration(run.companyId, run.agentId),
+    });
+  }
   const actionUrl = reason === "dot_disabled"
     ? "/instance/settings/experimental"
     : `/agents/${run.agentId}/configuration`;
-  return new ConfigurationIncompleteFailure(error instanceof Error ? error.message : "Dot configuration is incomplete.", {
+  return new ConfigurationIncompleteFailure(message, {
     configurationIncomplete: {
       reason,
       companyId: run.companyId,
@@ -1306,6 +1357,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           };
         }
 
+        if (existingRunComment && isConversation(issueContext) && livenessRun.status === "succeeded") {
+          await db.transaction((tx) => answerDocumentQuestions(tx, {
+            id: existingRunComment.id, body: existingRunComment.body, companyId: livenessRun.companyId,
+            agentId: agent.id, runId: livenessRun.id,
+          }));
+        }
+
         await recordRunPresentationDecision(db, { companyId: livenessRun.companyId,
           runId: livenessRun.id, issueId: issueId ?? undefined, decision: presentationDecision });
         await appendRunEvent(livenessRun, {
@@ -1798,7 +1856,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const providerFailure = providerFailureFromError(err);
     let preserveFailedWorkspace = false;
     let runnerRevisionWaitOutcome: string | undefined;
-    let runtimeUpdateWaitScheduled = false;
+    let runtimeWaitScheduled = false;
     let autoRetryScheduled = false;
     const currentUserRedactionOptions = await getCurrentUserRedactionOptions();
     const redactFailureText = (text: string) =>
@@ -1813,7 +1871,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       redactFailureText(err instanceof Error ? err.message : "Unknown adapter failure"), thrownFailureCause);
     const workspaceValidationFailure = findWorkspaceValidationFailure(err);
     const configurationIncompleteFailure =
-      findConfigurationIncompleteFailure(err) ?? dotConfigIncompleteFailure(err, run);
+      findConfigurationIncompleteFailure(err) ??
+      findEnvironmentInactiveOrNotFoundFailure(err) ??
+      dotConfigIncompleteFailure(err, run);
     const recordedRun = await getRun(run.id).catch(() => null);
     const recordedResponsibleUserDenialCode =
       normalizeResponsibleUserDenialCode(recordedRun?.errorCode);
@@ -1880,6 +1940,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       configurationIncompleteFailure?.code ??
       recordedResponsibleUserDenialCode ??
       nativeTerminalFailureCode ??
+      (isChatCompletionSupersededFailure(err, thrownFailureCause) ? CHAT_COMPLETION_SUPERSEDED_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       (runnerRevisionMismatch ? RUNNER_REVISION_MISMATCH_CODE : null) ??
       workspaceStorageRetryCode ??
@@ -2012,6 +2073,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       deferFailedStatusBroadcast
         ? setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions, {
             deferLiveStatusBroadcast: true,
+            preparingNativeResume: input.preparingNativeResume,
           })
         : setRunStatusIfRunning(run.id, failureOutcome, failedRunPatch, failedRunReportOptions),
     );
@@ -2090,11 +2152,13 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run),
       keepIdleOnFailure:
         autoRetryScheduled ||
+        isDotSubscriptionExpiredConfiguration(configurationIncompleteFailure?.resultJson.configurationIncomplete) ||
+        failureErrorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
         Boolean(nonRetryablePreflightCode) ||
         Boolean(permanentWorkspaceProviderCode) ||
         isWorkspaceSyncConflictFailure(thrownMessage) ||
         runnerRevisionWaitOutcome === "scheduled" ||
-        runtimeUpdateWaitScheduled,
+        runtimeWaitScheduled,
     });
     try {
       await setWakeupStatus(run.wakeupRequestId, "failed", {
@@ -2184,20 +2248,16 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           candidate?.outcome === "not_scheduled" &&
           "errorCode" in candidate &&
           candidate.errorCode === "chat_completion_outbox_owns_retry";
+        const runtimeWait = workspaceRuntimeWaitRetry(livenessRun.errorCode);
         const workspaceStorageWait = storageWait !== null || runnerRevisionWait !== null ? null
           : livenessRun.errorCode !== null && WORKSPACE_STORAGE_RETRY_CODES.has(livenessRun.errorCode)
             && (nativeTerminalFailureCode === null || WORKSPACE_STORAGE_RETRY_CODES.has(nativeTerminalFailureCode))
-            ? await (livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-              ? scheduleBoundedRetryForRun(livenessRun, agent, WORKSPACE_RUNTIME_UPDATING_RETRY)
-              : scheduleBoundedRetryForRun(livenessRun, agent)
-            ).catch((retryError) => {
+            ? await (runtimeWait ? scheduleBoundedRetryForRun(livenessRun, agent, runtimeWait) : scheduleBoundedRetryForRun(livenessRun, agent)).catch((retryError) => {
               logger.warn({ err: retryError, runId: livenessRun.id }, "failed to schedule a bounded retry after a plugin workspace storage failure");
               return null;
             })
             : null;
-        runtimeUpdateWaitScheduled =
-          livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE &&
-          workspaceStorageWait?.outcome === "scheduled";
+        runtimeWaitScheduled = runtimeWait !== null && workspaceStorageWait?.outcome === "scheduled";
         const nativePreDispatchRetry = storageWait !== null || runnerRevisionWait !== null || workspaceStorageWait !== null ? null
           : !stoppedDuringFailure && predecessorRetirementFallback
             ? await schedulePredecessorRetirementFallbackRetry(livenessRun, agent, predecessorRetirementFallback)
@@ -2227,6 +2287,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           && runnerRevisionWait?.outcome !== "scheduled" && runnerRevisionWait?.outcome !== "retry_exhausted"
           && workspaceStorageWait?.outcome !== "scheduled" && workspaceStorageWait?.outcome !== "retry_exhausted"
           && nativePreDispatchRetry === null
+          && livenessRun.errorCode !== CHAT_COMPLETION_SUPERSEDED_CODE
           && !(predecessorRetirementFallback && !stoppedDuringFailure)) {
           fallbackRetry = await scheduleInteractionContinuationInfrastructureRetryIfEligible(
             livenessRun,
@@ -2279,6 +2340,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
             || workspaceStorageWait?.outcome === "scheduled" || workspaceStorageWait?.outcome === "retry_exhausted"
             || nativePreDispatchRetry?.outcome === "scheduled"
             || nativePreDispatchTaskWait
+            || livenessRun.errorCode === CHAT_COMPLETION_SUPERSEDED_CODE
             || chatCompletionOutboxRetryPending,
         });
         await handleIssueReviewPathDisposition(livenessRun);
@@ -2429,6 +2491,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     );
     const configurationIncompleteSetupFailure =
       findConfigurationIncompleteFailure(outerErr) ??
+      findEnvironmentInactiveOrNotFoundFailure(outerErr) ??
       dotConfigIncompleteFailure(outerErr, run);
     const unresolvedBaseRefSetupFailure = isUnresolvedWorkspaceBaseRefError(
       outerErr,
@@ -2477,7 +2540,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ? findPluginRunnerTaskCleanupPendingError(outerErr) : null;
     // Retryable pre-dispatch workspace storage failures (`storage_pending` and
     // `remote_incomplete`) retry the same workspace within the bootstrap budget;
-    // an updating runtime (`runtime_updating`) waits in its own lane.
+    // an updating runtime (`runtime_updating`) or a provider without free
+    // capacity (`capacity_unavailable`) waits in its own lane.
     const workspaceStorageRetryCode = !providerDispatchStarted && run.runtimeMode === "legacy"
       && run.nativeSessionId === null && run.runnerInstanceId === null
       ? findRetryableWorkspaceStorageSetupCode(outerErr) : null;
@@ -2542,6 +2606,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       (isAiProviderBudgetExhaustedError(outerErr) ? AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialExhaustedError(outerErr) ? CLOUD_TRIAL_EXHAUSTED_ERROR_CODE : null) ??
       (isCloudTrialWorkRequiresModelError(outerErr) ? CLOUD_TRIAL_WORK_REQUIRES_MODEL_ERROR_CODE : null) ??
+      (isChatCompletionSupersededFailure(outerErr, thrownFailureCause) ? CHAT_COMPLETION_SUPERSEDED_CODE : null) ??
       (controllerLeaseLost && !ownedAiSelectionRejection ? CONTROLLER_LEASE_LOST_FAILURE_CODE : null) ??
       (storageUnavailable ? STORAGE_UNAVAILABLE_CODE : null) ??
       remoteWorkspacePreparationTimeout?.code ??
@@ -2594,7 +2659,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
     const remoteWorkspaceRestoreRetry = setupFailureErrorCode === REMOTE_WORKSPACE_RESTORE_FAILED_CODE
       && Boolean(remoteWorkspaceRestoreFailure?.retryable);
     // Bounded kind and reason only: a workspace provider's own text never crosses into Core.
-    const workspaceProviderFailure = findWorkspaceProviderFailure(outerErr)?.summary() ?? null;
+    const workspaceProviderFailure = findWorkspaceProviderFailureSummary(outerErr);
     // A wrapped query error hides its driver cause (for example
     // CONNECTION_CLOSED or SQLSTATE 53300). Log the bounded code only.
     const causeCode = outerErr instanceof Error ? (outerErr.cause as { code?: unknown } | undefined)?.code : undefined;
@@ -2643,6 +2708,9 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
           )
         : null);
     const connectionFailure = findGitConnectionFailure(outerErr);
+    const connectionFailureRepoUrl = connectionFailure
+      ? readRemoteWorkspaceGitAuthRepoUrl(outerErr)
+      : null;
     const setupFailureResultJson = {
       ...setupFailureDetails,
       ...(isAiProviderBudgetExhaustedError(outerErr)
@@ -2660,6 +2728,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(effectiveProviderFailure ? { providerFailure: { ...effectiveProviderFailure,
         message: redactCurrentUserText(identityRedactor.redact(effectiveProviderFailure.message), currentUserRedactionOptions) } } : {}),
       ...(connectionFailure ? { connectionFailure } : {}),
+      ...(connectionFailureRepoUrl ? { repoUrl: connectionFailureRepoUrl } : {}),
       ...(pluginTaskError ? { pluginTaskError } : {}),
       ...(resolvedEnvironmentProviderUnavailable?.environmentId ? { environmentProvider: {
         environmentId: resolvedEnvironmentProviderUnavailable.environmentId,
@@ -2710,7 +2779,8 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       ...(runnerRevisionRetry ? { runnerRevisionRetry: "pending" as const } : {}),
       ...(environmentProviderRetry ? { environmentProviderRetry: "pending" as const } : {}),
       ...(remoteWorkspaceRestoreRetry ? { remoteWorkspaceRestoreRetry: "pending" as const } : {}),
-    }, { setupFailure: true, deferLiveStatusBroadcast: true }).catch(() => ({ run: null, updated: false as const }));
+    }, { setupFailure: true, deferLiveStatusBroadcast: true, preparingNativeResume: input.preparingNativeResume })
+      .catch(() => ({ run: null, updated: false as const }));
     let setupRetryScheduled = false;
     let broadcastSetupRun: Run | null = setupFailureWrite.updated ? setupFailureWrite.run : null;
     try {
@@ -2803,18 +2873,23 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
               logger.error({ err: escalationError, runId: livenessRun.id }, "failed to record a recovery action for a remote workspace restore failure");
             });
           }
-        } else if (livenessRun.errorCode !== PROJECT_ACCESS_DENIED && !reviewedChatBindingDenied) {
+        } else if (
+          livenessRun.errorCode !== PROJECT_ACCESS_DENIED &&
+          livenessRun.errorCode !== CHAT_COMPLETION_SUPERSEDED_CODE &&
+          !reviewedChatBindingDenied
+        ) {
           // An accepted interaction keeps its own continuation retry, which
           // carries the interaction and escalates on exhaustion.
           const interactionOwnsRetry = isInteractionOwnedTransientSetupCode(livenessRun.errorCode)
             && isResolvedInteractionContinuationWakeContext(livenessRun.contextSnapshot);
+          const runtimeWait = workspaceRuntimeWaitRetry(livenessRun.errorCode);
           const retry = await (isTransientWorkspacePreparationCode(livenessRun.errorCode) && !interactionOwnsRetry
             ? livenessRun.errorCode === RUNNER_REVISION_MISMATCH_CODE
               ? scheduleBoundedRetryForRun(livenessRun, failedAgent, RUNNER_REVISION_MISMATCH_RETRY)
               : livenessRun.errorCode === STORAGE_UNAVAILABLE_CODE
                 ? scheduleBoundedRetryForRun(livenessRun, failedAgent, STORAGE_UNAVAILABLE_RETRY)
-                : livenessRun.errorCode === WORKSPACE_RUNTIME_UPDATING_CODE
-                  ? scheduleBoundedRetryForRun(livenessRun, failedAgent, WORKSPACE_RUNTIME_UPDATING_RETRY)
+                : runtimeWait
+                  ? scheduleBoundedRetryForRun(livenessRun, failedAgent, runtimeWait)
                   : scheduleBoundedRetryForRun(livenessRun, failedAgent)
             : scheduleNativePreDispatchRetry(livenessRun, failedAgent).then(nativeRetry => nativeRetry
               ?? scheduleInteractionContinuationInfrastructureRetryIfEligible(livenessRun, failedAgent))
@@ -2855,6 +2930,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
       await releaseIssueExecutionAndPromote(livenessRun, {
         suppressImmediateRecovery: storageWaitScheduled || nativePreDispatchRetryScheduled ||
           chatCompletionOutboxRetryPending ||
+          livenessRun.errorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
           readNonEmptyString(
             parseObject(livenessRun.contextSnapshot).goalControlRequestId,
           ) !== null ||
@@ -2906,6 +2982,7 @@ export function createHeartbeatRunCompletion(db: Db, dependencies: HeartbeatRunC
         // misleading agent-wide error for the same rejected chat turn.
         keepIdleOnFailure:
           Boolean(nonRetryablePreflightCode) ||
+          setupFailureErrorCode === CHAT_COMPLETION_SUPERSEDED_CODE ||
           controllerLeaseLost ||
           setupRetryScheduled ||
           setupFailureErrorCode === AI_PROVIDER_BUDGET_EXHAUSTED_ERROR_CODE,

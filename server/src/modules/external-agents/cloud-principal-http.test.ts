@@ -406,6 +406,7 @@ describe("Dot private principal HTTP+real crypto UNIT; controlled OAuth/identity
         .send(body);
       expect(response.status).toBe(400);
       expect(response.body).toEqual({ error: "invalid_grant" });
+      expect(response.headers["x-paperclip-principal-decision"]).toBe("denied-v1");
       expect(f.authenticate).toHaveBeenCalledTimes(1);
     },
   );
@@ -426,6 +427,27 @@ describe("Dot private principal HTTP+real crypto UNIT; controlled OAuth/identity
         ).status,
       ).toBe(503);
       expect(f.authenticate).toHaveBeenCalledTimes(1);
+    },
+  );
+  it.each(["current", "replaced", "expired", "unavailable"])(
+    "returns a token denial only under current authority (%s)",
+    async (state) => {
+      const f = fixture();
+      f.authenticate.mockImplementationOnce(async () => {
+        if (state === "replaced") f.change({ instanceId: "replacement" });
+        if (state === "expired") f.expire();
+        if (state === "unavailable") throw new Error("private-detail");
+        throw new McpOAuthError("invalid_token", "private-detail", 401);
+      });
+      const response = await request(f.app)
+        .post(dotPrincipalControlPath)
+        .set(CLOUD_CONTROL_HEADER, f.assertion())
+        .send(body);
+      expect(response.status).toBe(state === "current" ? 401 : 503);
+      expect(response.body).toEqual({
+        error: state === "current" ? "invalid_token" : "temporarily_unavailable",
+      });
+      expect(response.headers["x-paperclip-principal-decision"]).toBe(state === "current" ? "denied-v1" : undefined);
     },
   );
   it("fences expiry after OAuth and preserves original owner rejection safely", async () => {

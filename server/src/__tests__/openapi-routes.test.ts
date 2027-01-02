@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import request from "supertest";
 import { describe, expect, it } from "vitest";
-import { LINK_PREVIEW_BATCH_LIMIT, MUSE_ASSET_VERSION, MUSE_PUBLIC_ROUTES } from "@paperclipai/shared";
+import { LINK_PREVIEW_BATCH_LIMIT, MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION, MUSE_PUBLIC_ROUTES } from "@paperclipai/shared";
 import { COMPANY_IMPORT_TRANSFERS_ROUTE_PATH } from "@paperclipai/shared/company-import-transfer";
 import { errorHandler } from "../middleware/index.js";
 import { buildOpenApiSpec, openApiRoutes, applyPluginSettingsVisibility, buildOpenApiDocument } from "../routes/openapi.js";
@@ -46,6 +46,8 @@ const apiPrefixes: Record<string, string> = {
   "chat-channels.ts": "/api",
   "slack-tools.ts": "/api",
   "microsoft-teams-tools.ts": "/api",
+  "discord-tools.ts": "/api",
+  "telegram-tools.ts": "/api",
   "email.ts": "/api",
   "cloud-inference.ts": "/api",
   "onboarding-telemetry.ts": "/api",
@@ -113,6 +115,7 @@ const apiPrefixes: Record<string, string> = {
   "sidebar-preferences.ts": "/api",
   "recent-tasks.ts": "/api",
   "records.ts": "/api",
+  "records-document-review.ts": "/api",
   "records-export.ts": "/api",
   "records-history.ts": "/api",
   "records-trust.ts": "/api",
@@ -476,6 +479,8 @@ describe("openapi routes", () => {
       ["/api/agent-setup-progress/{id}/items/{key}", "post"],
       ["/api/agent-setup-progress/{id}/finish", "post"],
       ["/api/agent-setup-progress/{id}/oauth-client", "post"],
+      ["/api/agent-setup-progress/{id}/github-app", "post"],
+      ["/api/agent-setup-progress/{id}/discord-bot", "post"],
     ] as const) {
       const operation = spec.paths[path][method];
       expect(operation.security, `${method} ${path}`).toEqual([{ AgentSetupTokenAuth: [] }]);
@@ -1576,7 +1581,26 @@ describe("openapi routes", () => {
       expect(operation.responses["403"]).toBeDefined();
     }
     expect(spec.paths[base].post.responses["201"]).toBeDefined();
-    expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum).toEqual([MUSE_ASSET_VERSION]);
+    const pickup = spec.paths[`${base}/pickup`];
+    const reconcileReads = spec.paths[`${base}/reconcile-reads`].post;
+    for (const operation of [pickup.get, pickup.post, reconcileReads]) {
+      expect(operation["x-paperclip-authorization"]).toEqual({ actor: "board", sessionBound: true });
+      expect(operation.security).toEqual([{ BoardSessionAuth: [] }]);
+      expect(operation.responses["409"]).toBeDefined();
+    }
+    const [task, message] = pickup.post.requestBody.content["application/json"].schema.oneOf;
+    expect(task.required).toContain("confirm");
+    expect(task.properties.expectedChat).toBeUndefined();
+    expect(message.required).toEqual(expect.arrayContaining(["kind", "expectedChat", "confirm"]));
+    expect(message.properties.expectedChat.required).toEqual(expect.arrayContaining(["commentId", "digest"]));
+    expect(reconcileReads.requestBody.content["application/json"].schema).toMatchObject({
+      additionalProperties: false, required: expect.arrayContaining(["boundary", "expectedRevision", "reviewId", "confirm"]),
+    });
+    expect(reconcileReads.responses["204"]).toBeDefined();
+    expect(spec.paths[base].post.responses["201"].content["application/json"].schema.properties.assetVersion.enum)
+      .toEqual([MUSE_ASSET_VERSION, MUSE_TASK_ACCESS_ASSET_VERSION]);
+    expect(spec.paths[base].post.requestBody.content["application/json"].schema.oneOf)
+      .toContainEqual(expect.objectContaining({ required: expect.arrayContaining(["freshSetup", "confirm"]) }));
     expect(spec.paths[`${base}/revoke`].post.responses["204"]).toBeDefined();
     expect(spec.paths[`${base}/qualification`].delete.responses["204"]).toBeDefined();
     expect(spec.paths[`${base}/qualification`].get.parameters).toEqual(expect.arrayContaining([
@@ -1594,6 +1618,9 @@ describe("openapi routes", () => {
       expect(method["x-paperclip-authorization"]).toEqual({ actor: "board" });
     }
     expect(invitation.post.requestBody.content["application/json"].schema.required).toContain("name");
+    const response = binding.get.responses["200"].content["application/json"].schema;
+    expect(response.properties.binding.properties.pairingOperatorId).toMatchObject({ type: "string" });
+    expect(response.properties.binding.required).not.toContain("pairingOperatorId");
     expect(binding.delete.requestBody.content["application/json"].schema.required).toContain("bindingId");
   });
 
@@ -1606,8 +1633,20 @@ describe("openapi routes", () => {
     }
     expect(invitations.post.requestBody.content["application/json"].schema.additionalProperties).toBe(false);
     const base = "/api/companies/{companyId}/agents/{agentId}/dot-binding";
+    const state = spec.paths[base].get.responses["200"].content["application/json"].schema;
+    expect(state.properties.binding.properties.pairingOperatorId).toMatchObject({ type: "string" });
+    expect(state.properties.binding.required).not.toContain("pairingOperatorId");
+    expect(state.properties.binding.properties.setupVerification).toMatchObject({ type: "string", enum: ["available", "operator_required", "reconnect"] });
+    expect(state.properties.binding.required).not.toContain("setupVerification");
+    expect(state.properties.binding.properties.subscriptionRenewalOperatorId).toMatchObject({ type: "string" });
+    expect(state.properties.binding.required).not.toContain("subscriptionRenewalOperatorId");
     expect(spec.paths[base].post.requestBody.content["application/json"].schema.properties.replaceBindingId).toMatchObject({ type: "string", format: "uuid" });
     expect(spec.paths[base + "/event-test"].post.requestBody.content["application/json"].schema.properties.bindingId).toMatchObject({ type: "string", format: "uuid" });
+    const disconnect = spec.paths[base].delete;
+    expect(disconnect.parameters).toContainEqual(expect.objectContaining({
+      name: "expectedBindingId", in: "query", required: false, schema: expect.objectContaining({ type: "string", format: "uuid" }),
+    }));
+    expect(disconnect.responses["409"]).toBeDefined();
   });
 
   it("documents project environment compatibility and creation selection", () => {

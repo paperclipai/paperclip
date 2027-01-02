@@ -1,6 +1,16 @@
 import { expect, it } from "vitest";
 import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "./grok-bot-setup-prompt";
 
+it.each(["Night Shift", "Grok".padEnd(100, "x")])("keeps the renewal instruction visible in Grok Activity (case %#)", botName => {
+  const observedParagraphCutoff = 512;
+  const prompt = buildGrokRoutinePrompt("819a59d5-c7b1-4ec3-8100-dbfd2e72799e", botName);
+
+  expect(prompt).toContain("renew before expiry");
+  for (const paragraph of prompt.split("\n\n")) {
+    expect(paragraph.length).toBeLessThan(observedParagraphCutoff);
+  }
+});
+
 it("acknowledges a scoped wake before reading or working on any offer", () => {
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
 

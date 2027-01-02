@@ -8,9 +8,9 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 
 ## Baseline Counts
 
-- Skill/reference headings: 162
+- Skill/reference headings: 164
 - Eval cases: 103 across 16 groups
-- Total normative rows: 265
+- Total normative rows: 267
 - Legacy MCP aliases folded into normative rows: 43
 
 | Eval group | Cases |
@@ -153,8 +153,8 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/api-reference.md:approvals-costs-activity-dashboard:1614 | optional_agent_tool | skills/paperclip/references/api-reference.md:1614 |
 | skill:skills/paperclip/references/api-reference.md:secrets:1636 | optional_agent_tool | skills/paperclip/references/api-reference.md:1636 |
 | skill:skills/paperclip/references/api-reference.md:agent-secret-proposals:1649 | optional_agent_tool | skills/paperclip/references/api-reference.md:1649 |
-| skill:skills/paperclip/references/api-reference.md:agent-secret-access:1749 | optional_agent_tool | skills/paperclip/references/api-reference.md:1749 |
-| skill:skills/paperclip/references/api-reference.md:common-mistakes:1789 | optional_agent_tool | skills/paperclip/references/api-reference.md:1789 |
+| skill:skills/paperclip/references/api-reference.md:agent-secret-access:1753 | optional_agent_tool | skills/paperclip/references/api-reference.md:1753 |
+| skill:skills/paperclip/references/api-reference.md:common-mistakes:1793 | optional_agent_tool | skills/paperclip/references/api-reference.md:1793 |
 | skill:skills/paperclip/references/artifacts.md:generated-artifacts-and-work-products:1 | always_agent_tool | skills/paperclip/references/artifacts.md:1 |
 | skill:skills/paperclip/references/artifacts.md:workspace-only-file-references:15 | optional_agent_tool | skills/paperclip/references/artifacts.md:15 |
 | skill:skills/paperclip/references/company-skills.md:company-skills-workflow:1 | optional_agent_tool | skills/paperclip/references/company-skills.md:1 |
@@ -173,6 +173,8 @@ The skill/reference inventory and eval cases are the only normative behavior sou
 | skill:skills/paperclip/references/issue-documents.md:issue-documents-through-the-api:1 | always_agent_tool | skills/paperclip/references/issue-documents.md:1 |
 | skill:skills/paperclip/references/issue-documents.md:create-a-document:8 | always_agent_tool | skills/paperclip/references/issue-documents.md:8 |
 | skill:skills/paperclip/references/issue-documents.md:update-or-resolve-an-unclear-write:49 | optional_agent_tool | skills/paperclip/references/issue-documents.md:49 |
+| skill:skills/paperclip/references/issue-documents.md:comments-and-suggestions:60 | always_agent_tool | skills/paperclip/references/issue-documents.md:60 |
+| skill:skills/paperclip/references/issue-documents.md:document-formatting:89 | always_agent_tool | skills/paperclip/references/issue-documents.md:89 |
 | skill:skills/paperclip/references/issue-workspaces.md:issue-workspace-runtime-controls:1 | optional_agent_tool | skills/paperclip/references/issue-workspaces.md:1 |
 | skill:skills/paperclip/references/issue-workspaces.md:discover-the-workspace:5 | optional_agent_tool | skills/paperclip/references/issue-workspaces.md:5 |
 | skill:skills/paperclip/references/issue-workspaces.md:choose-files-and-repositories:23 | optional_agent_tool | skills/paperclip/references/issue-workspaces.md:23 |

@@ -1,15 +1,31 @@
 import { and, asc, eq, gt, inArray, isNotNull, isNull, notExists, or, sql } from "drizzle-orm";
-import { heartbeatRuns, nativeRunFinalizations, museAgentBindings as bindings, museRunnerAssignments as assignments,
+import { heartbeatRuns, nativeRunFinalizations, subscribeDatabaseWork, museAgentBindings as bindings, museRunnerAssignments as assignments,
   museRunnerOperations as operations, externalAgentHolds as holds, type Db } from "@paperclipai/db";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-work-notifications.js";
 import type { ExternalAdmissionTransaction } from "./admission.js";
+import { notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { createReceiptSignals } from "./receipt-signals.js";
 
 export type ExternalAgentSettlementScope = { companyId: string; bindingId?: string; runId?: string; issueId?: string };
 
-export function notifyExternalAgentSettlement(tx: object, scope?: ExternalAgentSettlementScope) {
-  return notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, scope ? JSON.stringify({
+function settlementHint(scope: ExternalAgentSettlementScope) {
+  return JSON.stringify({
     companyId: scope.companyId, bindingId: scope.bindingId, runId: scope.runId, issueId: scope.issueId,
-  }) : "*");
+  });
+}
+
+export function notifyExternalAgentSettlement(tx: object, scope?: ExternalAgentSettlementScope) {
+  return notifyDeliveryWork(tx, DELIVERY_QUEUES.museMaintenance, scope ? settlementHint(scope) : "*");
+}
+
+export function observeMuseBindingSettlement(db: Db, companyId: string, bindingId: string) {
+  const hint = settlementHint({ companyId, bindingId });
+  const signals = createReceiptSignals();
+  const observer = signals.observe(hint);
+  const unsubscribe = subscribeDatabaseWork(db, DELIVERY_QUEUES.museMaintenance, (event, hints) => {
+    if (event === "settled" && hints?.has(hint)) signals.committed(hint);
+  });
+  return { wait: observer.wait, unsubscribe() { unsubscribe(); observer.close(); } };
 }
 
 // Disconnect can beat the maintenance pass that releases a successful result.
@@ -46,13 +62,30 @@ export async function releaseCommittedMuseResult(
   return true;
 }
 
+function releasableMuseHold(assignment: typeof assignments | typeof assignments.$inferSelect) {
+  return and(eq(holds.bindingId, assignment.bindingId), eq(holds.bindingGeneration, assignment.bindingGeneration),
+    eq(holds.runId, assignment.runId), isNull(holds.stopBoundary), eq(holds.nativeEffectsUnknown, false));
+}
+
+export async function releaseSettledMuseWorker(tx: ExternalAdmissionTransaction, binding: typeof bindings.$inferSelect,
+  assignment: typeof assignments.$inferSelect) {
+  const [hold] = await tx.select({ id: holds.id, workerUnknown: holds.workerUnknown }).from(holds).where(and(
+    eq(holds.provider, "muse"), eq(holds.companyId, binding.companyId), eq(holds.agentId, binding.agentId),
+    eq(holds.assignmentId, assignment.id), isNull(holds.releasedAt), releasableMuseHold(assignment),
+  )).for("update");
+  if (!hold) return;
+  if (hold.workerUnknown) await notifyWaitingMuseRuns(tx, binding);
+  const now = new Date();
+  await tx.update(holds).set({ workerUnknown: false, releasedAt: now, updatedAt: now }).where(eq(holds.id, hold.id));
+}
+
 export function pendingMuseTerminalAssignmentCondition() {
   const unknown = sql`exists(select 1 from ${operations} where ${operations.assignmentId} = ${assignments.id}
     and ${operations.status} in ('unknown', 'dispatched', 'pending'))`;
   const unsettledHold = sql`exists(select 1 from ${holds} where ${holds.provider} = 'muse'
     and ${holds.assignmentId} = ${assignments.id} and ${holds.companyId} = ${assignments.companyId}
     and ${holds.agentId} = ${assignments.agentId} and ${holds.releasedAt} is null
-    and (${heartbeatRuns.status} <> 'succeeded' or ${unknown} or not ${holds.nativeEffectsUnknown}))`;
+    and (${heartbeatRuns.status} <> 'succeeded' or ${unknown} or ${releasableMuseHold(assignments)}))`;
   return and(inArray(heartbeatRuns.status, ["succeeded", "failed", "cancelled", "timed_out", "interrupted"]),
     or(inArray(assignments.status, ["offered", "claimed", "accepted"]),
       and(eq(assignments.status, "settled"), isNotNull(assignments.acceptedResultAt),

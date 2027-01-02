@@ -283,10 +283,27 @@
         {
           "if": { "properties": { "eventType": { "const": "runtime.rich_event" } } },
           "then": {
+            "description": "A null turnId is admitted only for a delegation event about a background workflow that is still running after its turn. runnerd records it while it waits for the provider's own next turn and drops it otherwise.",
             "properties": {
               "runId": { "type": "string" },
-              "turnId": { "type": "string" },
+              "turnId": { "type": ["string", "null"] },
               "payload": { "$ref": "#/$defs/richEvent" }
+            },
+            "if": { "properties": { "turnId": { "type": "null" } } },
+            "then": {
+              "properties": {
+                "payload": {
+                  "type": "object",
+                  "properties": {
+                    "eventType": { "enum": ["delegation.started", "delegation.updated", "delegation.completed"] },
+                    "payload": {
+                      "type": "object",
+                      "required": ["workflow"],
+                      "properties": { "workflow": { "type": "object" } }
+                    }
+                  }
+                }
+              }
             }
           }
         },
@@ -338,7 +355,7 @@
       "additionalProperties": false
     },
     "backgroundTasks": {
-      "description": "Claude's live background tasks, carried on a completed runtime.turn_terminal payload and on a session.snapshot result taken with no active turn. The sidecar sends it only when it knows the count. An absent value means unknown, and runnerd then restarts the provider as before. runnerd keeps the provider between turns only for exactly {\"live\": 0}.",
+      "description": "Claude's live background shells and workflows, carried on a completed runtime.turn_terminal payload and on a session.snapshot result taken with no active turn. The sidecar sends it only when it knows the count. An absent value means unknown, and runnerd then restarts the provider as before. runnerd keeps the provider between turns only for exactly {\"live\": 0}.",
       "type": "object",
       "properties": {
         "live": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }

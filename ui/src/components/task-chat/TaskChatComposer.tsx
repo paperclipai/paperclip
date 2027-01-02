@@ -26,6 +26,7 @@ import { taskChatComposerSurfaceClasses } from "./composer-surface";
 import { useComposerStop } from "@/hooks/useComposerStop";
 import { useComposerSubmitKey } from "@/hooks/useComposerSubmitKey";
 import { useAgentPrewarm, useMentionedSkillKeys } from "@/hooks/useAgentPrewarm";
+import { composerSubmitKeyLabel } from "@/lib/composer-submit";
 import { isSelectionInsideList } from "@/lib/list-selection";
 import { useStreamlinedTaskChatPresentation } from "./presentation-mode";
 import {
@@ -2050,6 +2051,20 @@ export function TaskChatComposer({
         className={taskChatComposerSurfaceClasses(mobile, streamlined, isCompact)}
         onPointerDownCapture={markPointerInsideSurface}
         onMouseDownCapture={markPointerInsideSurface}
+        onFocusCapture={(e) => {
+          if (!mobile || !takeoverVisible || takeoverCollapsed) return;
+          const target = e.target;
+          if (!(target instanceof HTMLElement)) return;
+          if (
+            target instanceof HTMLInputElement &&
+            (target.type === "file" || target.type === "checkbox" || target.type === "radio" || target.type === "button" || target.type === "submit")
+          ) {
+            return;
+          }
+          if (target.matches("textarea, input, [contenteditable='true']") || target.closest("[contenteditable='true']")) {
+            setTakeoverCollapsed(true);
+          }
+        }}
         onBlurCapture={(e) => {
           if (pointerInsideSurfaceRef.current) return;
           const nextTarget = e.relatedTarget as Node | null;
@@ -2492,7 +2507,7 @@ export function TaskChatComposer({
                       ? "Waiting for upload to finish"
                       : uploadFailed
                         ? "Remove the failed attachment to send"
-                        : `${creation?.submitLabel ?? "Send"} (${submitKey === "mod-enter" ? "⌘/Ctrl+Enter" : "Enter"})`
+                        : `${creation?.submitLabel ?? "Send"} (${composerSubmitKeyLabel(submitKey)})`
               }
               aria-label={
                 showStop

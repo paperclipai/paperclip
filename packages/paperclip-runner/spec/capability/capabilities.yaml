@@ -1694,9 +1694,9 @@
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-access:1749",
+      "id": "skill:skills/paperclip/references/api-reference.md:agent-secret-access:1753",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1749",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1753",
       "title": "Agent secret access",
       "expectedSemantics": "Skill guidance headed “Agent secret access”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1705,13 +1705,13 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1749"
+        "skill:skills/paperclip/references/api-reference.md:1753"
       ]
     },
     {
-      "id": "skill:skills/paperclip/references/api-reference.md:common-mistakes:1789",
+      "id": "skill:skills/paperclip/references/api-reference.md:common-mistakes:1793",
       "sourceKind": "skill_heading",
-      "sourceAnchor": "skills/paperclip/references/api-reference.md:1789",
+      "sourceAnchor": "skills/paperclip/references/api-reference.md:1793",
       "title": "Common Mistakes",
       "expectedSemantics": "Skill guidance headed “Common Mistakes”.",
       "primaryDisposition": "optional_agent_tool",
@@ -1720,7 +1720,7 @@
         "control_plane_invariant"
       ],
       "evidenceIds": [
-        "skill:skills/paperclip/references/api-reference.md:1789"
+        "skill:skills/paperclip/references/api-reference.md:1793"
       ]
     },
     {
@@ -1991,6 +1991,36 @@
       ],
       "evidenceIds": [
         "skill:skills/paperclip/references/issue-documents.md:49"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/issue-documents.md:comments-and-suggestions:60",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/issue-documents.md:60",
+      "title": "Comments and suggestions",
+      "expectedSemantics": "Skill guidance headed “Comments and suggestions”.",
+      "primaryDisposition": "always_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/issue-documents.md:60"
+      ]
+    },
+    {
+      "id": "skill:skills/paperclip/references/issue-documents.md:document-formatting:89",
+      "sourceKind": "skill_heading",
+      "sourceAnchor": "skills/paperclip/references/issue-documents.md:89",
+      "title": "Document formatting",
+      "expectedSemantics": "Skill guidance headed “Document formatting”.",
+      "primaryDisposition": "always_agent_tool",
+      "requiredGrants": [],
+      "assertionClasses": [
+        "control_plane_invariant"
+      ],
+      "evidenceIds": [
+        "skill:skills/paperclip/references/issue-documents.md:89"
       ]
     },
     {

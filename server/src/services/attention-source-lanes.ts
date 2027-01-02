@@ -18,6 +18,7 @@ import {
   filterReadableAgentIdsForAttention,
   loadBudgetIncidentLane,
   loadErroredAgentLane,
+  type PreloadedAttentionAgentRow,
 } from "./attention-agent-budget-lanes.js";
 import type { AuthorizationActor } from "./authorization.js";
 import { evaluateAgentInvokability } from "./agent-invokability.js";
@@ -119,7 +120,6 @@ export type AttentionSourceLaneOptions = {
   dismissals: ReadonlyMap<string, unknown>;
   timing: AttentionReadTiming;
   summaryOnly: boolean;
-  countsOnly: boolean;
   includeQueues: boolean;
   includeApprovals: boolean;
   includeAllSources: boolean;
@@ -454,7 +454,11 @@ function extractProviderHoldRunIds(recoveryRows: readonly RecoveryLaneRow[]) {
     row.cause === "native_provider_usage_limit" && typeof row.evidence?.runId === "string" && UUID_RE.test(row.evidence.runId) ? [row.evidence.runId] : []);
 }
 
-async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPromise: ReturnType<typeof loadRecoveryLane>) {
+async function loadFailedRunLane(
+  options: AttentionSourceLaneOptions,
+  recoveryPromise: ReturnType<typeof loadRecoveryLane>,
+  preloadedAgentsPromise?: Promise<readonly PreloadedAttentionAgentRow[]>,
+) {
   const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
   if (!includeAllSources) {
     return {
@@ -475,11 +479,13 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPr
     const holdRunIds = new Set(extractProviderHoldRunIds(recoveryRows));
     let failedRows = [...exhausted, ...scheduled];
     if (options.actor && failedRows.length > 0) {
+      const preloadedAgents = preloadedAgentsPromise ? await preloadedAgentsPromise : undefined;
       const readableAgentIds = await filterReadableAgentIdsForAttention(
         readDb,
         companyId,
         options.actor,
         failedRows.map((row) => row.agentId),
+        preloadedAgents,
       );
       failedRows = failedRows.filter((row) => readableAgentIds.has(row.agentId));
     }
@@ -501,10 +507,21 @@ async function loadFailedRunLane(options: AttentionSourceLaneOptions, recoveryPr
   });
 }
 
-export async function loadCompanyAgents(readDb: Db, companyId: string) {
+export async function loadCompanyAgents(readDb: Db, companyId: string): Promise<PreloadedAttentionAgentRow[]> {
   return readDb.select({
-    id: agents.id, companyId: agents.companyId, name: agents.name,
-    role: agents.role, reportsTo: agents.reportsTo, status: agents.status,
+    id: agents.id,
+    companyId: agents.companyId,
+    name: agents.name,
+    role: agents.role,
+    reportsTo: agents.reportsTo,
+    status: agents.status,
+    errorReason: agents.errorReason,
+    visibility: agents.visibility,
+    privacyOwnerUserId: agents.privacyOwnerUserId,
+    ownerTeamId: agents.ownerTeamId,
+    createdByUserId: agents.createdByUserId,
+    createdAt: agents.createdAt,
+    updatedAt: agents.updatedAt,
   }).from(agents).where(eq(agents.companyId, companyId));
 }
 
@@ -527,15 +544,14 @@ async function loadReviewAndInteractionPreLane(
   recoveryPromise: ReturnType<typeof loadRecoveryLane>,
   reviewsPromise: ReturnType<typeof loadReviewLane>,
   fastBlockedRootsPromise: ReturnType<typeof loadFastBlockedRootsLane>,
+  ensureCompanyAgents: () => Promise<PreloadedAttentionAgentRow[]>,
+  hasEagerCompanyAgents: boolean,
 ) {
   const { readDb, companyId, summaryOnly, includeAllSources, timing } = options;
-  let companyAgentsPromise: ReturnType<typeof loadCompanyAgents> | null = null;
-  const ensureCompanyAgents = () => {
-    if (!companyAgentsPromise) {
-      companyAgentsPromise = loadCompanyAgents(readDb, companyId);
-      void companyAgentsPromise.catch(() => undefined);
-    }
-    return companyAgentsPromise;
+  let requestedCompanyAgents = hasEagerCompanyAgents;
+  const requestCompanyAgents = () => {
+    requestedCompanyAgents = true;
+    return ensureCompanyAgents();
   };
   const companyPendingOrRevisionApprovalsPromise = includeAllSources
     ? loadCompanyPendingOrRevisionApprovals(readDb, companyId)
@@ -547,11 +563,11 @@ async function loadReviewAndInteractionPreLane(
         || canonicalizeStoredResolverPolicy(row.effectiveResolverPolicy, row.resolverPolicyProvenance) === "not_creator")));
 
   void interactionsPromise.then(({ feedInteractionRows }) => {
-    if (interactionNeedsAgents(feedInteractionRows)) ensureCompanyAgents();
+    if (interactionNeedsAgents(feedInteractionRows)) requestCompanyAgents();
   }, () => undefined);
   if (includeAllSources) {
-    void fastBlockedRootsPromise.then((rows) => { if (rows.length > 0) ensureCompanyAgents(); }, () => undefined);
-    void reviewsPromise.then((rows) => { if (rows.length > 0) ensureCompanyAgents(); }, () => undefined);
+    void fastBlockedRootsPromise.then((rows) => { if (rows.length > 0) requestCompanyAgents(); }, () => undefined);
+    void reviewsPromise.then((rows) => { if (rows.length > 0) requestCompanyAgents(); }, () => undefined);
   }
   const newestSettledConfirmationAtPromise = interactionsPromise.then(({ feedInteractionRows }) => {
     const ids = feedInteractionRows.filter((row) => row.kind === "request_confirmation").map((row) => row.issueId);
@@ -580,9 +596,9 @@ async function loadReviewAndInteractionPreLane(
       const participant = review.executionState?.status === "pending" ? readRecord(review.executionState.currentParticipant) : null;
       return participant?.type === "agent" && typeof participant.agentId === "string" && participant.agentId.length > 0;
     });
-    const needsCompanyAgents = hasReviewsOrBlockedRoots || interactionNeedsAgents(interactionRows) || hasAgentParticipantReview;
+    const needsCompanyAgents = requestedCompanyAgents || hasReviewsOrBlockedRoots || interactionNeedsAgents(interactionRows) || hasAgentParticipantReview;
     const [companyAgentRows, newestSettledConfirmationAt, companyPendingOrRevisionApprovals, holdRuns] = await Promise.all([
-      needsCompanyAgents ? ensureCompanyAgents() : Promise.resolve([]),
+      needsCompanyAgents ? requestCompanyAgents() : Promise.resolve([]),
       newestSettledConfirmationAtPromise,
       companyPendingOrRevisionApprovalsPromise,
       holdRunsPromise,
@@ -656,7 +672,7 @@ async function loadReviewAndInteractionPreLane(
 }
 
 export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptions) {
-  const { readDb, companyId, readCondition, countsOnly, includeApprovals, includeAllSources, timing } = options;
+  const { readDb, companyId, readCondition, includeApprovals, includeAllSources, timing } = options;
 
   return timing.time("sources", async () => {
     const idleExternalChatIssueIdsPromise: Promise<readonly string[]> = includeApprovals || includeAllSources
@@ -669,14 +685,30 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
     const recoveryPromise = loadRecoveryLane(options);
     const reviewsPromise = loadReviewLane(options, idleExternalChatIssueIdsPromise);
     const fastBlockedRootsPromise = loadFastBlockedRootsLane(options);
+    let companyAgentsPromise: ReturnType<typeof loadCompanyAgents> | null = null;
+    const ensureCompanyAgents = () => {
+      if (!companyAgentsPromise) {
+        companyAgentsPromise = loadCompanyAgents(readDb, companyId);
+        void companyAgentsPromise.catch(() => undefined);
+      }
+      return companyAgentsPromise;
+    };
+    const eagerCompanyAgentsPromise = includeAllSources ? ensureCompanyAgents() : undefined;
+
     const decisionsLanePromise = loadDecisionLane({
       ...options,
       readCondition: options.actor ? options.readCondition : undefined,
     });
     const joinsPromise = loadJoinLane(options);
-    const failedLanePromise = loadFailedRunLane(options, recoveryPromise);
-    const budgetIncidentsPromise = loadBudgetIncidentLane(options);
-    const erroredAgentsPromise = loadErroredAgentLane(options);
+    const failedLanePromise = loadFailedRunLane(options, recoveryPromise, eagerCompanyAgentsPromise);
+    const budgetIncidentsPromise = loadBudgetIncidentLane({
+      ...options,
+      preloadedAgentsPromise: eagerCompanyAgentsPromise,
+    });
+    const erroredAgentsPromise = loadErroredAgentLane({
+      ...options,
+      preloadedAgentsPromise: eagerCompanyAgentsPromise,
+    });
 
     const reviewAndInteractionPrePromise = loadReviewAndInteractionPreLane(
       options,
@@ -684,6 +716,8 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
       recoveryPromise,
       reviewsPromise,
       fastBlockedRootsPromise,
+      ensureCompanyAgents,
+      Boolean(eagerCompanyAgentsPromise),
     );
 
     let activeChatEndpointsPromise: Promise<ExternalWaitActiveEndpointRow[]> | null = null;
@@ -820,7 +854,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
             if (!terminalBlockerRequiresAttention(blockerAttention)) return [];
             const terminalIssueId = blockerAttention.terminalBlockerIssueId;
             if (!terminalIssueId) return [];
-            if (terminalIssueId === issue.id && (countsOnly || usedFastBlockedOrder)) return [];
+            if (terminalIssueId === issue.id && usedFastBlockedOrder) return [];
             return [terminalIssueId];
           })
         : [];
@@ -858,7 +892,7 @@ export async function loadAttentionSourceLanes(options: AttentionSourceLaneOptio
         for (const recovery of pre.recoveryRows) {
           sharedExecutionIssueIds.push(recovery.sourceIssueId, recovery.recoveryIssueId);
         }
-        if (!countsOnly && !usedFastBlockedOrder) {
+        if (!usedFastBlockedOrder) {
           for (const issue of blockedIssues) sharedExecutionIssueIds.push(issue.id);
         }
         for (const issueId of terminalBlockerIssueIds) sharedExecutionIssueIds.push(issueId);

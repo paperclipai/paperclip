@@ -3,6 +3,7 @@ import { createContext, useContext, type MouseEvent } from "react";
 export interface TaskPanelPeekTarget {
   taskRef: string;
   title?: string | null;
+  hash?: string | null;
 }
 
 export interface TaskPanelPeek {

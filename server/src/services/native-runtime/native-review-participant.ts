@@ -143,7 +143,7 @@ export function validateNativeReviewAssignmentFacts(input: NativeReviewAssignmen
     && interaction.resolvedByAgentId === input.agentId;
 }
 
-export async function activeNativeReviewRunIds(db: Db, companyId: string, runIds: string[]): Promise<Set<string>> {
+export async function activeNativeReviewRunIds(db: Pick<Db, "select">, companyId: string, runIds: string[]): Promise<Set<string>> {
   const source = alias(heartbeatRuns, "review_source");
   const rows = await db.select({
     actingRun: {

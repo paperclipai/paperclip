@@ -650,6 +650,8 @@ describe("native same-conversation historical attachment reading", () => {
       .from(issueAttachments)
       .where(eq(issueAttachments.id, sourceAttachmentId));
     const reader = scope();
+    const previousAllowedTypes = process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+    process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES = "text/plain";
     await db
       .update(assets)
       .set({ contentType: "application/x-executable" })
@@ -657,6 +659,11 @@ describe("native same-conversation historical attachment reading", () => {
     try {
       await expect(reader.read(selection())).rejects.toThrow("source_denied");
     } finally {
+      if (previousAllowedTypes === undefined) {
+        delete process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES;
+      } else {
+        process.env.PAPERCLIP_ALLOWED_ATTACHMENT_TYPES = previousAllowedTypes;
+      }
       await reader.close();
       await db
         .update(assets)

@@ -133,7 +133,7 @@ import { useDeploymentHealthStatus } from "@/hooks/useDeploymentHealth";
 import { useHarnessPolicy } from "@/hooks/useHarnessPolicy";
 import { getAdapterDisplay, getAdapterLabel } from "../adapters/adapter-display-registry";
 import { useDisabledAdaptersSync } from "../adapters/use-disabled-adapters";
-import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, type AgentConfigOverlay } from "../lib/agent-config-patch";
+import { buildAgentUpdatePatch, buildEffectiveAdapterConfig, omitUndefinedEntries, personalRunnerFormValues, type AgentConfigOverlay } from "../lib/agent-config-patch";
 import { useAdapterCapabilities } from "../adapters/use-adapter-capabilities";
 import { resolveForcedKubernetesEnvironment } from "../lib/forced-kubernetes-environment";
 import { codexReasoningEffortOptions } from "../lib/codex-reasoning-effort";
@@ -580,9 +580,12 @@ export function AgentConfigForm(props: AgentConfigFormProps) {
       ) {
         const persisted = backgroundSaveOverlayRef.current;
         backgroundSaveOverlayRef.current = null;
-        setOverlay((prev) =>
-          persisted ? subtractPersistedOverlay(prev, persisted) : { ...emptyOverlay },
-        );
+        const values = personalRunnerFormValues(props.agent);
+        if (props.isSaving || persisted || !values || !overlayValuesEqual(values, personalRunnerFormValues(agentRef.current))) {
+          setOverlay((prev) =>
+            persisted ? subtractPersistedOverlay(prev, persisted) : { ...emptyOverlay },
+          );
+        }
       }
       agentRef.current = props.agent;
     }

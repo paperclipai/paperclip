@@ -21,8 +21,13 @@ import { isQueryViewSettled, QueryErrorState, useQueryView } from "../components
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { CheckCircle2, ChevronRight, Sparkles } from "lucide-react";
-import type { ApprovalComment } from "@paperclipai/shared";
+import {
+  extractToolActionApprovalMetadata,
+  hasRichToolActionInspectorContent,
+  type ApprovalComment,
+} from "@paperclipai/shared";
 import { MarkdownBody } from "../components/MarkdownBody";
+import { ToolActionApprovalCard } from "../components/ToolActionApprovalCard";
 import { ANALYTICS_MASK_CLASS, ANALYTICS_WORK_CONTENT_CLASS } from "@/lib/analytics/privacy";
 import { cn } from "@/lib/utils";
 
@@ -90,9 +95,12 @@ export function ApprovalDetail() {
   }, [agents]);
 
   useEffect(() => {
+    const toolMeta = extractToolActionApprovalMetadata(
+      (approval?.payload as Record<string, unknown> | null) ?? null,
+    );
     setBreadcrumbs([
       { label: "Approvals", href: "/approvals" },
-      { label: approval?.id?.slice(0, 8) ?? approvalId ?? "Approval" },
+      { label: toolMeta?.actionDisplayName ?? approval?.id?.slice(0, 8) ?? approvalId ?? "Approval" },
     ]);
   }, [setBreadcrumbs, approval, approvalId]);
 
@@ -186,6 +194,13 @@ export function ApprovalDetail() {
   if (!approval) return <p className="text-sm text-muted-foreground">Approval not found.</p>;
 
   const payload = approval.payload as Record<string, unknown>;
+  const toolActionMeta =
+    approval.type === "request_board_approval"
+      ? extractToolActionApprovalMetadata(payload)
+      : null;
+  const useWideSplitDetail = Boolean(
+    toolActionMeta && hasRichToolActionInspectorContent(toolActionMeta),
+  );
   const linkedAgentId = typeof payload.agentId === "string" ? payload.agentId : null;
   const isActionable = approval.status === "pending" || approval.status === "revision_requested";
   const isBudgetApproval = approval.type === "budget_override_required";
@@ -212,7 +227,7 @@ export function ApprovalDetail() {
           };
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className={cn("space-y-6", useWideSplitDetail ? "max-w-5xl" : "max-w-3xl")}>
       {showApprovedBanner && (
         <div className={`border ${uiStyle("border-green-300 dark:border-green-700/40 bg-green-50 dark:bg-green-900/20", "border-success/40 bg-success-surface")} rounded-lg px-4 py-3 animate-in fade-in zoom-in-95 duration-300`}>
           <div className="flex items-start justify-between gap-3">
@@ -239,6 +254,43 @@ export function ApprovalDetail() {
           </div>
         </div>
       )}
+      {toolActionMeta ? (
+        <ToolActionApprovalCard
+          approval={approval}
+          requesterAgent={
+            approval.requestedByAgentId
+              ? agents?.find((agent) => agent.id === approval.requestedByAgentId) ?? {
+                  id: approval.requestedByAgentId,
+                  name: "Agent",
+                }
+              : null
+          }
+          linkedIssues={linkedIssues}
+          onApprove={() => approveMutation.mutate()}
+          onReject={() => rejectMutation.mutate()}
+          onRequestRevision={() => revisionMutation.mutate()}
+          onResubmit={() => resubmitMutation.mutate()}
+          isPending={
+            approveMutation.isPending ||
+            rejectMutation.isPending ||
+            revisionMutation.isPending ||
+            resubmitMutation.isPending
+          }
+          pendingAction={
+            approveMutation.isPending
+              ? "approve"
+              : rejectMutation.isPending
+                ? "reject"
+                : revisionMutation.isPending
+                  ? "revision"
+                  : resubmitMutation.isPending
+                    ? "resubmit"
+                    : null
+          }
+          error={error}
+          allowSplitInspector
+        />
+      ) : (
       <div className="border border-border rounded-lg p-4 space-y-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2">
@@ -364,6 +416,7 @@ export function ApprovalDetail() {
           )}
         </div>
       </div>
+      )}
 
       <div className="border border-border rounded-lg p-4 space-y-3">
         <h3 className="text-sm font-medium">Comments ({comments?.length ?? 0})</h3>

@@ -63,6 +63,8 @@ describe("low-trust preflight denial continuation", () => {
     "paperclip_runner_attachment_staging_not_authorized",
     "paperclip_runner_attachment_staging_count_denied",
     "workspace_provider_failed",
+    "github_auth_required",
+    "github_repo_not_accessible",
   ] as const)(
     "treats %s as non-retryable for continuation recovery",
     (code) => {
@@ -72,6 +74,28 @@ describe("low-trust preflight denial continuation", () => {
         maxAttempts: 0,
         errorCode: code,
       });
+    },
+  );
+
+  it.each([
+    ["github_auth_required", "GitHub authorization required"],
+    ["github_repo_not_accessible", "GitHub repository not accessible"],
+  ] as const)(
+    "builds a user-owned recovery notice for %s instead of a generic retry-only notice",
+    (errorCode, expectedTitle) => {
+      const notice = buildStrandedRecoveryEscalationNotice({
+        recoveryActionId: "action-1",
+        recoveryOwner: null,
+        retryOffered: true,
+        sourceRun: { id: "run-1", status: "failed", errorCode },
+      });
+      expect(notice.presentation).toMatchObject({ title: expectedTitle });
+      expect(notice.body).toContain("GitHub");
+      expect(notice.body).not.toContain("tried to continue this task again");
+      expect(notice.metadata.recoveryResponsibility).toBe("user");
+      const recoverySection = notice.metadata.sections?.find((section) => section.title === "Recovery");
+      const nextActionRow = recoverySection?.rows.find((row) => row.type === "key_value" && row.label === "Next action");
+      expect(nextActionRow && nextActionRow.type === "key_value" ? nextActionRow.value : "").toContain("GitHub");
     },
   );
 

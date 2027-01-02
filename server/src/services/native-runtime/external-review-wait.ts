@@ -88,107 +88,127 @@ export async function listExternalReviewWaits(
 
     const endpointIds = activeEndpointRows.map((row) => row.id);
     const endpointAgentIds = activeEndpointRows.map((row) => row.assignedAgentId);
-    const uniqueAgentIds = [...new Set(endpointAgentIds)];
 
-    const matchedConversation = db
-      .select({
-        state: chatConversations.state,
-      })
-      .from(chatConversations)
-      .where(and(
-        eq(chatConversations.companyId, companyId),
-        eq(chatConversations.issueId, issues.id),
-        sql`${chatConversations.state} in ('active', 'waiting')`,
-        sql`exists (
-          select 1
-          from unnest(${sql.param(endpointIds)}::uuid[], ${sql.param(endpointAgentIds)}::uuid[]) as ep(id, assigned_agent_id)
-          where ep.id = ${chatConversations.endpointId}
-            and ep.assigned_agent_id = ${issues.assigneeAgentId}
-        )`,
-      ))
-      .limit(1)
-      .as("matched_conversation");
+    // Materialize the matched active/waiting external chat conversations first and
+    // fence each downstream probe with `CROSS JOIN LATERAL (... LIMIT 1 OFFSET 0)`
+    // so `force_generic_plan` never inlines the CTE into a `Seq Scan` on
+    // `status_decisions` or scans `heartbeat_runs` by `(company_id, native_issue_id)`
+    // instead of an `id`-keyed index. Route through `db.select().from(...)` so
+    // `installDatabaseResponseCapture` attributes the read as `operation: "select"`
+    // on `table: "issues"`.
+    const candidatesSubquery = sql`(
+      WITH active_conversation_matches AS MATERIALIZED (
+        SELECT DISTINCT ON (${chatConversations.issueId}, ep.assigned_agent_id)
+          ${chatConversations.issueId} AS issue_id,
+          ep.assigned_agent_id,
+          ${chatConversations.state} AS state
+        FROM unnest(${sql.param(endpointIds)}::uuid[], ${sql.param(endpointAgentIds)}::uuid[]) AS ep(id, assigned_agent_id)
+        INNER JOIN ${chatConversations}
+          ON ${chatConversations.companyId} = ${companyId}
+         AND ${chatConversations.issueId} = any(${sql.param(issueIds)}::uuid[])
+         AND ${chatConversations.endpointId} = ep.id
+        WHERE ${chatConversations.state} IN ('active', 'waiting')
+        ORDER BY ${chatConversations.issueId}, ep.assigned_agent_id, ${chatConversations.state}
+      )
+      SELECT
+        sd.id AS id,
+        matched_issue.company_id AS company_id,
+        matched_issue.id AS issue_id,
+        acm.state AS status,
+        sd.created_at AS created_at,
+        matched_run.id AS run_id,
+        matched_run.agent_id AS agent_id,
+        matched_run.context_deferred AS context_deferred,
+        matched_run.context_snapshot AS context_snapshot,
+        matched_run.responsible_user_id AS responsible_user_id,
+        matched_run.active_identity_context_id AS active_identity_context_id
+      FROM active_conversation_matches acm
+      CROSS JOIN LATERAL (
+        SELECT
+          ${issues.id} AS id,
+          ${issues.companyId} AS company_id,
+          ${issues.assigneeAgentId} AS assignee_agent_id,
+          ${issues.lastStatusDecisionId} AS last_status_decision_id
+        FROM ${issues}
+        WHERE ${issues.id} = acm.issue_id
+          AND ${issues.companyId} = ${companyId}
+          AND ${issues.assigneeAgentId} = acm.assigned_agent_id
+          AND ${issues.status} = 'in_review'
+          AND ${issues.lastStatusDecisionId} IS NOT NULL
+        LIMIT 1
+        OFFSET 0
+      ) matched_issue
+      CROSS JOIN LATERAL (
+        SELECT
+          ${statusDecisions.id} AS id,
+          ${statusDecisions.runId} AS run_id,
+          ${statusDecisions.createdAt} AS created_at
+        FROM ${statusDecisions}
+        WHERE ${statusDecisions.companyId} = matched_issue.company_id
+          AND ${statusDecisions.issueId} = matched_issue.id
+          AND ${statusDecisions.id} = matched_issue.last_status_decision_id
+          AND ${statusDecisions.applicationState} = 'applied'
+          AND ${statusDecisions.toStatus} = 'in_review'
+          AND ${statusDecisions.reasonCode} = 'external_chat_response_waiting'
+        LIMIT 1
+        OFFSET 0
+      ) sd
+      CROSS JOIN LATERAL (
+        SELECT
+          ${heartbeatRuns.id} AS id,
+          ${heartbeatRuns.agentId} AS agent_id,
+          ${heartbeatRuns.responsibleUserId} AS responsible_user_id,
+          ${heartbeatRuns.activeIdentityContextId} AS active_identity_context_id,
+          coalesce(deferred_github_review.has_review, false) AS context_deferred,
+          case
+            when deferred_github_review.has_review then null
+            else ${authorizationContext}
+          end AS context_snapshot
+        FROM ${heartbeatRuns}
+        LEFT JOIN LATERAL (
+          SELECT true AS has_review
+          FROM ${chatGitHubReviews}
+          WHERE ${heartbeatRuns.activeIdentityContextId} IS NOT NULL
+            AND ${chatGitHubReviews.companyId} = ${companyId}
+            AND ${chatGitHubReviews.issueId} = matched_issue.id
+          LIMIT 1
+          OFFSET 0
+        ) deferred_github_review ON true
+        WHERE acm.state IS NOT NULL
+          AND ${heartbeatRuns.id} = sd.run_id
+          AND ${heartbeatRuns.companyId} = matched_issue.company_id
+          AND ${heartbeatRuns.nativeIssueId} IS NOT NULL
+          AND coalesce(${heartbeatRuns.nativeIssueId}, '00000000-0000-0000-0000-000000000000'::uuid) = matched_issue.id
+          AND ${heartbeatRuns.agentId} = matched_issue.assignee_agent_id
+          AND ${heartbeatRuns.status} = 'succeeded'
+        LIMIT 1
+        OFFSET 0
+      ) matched_run
+    ) AS "_candidates"`;
 
-    // Probe whether an inherited GitHub review could supersede this run's
-    // saved context so we skip detoasting `context_snapshot` in the candidate
-    // read when an inherited GitHub wait is expected.
-    const deferredGitHubReview = db
+    const rawRows = await db
       .select({
-        hasReview: sql<boolean>`true`.as("has_review"),
+        id: sql<string>`"_candidates"."id"`,
+        companyId: sql<string>`"_candidates"."company_id"`,
+        issueId: sql<string>`"_candidates"."issue_id"`,
+        status: sql<string>`"_candidates"."status"`,
+        createdAt: sql<Date | string>`"_candidates"."created_at"`,
+        runId: sql<string>`"_candidates"."run_id"`,
+        agentId: sql<string>`"_candidates"."agent_id"`,
+        contextDeferred: sql<boolean>`"_candidates"."context_deferred"`,
+        contextSnapshot: sql<Record<string, unknown> | null>`"_candidates"."context_snapshot"`,
+        responsibleUserId: sql<string>`"_candidates"."responsible_user_id"`,
+        activeIdentityContextId: sql<string>`"_candidates"."active_identity_context_id"`,
       })
-      .from(chatGitHubReviews)
-      .where(and(
-        sql`${heartbeatRuns.activeIdentityContextId} is not null`,
-        eq(chatGitHubReviews.companyId, companyId),
-        eq(chatGitHubReviews.issueId, issues.id),
-      ))
-      .limit(1)
-      .as("deferred_github_review");
-
-    // LATERAL LIMIT 1 anchored on `status_decisions.run_id` and
-    // `matched_conversation.state` forces PK lookups on `heartbeat_runs` only
-    // after BOTH `status_decisions` and `chat_conversations` filter the
-    // candidate set, preventing generic plans from scanning `heartbeat_runs`
-    // by `native_issue_id` or detoasting `context_snapshot` for issues whose
-    // chat conversation is already completed/inactive.
-    const matchedRun = db
-      .select({
-        id: heartbeatRuns.id,
-        agentId: heartbeatRuns.agentId,
-        responsibleUserId: heartbeatRuns.responsibleUserId,
-        activeIdentityContextId: heartbeatRuns.activeIdentityContextId,
-        contextDeferred: sql<boolean>`coalesce(${deferredGitHubReview.hasReview}, false)`.as("context_deferred"),
-        contextSnapshot: sql<Record<string, unknown> | null>`case
-          when ${deferredGitHubReview.hasReview} then null
-          else ${authorizationContext}
-        end`.as("context_snapshot"),
-      })
-      .from(heartbeatRuns)
-      .leftJoinLateral(deferredGitHubReview, sql`true`)
-      .where(and(
-        isNotNull(matchedConversation.state),
-        eq(heartbeatRuns.id, statusDecisions.runId),
-        eq(heartbeatRuns.companyId, issues.companyId),
-        eq(heartbeatRuns.nativeIssueId, issues.id),
-        eq(heartbeatRuns.agentId, issues.assigneeAgentId),
-        sql`${heartbeatRuns.status} = 'succeeded'`,
-      ))
-      .limit(1)
-      .as("matched_run");
-
-    const rows = await db
-      .select({
-        id: statusDecisions.id,
-        companyId: issues.companyId,
-        issueId: issues.id,
-        status: matchedConversation.state,
-        createdAt: statusDecisions.createdAt,
-        runId: matchedRun.id,
-        agentId: matchedRun.agentId,
-        contextDeferred: matchedRun.contextDeferred,
-        contextSnapshot: matchedRun.contextSnapshot,
-        responsibleUserId: matchedRun.responsibleUserId,
-        activeIdentityContextId: matchedRun.activeIdentityContextId,
-      })
-      .from(issues)
-      .innerJoin(statusDecisions, and(
-        eq(statusDecisions.id, issues.lastStatusDecisionId),
-        eq(statusDecisions.companyId, issues.companyId),
-        eq(statusDecisions.issueId, issues.id),
-        sql`${statusDecisions.applicationState} = 'applied'`,
-        sql`${statusDecisions.toStatus} = 'in_review'`,
-        sql`${statusDecisions.reasonCode} = 'external_chat_response_waiting'`,
-      ))
-      .crossJoinLateral(matchedConversation)
-      .crossJoinLateral(matchedRun)
-      .where(and(
-        eq(issues.companyId, companyId),
-        sql`${issues.id} = any(${sql.param(issueIds)}::uuid[])`,
-        sql`${issues.status} = 'in_review'`,
-        isNotNull(issues.lastStatusDecisionId),
-        isNotNull(issues.assigneeAgentId),
-        sql`${issues.assigneeAgentId} = any(${sql.param(uniqueAgentIds)}::uuid[])`,
-      ));
+      .from(candidatesSubquery);
+    const rows = rawRows.map((row) => ({
+      ...row,
+      createdAt: row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+      contextDeferred: Boolean(row.contextDeferred),
+      contextSnapshot: row.contextSnapshot ?? null,
+      responsibleUserId: row.responsibleUserId ?? null,
+      activeIdentityContextId: row.activeIdentityContextId ?? null,
+    }));
     setAttrs({ "attention.read.review_liveness.row_count": rows.length });
     return rows;
   });

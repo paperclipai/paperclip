@@ -8,7 +8,7 @@ import { createHash, randomUUID } from "node:crypto";
 import request from "supertest";
 import { and, asc, desc, eq, inArray, like, or, sql } from "drizzle-orm";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { activityLog, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatMessageLinks, chatPublications, companySecretBindings, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
+import { activityLog, chatActions, chatConversations, chatDeliveries, chatEndpoints, chatExternalPrincipals, chatIdentityLinks, chatMessageLinks, chatPublications, companySecretBindings, heartbeatRuns, issueComments, issues, toolConnections } from "@paperclipai/db";
 import type { Thread } from "chat";
 import type { ChatSdkMessageTrigger } from "../../services/chat-sdk-runtime.js";
 import type { InternalSetupState } from "../../services/chat-channels/runtime-types.js";
@@ -1285,6 +1285,42 @@ describeEmbeddedPostgres("chat channels: telegram drafts and progress", () => {
           hook = value;
         },
         async send(key: string) {
+          const [principal] = await db
+            .select()
+            .from(chatExternalPrincipals)
+            .where(
+              and(
+                eq(chatExternalPrincipals.companyId, fixture.companyId),
+                eq(chatExternalPrincipals.provider, "telegram"),
+                eq(chatExternalPrincipals.externalId, chatId),
+              ),
+            );
+          if (principal) {
+            const [existingLink] = await db
+              .select()
+              .from(chatIdentityLinks)
+              .where(
+                and(
+                  eq(chatIdentityLinks.companyId, fixture.companyId),
+                  eq(chatIdentityLinks.endpointId, endpoint.id),
+                  eq(chatIdentityLinks.principalId, principal.id),
+                  eq(chatIdentityLinks.paperclipUserId, "owner-user"),
+                  eq(chatIdentityLinks.status, "linked"),
+                ),
+              );
+            if (!existingLink) {
+              const intent = await context.service.createLinkIntent(
+                endpoint.id,
+                principal.id,
+                1_800,
+                null,
+              );
+              const token = new URL(intent.confirmationUrl).searchParams.get("token");
+              if (token) {
+                await context.service.confirmIdentityLink(token, "owner-user", null);
+              }
+            }
+          }
           return context.service.publishBoardMessage(
             endpoint.id,
             conversation.id,

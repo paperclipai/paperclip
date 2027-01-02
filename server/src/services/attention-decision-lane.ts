@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, sql, type SQL } from "drizzle-orm";
+import { and, eq, inArray, sql, type SQL } from "drizzle-orm";
 import { decisionBundles, decisions, decisionTargetIssues, issues, type Db } from "@paperclipai/db";
 import type { AttentionReadTiming } from "./attention-read-timing.js";
 import { extractDismissedUuidIds } from "./attention-summary-enrichment.js";
@@ -51,32 +51,68 @@ export async function loadDecisionLane(options: DecisionLaneOptions) {
               and not coalesce(${readCondition}, false)
         )`
       : undefined;
-    const openDecisionQuery = readDb
+    const changeContentExpr = decisionChangeHashExpr(
+      summaryOnly,
+      dismissals,
+      sql<string>`md5(jsonb_build_object('title', ${decisions.title}, 'body', ${decisions.body}, 'options', ${decisions.options})::text)`,
+    );
+    const bodyExpr = summaryOnly ? sql<string>`''` : decisions.body;
+    const privacyClause = targetPrivacyCondition ? sql`and ${targetPrivacyCondition}` : sql``;
+    const limitSql = all ? sql`` : sql`limit ${openDecisionLimit}`;
+
+    const presenceRows = await readDb
       .select({
-        id: decisions.id,
-        bundleId: decisions.bundleId,
-        originAgentId: decisions.originAgentId,
-        ruleKey: decisions.ruleKey,
-        title: decisions.title,
-        changeContent: decisionChangeHashExpr(
-          summaryOnly,
-          dismissals,
-          sql<string>`md5(jsonb_build_object('title', ${decisions.title}, 'body', ${decisions.body}, 'options', ${decisions.options})::text)`,
-        ),
-        body: summaryOnly ? sql<string>`''` : decisions.body,
-        status: decisions.status,
-        expiresAt: decisions.expiresAt,
-        originIssueId: decisions.originIssueId,
-        createdAt: decisions.createdAt,
-        updatedAt: decisions.updatedAt,
+        companyHasOpen: sql<boolean>`"_presence"."company_has_open"`,
+        id: sql<string | null>`"open_decisions"."id"`,
+        bundleId: sql<string | null>`"open_decisions"."bundle_id"`,
+        originAgentId: sql<string>`"open_decisions"."origin_agent_id"`,
+        ruleKey: sql<string | null>`"open_decisions"."rule_key"`,
+        title: sql<string>`"open_decisions"."title"`,
+        changeContent: sql<string>`"open_decisions"."change_content"`,
+        body: sql<string>`"open_decisions"."body"`,
+        status: sql<string>`"open_decisions"."status"`,
+        expiresAt: sql<Date>`"open_decisions"."expires_at"`.mapWith(decisions.expiresAt),
+        originIssueId: sql<string>`"open_decisions"."origin_issue_id"`,
+        createdAt: sql<Date>`"open_decisions"."created_at"`.mapWith(decisions.createdAt),
+        updatedAt: sql<Date>`"open_decisions"."updated_at"`.mapWith(decisions.updatedAt),
       })
-      .from(decisions)
-      .where(and(eq(decisions.companyId, companyId), eq(decisions.status, "open"), targetPrivacyCondition))
-      .orderBy(desc(decisions.updatedAt), desc(decisions.id));
-    const openDecisions = await (all ? openDecisionQuery : openDecisionQuery.limit(openDecisionLimit));
-    if (openDecisions.length === 0 && !targetPrivacyCondition) {
-      markCompanyOpenDecisionsEmpty(cacheDb, companyId, cacheToken);
+      .from(
+        sql`(select exists(select 1 from ${decisions} where ${decisions.companyId} = ${companyId} and ${decisions.status} = 'open') as "company_has_open") as "_presence"`,
+      )
+      .leftJoin(
+        sql`lateral (
+          select
+            ${decisions.id} as "id",
+            ${decisions.bundleId} as "bundle_id",
+            ${decisions.originAgentId} as "origin_agent_id",
+            ${decisions.ruleKey} as "rule_key",
+            ${decisions.title} as "title",
+            ${changeContentExpr} as "change_content",
+            ${bodyExpr} as "body",
+            ${decisions.status} as "status",
+            ${decisions.expiresAt} as "expires_at",
+            ${decisions.originIssueId} as "origin_issue_id",
+            ${decisions.createdAt} as "created_at",
+            ${decisions.updatedAt} as "updated_at"
+          from ${decisions}
+          where ${decisions.companyId} = ${companyId}
+            and ${decisions.status} = 'open'
+            ${privacyClause}
+          order by ${decisions.updatedAt} desc, ${decisions.id} desc
+          ${limitSql}
+        ) as "open_decisions"`,
+        sql`"_presence"."company_has_open"`,
+      );
+
+    if (presenceRows.length === 0 || (presenceRows.length === 1 && presenceRows[0]!.id == null)) {
+      if (presenceRows[0]?.companyHasOpen === false) {
+        markCompanyOpenDecisionsEmpty(cacheDb, companyId, cacheToken);
+      }
+      return { openDecisions: [], bundleRows: [] as Array<{ id: string; title: string }> };
     }
+    const openDecisions = presenceRows
+      .filter((row): row is typeof row & { id: string } => Boolean(row.id))
+      .map(({ companyHasOpen: _companyHasOpen, ...decision }) => decision);
     const bundleIds = !summaryOnly
       ? [...new Set(openDecisions.map((decision) => decision.bundleId).filter((value): value is string => Boolean(value)))]
       : [];

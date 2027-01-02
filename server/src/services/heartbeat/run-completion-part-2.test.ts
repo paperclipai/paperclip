@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -31,6 +31,7 @@ import { requestedRunCancellation } from "../run-cancellation.js";
 import { ProjectAccessDeniedError } from "../project-access-denial.js";
 import { REMOTE_WORKSPACE_SANDBOX_DISK_FULL, RemoteWorkspaceOperationError, RemoteWorkspaceOperationTimeoutError, RemoteWorkspacePreparationTimeoutError, RemoteWorkspaceRestoreError } from "../remote-workspace-transport.js";
 import { EnvironmentRunError, environmentRunOrchestrator } from "../environment-run-orchestrator.js";
+import { EnvironmentProviderUnavailableError } from "../environment-provider-unavailable-error.js";
 import { ReusableSandboxResumeError } from "../reusable-sandbox-resume-error.js";
 import { PluginWorkerUnavailableError } from "../plugin-worker-unavailable-error.js";
 import { PluginRunnerTaskCleanupPendingError } from "../plugin-runner-task-cleanup-pending-error.js";
@@ -41,6 +42,7 @@ import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, ST
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
 import { WORKSPACE_RUNTIME_UPDATING_RETRY, WorkspaceProviderFailureError, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { GitConnectionFailureError } from "../git-connection-failure.js";
+import { isGitHubWorkspaceCloneAuthFailure } from "../git-auth-connection-detection.js";
 import { SecretProviderClientError } from "../../secrets/types.js";
 import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
 import { logger } from "../../middleware/logger.js";
@@ -77,6 +79,9 @@ import { NativePredecessorRetirementUnprovenError } from "../native-runtime/pred
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
+import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { environmentService } from "../environments.js";
 import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 import { db, fixture, read, support, useRunCompletionHarness } from "./__tests__/run-completion-harness.js";
 
@@ -426,10 +431,27 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     const f = await fixture();
     const err = wrap(new RemoteWorkspaceOperationError(
       "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone git=auth_failed exit=128 program=git",
+      { repoUrl: "https://user:secret@github.com/acme/private-repo.git?ref=main#frag" },
     ));
     await f.completion.failRunSetup(f.setup(err));
     const failed = await read(f.run.id);
-    expect(failed).toMatchObject({ status: "failed", errorCode: "github_auth_required" });
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "github_auth_required",
+      resultJson: expect.objectContaining({
+        connectionFailure: {
+          schemaVersion: 1,
+          provider: "git",
+          operation: "clone",
+          reason: "authentication_failed",
+        },
+        repoUrl: "https://github.com/acme/private-repo.git",
+      }),
+    });
+    expect(isGitHubWorkspaceCloneAuthFailure({
+      resultJson: failed!.resultJson as Record<string, unknown>,
+      contextSnapshot: failed!.contextSnapshot as Record<string, unknown>,
+    })).toBe(true);
     expect(continuesAutomatically(failed!)).toBe(false);
     expect(agentRunFailureCause({ errorCode: failed!.errorCode, providerFailureCategory: null })).toBe("missing_access");
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
@@ -460,6 +482,24 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     await f.completion.failRunSetup(f.setup(err));
     const failed = await read(f.run.id);
     expect(failed).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  it("keeps sandbox disk-full precedence and omits connectionFailure when a RemoteWorkspaceOperationError reports both disk=full and git=auth_failed", async () => {
+    const f = await fixture();
+    const err = new RemoteWorkspaceOperationError(
+      "remote_workspace_operation_failed: operation=prepare exit=1; remote_workspace_prepare_failed: stage=clone disk=full git=auth_failed exit=128 program=git",
+      { repoUrl: "https://github.com/acme/private-repo.git" },
+    );
+    await f.completion.failRunSetup(f.setup(err));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({ status: "failed", errorCode: "sandbox_disk_full" });
+    expect((failed?.resultJson as Record<string, unknown> | null)?.connectionFailure).toBeUndefined();
+    expect((failed?.resultJson as Record<string, unknown> | null)?.repoUrl).toBeUndefined();
+    expect(isGitHubWorkspaceCloneAuthFailure({
+      resultJson: failed!.resultJson as Record<string, unknown>,
+      contextSnapshot: failed!.contextSnapshot as Record<string, unknown>,
+    })).toBe(false);
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
@@ -579,6 +619,44 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
+  it("classifies environment_inactive EnvironmentRunError as configuration_incomplete", async () => {
+    const f = await fixture();
+    const envErr = new EnvironmentRunError("environment_inactive", 'Environment "Paperclip Sandbox" is not active (status: archived).', {
+      environmentId: "env-archived-123",
+    });
+    await f.completion.failRunSetup(f.setup(envErr));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "environment_inactive",
+          environmentId: "env-archived-123",
+        },
+      },
+    });
+  });
+
+  it("classifies environment_not_found EnvironmentRunError as configuration_incomplete", async () => {
+    const f = await fixture();
+    const envErr = new EnvironmentRunError("environment_not_found", 'Environment "env-missing-123" not found.', {
+      environmentId: "env-missing-123",
+    });
+    await f.completion.failRunSetup(f.setup(envErr));
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "environment_not_found",
+          environmentId: "env-missing-123",
+        },
+      },
+    });
+  });
+
   it.each(["legacy", "native"] as const)("classifies upstream HTTP 502 JsonRpcCallError in failRunSetup (%s) as environment_provider_unavailable", async (runtimeMode) => {
     const f = await fixture({ runtimeMode });
     f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
@@ -624,6 +702,53 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         },
       },
     });
+  });
+
+  it("retries a run whose managed sandbox Paperclip archived while its provider was down, and defers Sentry", async () => {
+    const f = await fixture();
+    vi.mocked(reportRunFailure).mockClear();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "scheduled" } as never);
+    const inactive = new EnvironmentRunError("environment_inactive", 'Environment "Paperclip Sandbox (Legacy)" is not active (status: archived).', {
+      environmentId: "env-managed", driver: "sandbox",
+    });
+    const error = new EnvironmentProviderUnavailableError({
+      environmentId: "env-managed", environmentName: "Paperclip Sandbox (Legacy)", driver: "sandbox",
+      evidence: { reason: "provider_unavailable_archived" }, cause: inactive,
+    });
+
+    await f.completion.failRunSetup(f.setup(error));
+
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "environment_provider_unavailable",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        environmentProvider: { environmentId: "env-managed", environmentName: "Paperclip Sandbox (Legacy)" },
+        providerFailure: { phase: "startup", retryability: "transient", providerCode: "provider_unavailable_archived" },
+      },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent);
+    expect(f.deps.setRunStatusIfRunning.mock.calls.find(call => call[1] === "failed")?.[3])
+      .toMatchObject({ phase: "setup", environmentProviderRetry: "pending" });
+    expect(reportRunFailure).toHaveBeenCalledWith(db, expect.objectContaining({ id: f.run.id, errorCode: "environment_provider_unavailable" }),
+      expect.objectContaining({ phase: "setup", environmentProviderRetry: "scheduled" }));
+  });
+
+  it("keeps an operator-archived environment a permanent setup failure", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(new EnvironmentRunError("environment_inactive",
+      'Environment "Team sandbox" is not active (status: archived).', { environmentId: "env-user", driver: "sandbox" })));
+    expect(await read(f.run.id)).toMatchObject({
+      status: "failed",
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        configurationIncomplete: {
+          reason: "environment_inactive",
+          environmentId: "env-user",
+        },
+      },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
   it("does not classify non-transient HTTP 400 JsonRpcCallError in failRunSetup as environment_provider_unavailable", async () => {
@@ -2699,4 +2824,129 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       }
     },
   );
+
+  it.each([
+    ["setup", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+    ["setup", "wrapped ChatCompletionSupersededError", () => new Error("retry setup failed", { cause: new ChatCompletionSupersededError() })],
+    ["run", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+  ] as const)(
+    "records chat_completion_superseded without retries when %s fails with %s",
+    async (phase, _label, buildError) => {
+      const f = await fixture(
+        {
+          runtimeMode: "native",
+          contextSnapshot: { wakeReason: "chat_task_completed" },
+        },
+        `CS${randomUUID().slice(0, 4)}`,
+      );
+
+      if (phase === "setup") {
+        await f.completion.failRunSetup({
+          ...f.setup(buildError(), false),
+          nativeDispatchMayHaveStarted: true,
+        });
+      } else {
+        await f.completion.failRun(f.failure(buildError()));
+      }
+
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "chat_completion_superseded",
+      });
+      expect(failed.resultJson).not.toHaveProperty("failureCause");
+      expect(
+        agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null }),
+      ).toBe("task_changed");
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(
+        f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible,
+      ).not.toHaveBeenCalled();
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id, errorCode: "chat_completion_superseded" }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+        f.agent.id,
+        "failed",
+        expect.any(String),
+        expect.objectContaining({ keepIdleOnFailure: true }),
+      );
+    },
+  );
+
+  it("routes a plugin environment driver with no running worker to plugin_worker_unavailable in failRunSetup", async () => {
+    const f = await fixture({ runtimeMode: "legacy" }, `PW${randomUUID().slice(0, 4)}`);
+    const pluginId = randomUUID();
+    const pluginKey = `acme.cold-wake-${pluginId.slice(0, 8)}`;
+    const driverKey = "cold-driver";
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: "@acme/cold-wake",
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Cold Wake Driver",
+        description: "Test cold-wake plugin environment driver",
+        author: "Acme",
+        categories: ["automation"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "dist/worker.js" },
+        environmentDrivers: [{ driverKey, displayName: "Cold Driver", configSchema: { type: "object" } }],
+      },
+      status: "ready",
+      installOrder: 1,
+      updatedAt: new Date(),
+    } as never);
+    const environment = await environmentService(db).create(f.run.companyId, {
+      name: "Cold Wake Plugin Env",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey, driverConfig: {} },
+      envVars: {},
+    });
+    const runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        isRunning: () => false,
+        getWorker: () => null,
+        call: vi.fn(),
+      } as never,
+    });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const outerErr = await orchestrator
+      .acquireLease({
+        companyId: f.run.companyId,
+        environment: environment as never,
+        issueId: null,
+        agentId: f.agent.id,
+        heartbeatRunId: f.run.id,
+        persistedExecutionWorkspace: null,
+        executionWorkspaceSettings: null,
+        adapterType: "process",
+      })
+      .catch((err: unknown) => err);
+
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Fixture scheduler boundary",
+      issueId: null,
+    });
+    await f.completion.failRunSetup(f.setup(outerErr, false));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "plugin_worker_unavailable",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "plugin_worker_unavailable" }),
+      f.agent,
+    );
+  });
 });

@@ -3,7 +3,6 @@ import { expect, type APIRequestContext, type Page } from "@playwright/test";
 import type { ProjectChatTimelineEntry, ProjectChatTimelinePage } from "@paperclipai/shared";
 import { json } from "./agent-chat.shared";
 
-export const PROJECT_CHATS_STORAGE_KEY = "paperclip.experimental-project-based-chats";
 export const PEOPLE_ONLY = "Only people";
 
 export async function createProjectChat(request: APIRequestContext, companyId: string, names: string[]) {
@@ -23,7 +22,6 @@ export const composerInput = (page: Page) =>
   page.locator('[data-testid="task-chat-composer-stack"] [contenteditable="true"]').filter({ visible: true }).first();
 
 export async function openProjectChat(page: Page, url: string) {
-  await page.addInitScript((key) => localStorage.setItem(key, "true"), PROJECT_CHATS_STORAGE_KEY);
   await page.goto(url);
   await expect(recipient(page)).toBeVisible({ timeout: 30_000 });
 }

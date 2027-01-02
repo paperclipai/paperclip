@@ -10931,16 +10931,38 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
   it("dispatches assigned todo work with no prior run as a normal assignment wake", async () => {
     const { companyId, agentId, issueId } =
       await seedAssignedTodoNoRunFixture();
-    const heartbeat = heartbeatService(db);
+    const allowCheckout = Promise.withResolvers<void>();
+    const heartbeat = heartbeatService(db, {
+      onExecuteRunAttemptStart: () => allowCheckout.promise,
+    });
+    const execute = mockAdapterExecute.getMockImplementation()!;
+    let atDispatch: typeof issues.$inferSelect | null = null;
+    mockAdapterExecute.mockImplementationOnce(async input => {
+      atDispatch = await selectRecoveryIssueById(issueId);
+      return execute(input);
+    });
 
-    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    async function observeAssignment() {
+      const result = await heartbeat.reconcileStrandedAssignedIssues();
+      const [wakeups, runs, issue, recoveryIssues, blockers, comments] = await Promise.all([
+        selectRecoveryWakesByAgent(agentId),
+        selectRecoveryRunsByAgent(agentId),
+        selectRecoveryIssueById(issueId),
+        selectStrandedRecoveryIssuesForCompany(companyId),
+        sourceBlockerIssueIds(companyId, issueId),
+        selectRecoveryCommentsForIssue(issueId),
+      ]);
+      return { result, wakeups, runs, issue, recoveryIssues, blockers, comments };
+    }
+
+    const { result, wakeups, runs, issue, recoveryIssues, blockers, comments } =
+      await observeAssignment().finally(allowCheckout.resolve);
     expect(result.assignmentDispatched).toBe(1);
     expect(result.dispatchRequeued).toBe(0);
     expect(result.continuationRequeued).toBe(0);
     expect(result.escalated).toBe(0);
     expect(result.issueIds).toEqual([issueId]);
 
-    const wakeups = await selectRecoveryWakesByAgent(agentId);
     expect(wakeups).toHaveLength(1);
     expect(wakeups[0]).toMatchObject({
       companyId,
@@ -10957,7 +10979,6 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       "modelProfile",
     );
 
-    const runs = await selectRecoveryRunsByAgent(agentId);
     expect(runs).toHaveLength(1);
     expect(runs[0]?.retryOfRunId).toBeNull();
     expect(runs[0]?.contextSnapshot).toMatchObject({
@@ -10973,21 +10994,20 @@ describeEmbeddedPostgres(`heartbeat orphaned process recovery (part ${part}/4)`,
       (runs[0]?.contextSnapshot as Record<string, unknown>)?.retryReason,
     ).toBeUndefined();
 
-    const issue = await selectRecoveryIssueById(issueId);
-    expect(issue?.status).toBe("todo");
+    const runId = runs[0]!.id;
+    expect(issue).toMatchObject({
+      status: "todo", assigneeAgentId: agentId, executionRunId: runId, checkoutRunId: null, startedAt: null,
+    });
 
-    const recoveryIssues = await selectStrandedRecoveryIssuesForCompany(companyId);
     expect(recoveryIssues).toHaveLength(0);
-    await expect(sourceBlockerIssueIds(companyId, issueId)).resolves.toEqual(
-      [],
-    );
-
-    const comments = await selectRecoveryCommentsForIssue(issueId);
+    expect(blockers).toEqual([]);
     expect(comments).toHaveLength(0);
 
-    if (runs[0]?.id) {
-      await waitForRunToSettle(heartbeat, runs[0].id);
-    }
+    const settled = await waitForRunToSettle(heartbeat, runId, 10_000);
+    expect(settled?.status).toBe("succeeded");
+    expect(atDispatch).toMatchObject({
+      status: "in_progress", assigneeAgentId: agentId, executionRunId: runId, checkoutRunId: runId, startedAt: expect.any(Date),
+    });
   });
 
   it("leaves the onboarding first task idle until the user comments", async () => {

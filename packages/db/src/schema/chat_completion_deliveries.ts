@@ -25,6 +25,7 @@ export const chatTaskFollows = pgTable("chat_task_follows", {
   conversationId: uuid("conversation_id").notNull().references(() => issues.id, { onDelete: "cascade" }),
   companyId: uuid("company_id").notNull().references(() => companies.id, { onDelete: "cascade" }),
   agentId: uuid("agent_id").notNull().references(() => agents.id, { onDelete: "cascade" }),
+  origin: text("origin").$type<"created" | "followed">().notNull().default("followed"),
   sourceCommentId: uuid("source_comment_id").references(() => issueComments.id, { onDelete: "set null" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, t => ({ pk: primaryKey({ columns: [t.taskId, t.conversationId] }),

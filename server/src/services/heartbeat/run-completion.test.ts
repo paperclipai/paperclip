@@ -39,7 +39,7 @@ import { environmentTaskErrorCodeData, JsonRpcCallError, PLUGIN_RPC_ERROR_CODES,
 import { RUNNER_REVISION_MISMATCH_RETRY } from "../runner-revision-mismatch.js";
 import { STORAGE_CREDENTIALS_REJECTED_HELD_MESSAGE, STORAGE_UNAVAILABLE_CODE, STORAGE_UNAVAILABLE_EXHAUSTED_MESSAGE, STORAGE_UNAVAILABLE_HELD_MESSAGE, STORAGE_UNAVAILABLE_MESSAGE, STORAGE_UNAVAILABLE_RETRY } from "../../storage/storage-unavailable.js";
 import { withS3FailureDiagnostics } from "../../storage/s3-failure.js";
-import { WORKSPACE_RUNTIME_UPDATING_RETRY, WorkspaceProviderFailureError, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
+import { WORKSPACE_RUNTIME_CAPACITY_RETRY, WORKSPACE_RUNTIME_UPDATING_RETRY, WorkspaceProviderFailureError, workspaceProviderCallFailure } from "../workspace-provider-failure.js";
 import { GitConnectionFailureError } from "../git-connection-failure.js";
 import { SecretProviderClientError } from "../../secrets/types.js";
 import { agentRunFailureCause } from "../agent-task-run-telemetry.js";
@@ -1350,7 +1350,7 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(hold.state).toBe("held");
   }, 30_000);
 
-  it("lets a completed Stop advance its budget delivery metadata", async () => {
+  it.each(["delivered", "stale", "other policy"])("keeps the current native Stop and budget delivery metadata (%s)", async mode => {
     const f = await fixture({ runtimeMode: "native" });
     const [issue] = await db.insert(issues).values({ companyId: f.run.companyId, title: "Budget Stop delivery" }).returning();
     const intentAuditId = randomUUID(), acknowledgementAuditId = randomUUID();
@@ -1364,16 +1364,25 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       scope: "run", reasonCode: "cancellation_run_only", intentAuditId, acknowledgementAuditId, dispatched: true, dispatchState: "acknowledged" };
     const startupCancellation = { requestedAt: new Date().toISOString(), beforeNativeSelection: false,
       budgetEnforcement: { companyId: f.run.companyId, scopeType: "agent", scopeId: f.agent.id, policyId: randomUUID(), version: 1 } };
-    await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, resultJson: { nativeCancellation, startupCancellation } })
+    const executionCancellation = { state: "acknowledged", acknowledgedAt: new Date().toISOString() };
+    await db.update(heartbeatRuns).set({ nativeIssueId: issue.id, resultJson: { nativeCancellation, startupCancellation, executionCancellation } })
       .where(eq(heartbeatRuns.id, f.run.id));
     const deliveredAt = new Date().toISOString();
+    const delivery = { ...startupCancellation.budgetEnforcement, deliveredAt };
+    if (mode === "other policy") delivery.policyId = randomUUID();
     const outcome = await f.deps.setRunStatusFromLive(f.run.id, "cancelled", ["running"], {
-      finishedAt: new Date(), resultJson: { nativeCancellation, startupCancellation: {
-        ...startupCancellation, budgetEnforcement: { ...startupCancellation.budgetEnforcement, deliveredAt } } },
+      finishedAt: new Date(), resultJson: mode === "stale" ? {
+        nativeCancellation: { ...nativeCancellation, dispatchState: "pending", dispatched: false },
+        executionCancellation: { state: "requested" },
+        startupCancellation: { requestedAt: startupCancellation.requestedAt, beforeNativeSelection: false },
+      } : { nativeCancellation, startupCancellation: { ...startupCancellation, budgetEnforcement: delivery } },
     });
     expect(outcome.updated).toBe(true);
-    expect(await read(f.run.id)).toMatchObject({ status: "cancelled", resultJson: {
-      nativeCancellation, startupCancellation: { budgetEnforcement: { deliveredAt } } } });
+    const saved = await read(f.run.id);
+    expect(saved.resultJson?.nativeCancellation).toEqual(nativeCancellation);
+    expect(saved.resultJson?.executionCancellation).toEqual(executionCancellation);
+    expect(saved.resultJson?.startupCancellation).toEqual(mode === "delivered"
+      ? { ...startupCancellation, budgetEnforcement: delivery } : startupCancellation);
   });
 
   it("retains the default branch needed to repair an unresolved workspace base ref", async () => {
@@ -2388,6 +2397,29 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
         workspaceProviderFailure: { kind: "provider", reason: "runtime_updating", retryable: true } });
       expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent, WORKSPACE_RUNTIME_UPDATING_RETRY);
     } else expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+  });
+
+  // The shapes a capacity refusal arrives in: a failed lease acquisition, and a workspace answer.
+  const capacityRpcError = () => new JsonRpcCallError({ code: PLUGIN_RPC_ERROR_CODES.WORKER_ERROR,
+    message: "private quota text", data: workspaceOperationErrorData(new PluginWorkspaceOperationError("capacity_unavailable")) });
+  it.each([
+    ["lease acquisition", () => new EnvironmentRunError("lease_acquire_failed", "Failed to acquire environment lease", { cause: capacityRpcError() })],
+    ["workspace preparation", () => workspaceProviderCallFailure(capacityRpcError())],
+  ] as const)("queues the run in the capacity lane when %s finds no free capacity", async (_name, error) => {
+    const f = await fixture();
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({ outcome: "not_scheduled", reason: "Fixture scheduler boundary", issueId: null });
+    await f.completion.failRunSetup(f.setup(error()));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "workspace_runtime_capacity_unavailable",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        workspaceProviderFailure: { kind: "provider", reason: "capacity_unavailable", retryable: true } } });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(expect.objectContaining({ id: f.run.id }), f.agent, WORKSPACE_RUNTIME_CAPACITY_RETRY);
+  });
+
+  it("never waits for capacity after provider work started", async () => {
+    const f = await fixture();
+    await f.completion.failRunSetup(f.setup(workspaceProviderCallFailure(capacityRpcError()), true));
+    expect(await read(f.run.id)).toMatchObject({ status: "failed", errorCode: "setup_failed" });
+    expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
   });
 
   it("waits for an updating runtime on an answered interaction instead of its two-attempt continuation retry", async () => {

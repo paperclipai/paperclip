@@ -1,3 +1,4 @@
+import { configurationIncompleteRecoveryFingerprint, isDotSubscriptionExpiredConfiguration } from "../configuration-incomplete.js";
 import { NON_RETRYABLE_PREFLIGHT_FAILURE_CODES } from "../continuation-cause.js";
 import { wakeWaitersOfStalledIssues, type BlockerStallWakeup } from "./blocker-stall-wakeups.js";
 import { wakeReadyPoolDependentsForBlocker } from "../headless-task-queue.js";
@@ -224,7 +225,7 @@ import {
 } from "./origins.js";
 import { withRecoveryContext } from "./status-only-context.js";
 import { getExecutionBlocker } from "../execution-blocker.js";
-import { readWorkspaceProviderFailure, WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderFailureMessage } from "../workspace-provider-failure.js";
+import { readWorkspaceProviderFailure, WORKSPACE_PROVIDER_FAILED_CODE, WORKSPACE_RUNTIME_CAPACITY_CODE, WORKSPACE_RUNTIME_UNAVAILABLE_CODE, WORKSPACE_RUNTIME_UPDATING_CODE, WORKSPACE_STORAGE_INCOMPLETE_CODE, WORKSPACE_STORAGE_PENDING_CODE, workspaceProviderFailureMessage } from "../workspace-provider-failure.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
 import {
@@ -918,6 +919,8 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   // A refused /swarm waits for the user; every automatic attempt would refuse again.
   ANTIGRAVITY_SWARM_UNAVAILABLE,
   "project_access_denied",
+  "github_auth_required",
+  "github_repo_not_accessible",
   "configuration_incomplete",
   "native_provider_model_rejected",
   "provider_tool_definition_invalid",
@@ -950,6 +953,7 @@ const NON_RETRYABLE_CONTINUATION_ERROR_CODES = new Set<string>([
   WORKSPACE_STORAGE_PENDING_CODE,
   WORKSPACE_STORAGE_INCOMPLETE_CODE,
   WORKSPACE_RUNTIME_UPDATING_CODE,
+  WORKSPACE_RUNTIME_CAPACITY_CODE,
   WORKSPACE_RUNTIME_UNAVAILABLE_CODE,
   WORKSPACE_PROVIDER_FAILED_CODE,
   ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE,
@@ -3166,13 +3170,9 @@ export function recoveryService(
         input.latestRun,
       );
       if (configurationFingerprint) {
-        return [
-          "source_scoped_recovery",
-          input.issue.companyId,
-          input.issue.id,
-          input.recoveryCause,
-          configurationFingerprint,
-        ].join(":");
+        return configurationIncompleteRecoveryFingerprint(
+          input.issue.companyId, input.issue.id, configurationFingerprint,
+        );
       }
     }
     return [
@@ -3235,6 +3235,8 @@ export function recoveryService(
     });
     const isProviderQuotaWait = recoveryCause === "provider_quota";
     const isEnvironmentProviderWait = recoveryCause === ENVIRONMENT_PROVIDER_UNAVAILABLE_CODE;
+    const configurationIncomplete = recoveryCause === "configuration_incomplete"
+      ? readConfigurationIncompletePayload(input.latestRun) : null;
     const now = new Date();
     const actions = database === db ? recoveryActionsSvc : issueRecoveryActionService(database);
     const action = await actions.upsertSourceScoped({
@@ -3268,6 +3270,8 @@ export function recoveryService(
         }),
         failureSummary:
           summarizeRunFailureForIssueComment(input.latestRun)?.trim() ?? null,
+        ...(isDotSubscriptionExpiredConfiguration(configurationIncomplete)
+          ? { configurationIncompleteReason: configurationIncomplete.reason } : {}),
       },
       evidenceOnCreate: isProviderQuotaWait || isEnvironmentProviderWait
         ? {}
@@ -3295,16 +3299,18 @@ export function recoveryService(
                       ? "Paperclip could not copy the project's repository into the task's workspace. Restore access to the repository in the project settings, then press Retry."
                       : "The task's workspace could not be used, so the agent did not start. Press Retry to start it again."
                   : recoveryCause === "configuration_incomplete"
-                    ? buildConfigurationIncompleteRecoveryNoticeSeed(
-                        readConfigurationIncompletePayload(input.latestRun),
-                      ).nextAction
+                    ? buildConfigurationIncompleteRecoveryNoticeSeed(configurationIncomplete).nextAction
                     : recoveryCause === "execution_review_participant_recovery"
                       ? "The reviewer did not finish the review. Choose a reviewer, or press Retry to ask the same reviewer again."
                       : input.latestRun?.errorCode === "project_access_denied"
                         ? parseObject(parseObject(input.latestRun.resultJson).projectAccessDenied).reason === "private_project"
                           ? "Add this agent to the private project’s access members, then press Retry."
                           : "Grant this agent access to the project, then press Retry."
-                        : input.latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
+                        : input.latestRun?.errorCode === "github_auth_required"
+                          ? "Connect or authorize GitHub access for this project's repository, then press Retry."
+                          : input.latestRun?.errorCode === "github_repo_not_accessible"
+                            ? "Verify the repository exists and that your GitHub connection can access it, then press Retry."
+                            : input.latestRun?.errorCode === WORKSPACE_PROVIDER_FAILED_CODE
                           ? (() => {
                               const msg = workspaceProviderFailureMessage(readWorkspaceProviderFailure(input.latestRun.resultJson));
                               return msg ? `${msg.replace(/[.!?]+$/, "")}.` : RETRY_FROM_SAVED_WORK_NEXT_ACTION;

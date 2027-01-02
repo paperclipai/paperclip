@@ -27,10 +27,6 @@ export function getCompanyPathSegments(pathname: string, companyPrefix: string |
   return segments.slice(1);
 }
 
-export function hasProjectChatParam(search: string): boolean {
-  return Boolean(new URLSearchParams(search).get("chat"));
-}
-
 export function isProjectChatShellRoute(companySegments: readonly string[], search = ""): boolean {
   const root = companySegments[0]?.toLowerCase();
   const projectRef = companySegments[1];

@@ -430,6 +430,7 @@ export function issueListBroadcastExclusions(companyId: string) {
     queryKeys.issues.labels(companyId),
     queryKeys.issues.onboardingFirstTask(companyId),
     queryKeys.issues.starPromptDone(companyId),
+    [...queryKeys.issues.list(companyId), "project"] as const,
     [...queryKeys.issues.list(companyId), "visible-row-details"] as const,
   ];
 }

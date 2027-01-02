@@ -126,8 +126,8 @@ async function collect(state: State, evidence: MuseQualificationEvidence) {
     if (!finalized || run.status !== "succeeded" || run.runtimeMode !== "native") continue;
     const issue = await request<{ status: string }>(state, "GET", `/issues/${sample.issueId}`);
     if (issue.status !== "done") continue;
-    const document = await request<{ body: string }>(state, "GET", `/issues/${sample.issueId}/documents/report`);
-    if (!document.body?.trim()) continue;
+    const document = await request<{ body?: unknown } | null | undefined>(state, "GET", `/issues/${sample.issueId}/documents/report`);
+    if (typeof document?.body !== "string") continue;
     sample.documentSha256 = createHash("sha256").update(document.body).digest("hex");
     sample.documentMarkerVerified = document.body.includes(sampleMarker(state.qualificationId, sample.slot));
     sample.nativeSucceeded = sample.documentMarkerVerified;

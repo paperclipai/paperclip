@@ -1,6 +1,9 @@
 import express from "express";
 import request from "supertest";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { SpanStatusCode, context, trace } from "@opentelemetry/api";
+import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
+import { InMemorySpanExporter, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   budgetPolicies,
   issues,
@@ -13,8 +16,10 @@ import type { Db } from "@paperclipai/db";
 
 const mocks = vi.hoisted(() => ({
   listProjects: vi.fn(),
+  listSummaries: vi.fn(),
   decide: vi.fn(),
   decideReads: vi.fn(),
+  projectDiscoveryCandidateIds: vi.fn(),
   listProjectWorkspaceProviders: vi.fn(),
   listCurrentRuntimeServicesForProjectWorkspaces: vi.fn(),
 }));
@@ -25,10 +30,12 @@ vi.mock("../services/index.js", async (importOriginal) => {
     ...actual,
     projectService: () => ({
       list: mocks.listProjects,
+      listSummaries: mocks.listSummaries,
     }),
     accessService: () => ({
       decide: mocks.decide,
       decideReads: mocks.decideReads,
+      projectDiscoveryCandidateIds: mocks.projectDiscoveryCandidateIds,
     }),
     logActivity: vi.fn(),
     workspaceOperationService: () => ({}),
@@ -79,10 +86,19 @@ describe("projects list performance and fail-closed authorization", () => {
 
   beforeEach(() => {
     mocks.listProjects.mockReset();
+    mocks.listSummaries.mockReset();
     mocks.decide.mockReset();
     mocks.decideReads.mockReset();
+    mocks.projectDiscoveryCandidateIds.mockReset();
     mocks.listProjectWorkspaceProviders.mockReset().mockResolvedValue(null);
     mocks.listCurrentRuntimeServicesForProjectWorkspaces.mockReset().mockResolvedValue(new Map());
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    trace.disable();
+    context.disable();
   });
 
   it("parallelizes company-wide project:read ACL with svc.list for board actors and skips decideReads when all projects are open", async () => {
@@ -637,5 +653,187 @@ describe("projects list performance and fail-closed authorization", () => {
     expect(goalsStarted).toBe(false);
     expect(managedStarted).toBe(false);
     expect(budgetsStarted).toBe(false);
+  });
+
+  it("emits compact Server-Timing across board, summary, and non-board project lists with endpoint-gated foldable OTel spans", async () => {
+    const exporter = new InMemorySpanExporter();
+    const provider = new TracerProvider({
+      spanProcessors: [new SimpleSpanProcessor({ exporter })],
+    });
+    const manager = new AsyncLocalStorageContextManager().enable();
+    context.setGlobalContextManager(manager);
+    trace.setGlobalTracerProvider(provider);
+
+    try {
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+      mocks.listProjects.mockResolvedValue([
+        { id: projectAId, companyId, name: "Open A", visibility: "open" },
+        { id: projectBId, companyId, name: "Private B", visibility: "private" },
+      ]);
+      mocks.decide.mockResolvedValue({
+        allowed: true,
+        reason: "allow_simple_company_member",
+        action: "project:read",
+        explanation: "Allowed",
+      });
+      mocks.decideReads.mockResolvedValue([{ allowed: true }]);
+
+      const boardApp = createRouteApp({
+        type: "board",
+        userId: "user-1",
+        source: "session",
+        isInstanceAdmin: false,
+        companyIds: [companyId],
+        memberships: [{ companyId, membershipRole: "member", status: "active" }],
+      });
+
+      const boardRes = await request(boardApp).get(`/api/companies/${companyId}/projects`).expect(200);
+      const boardHeader = String(boardRes.headers["server-timing"] ?? "");
+      expect(boardHeader).toMatch(/^paperclip_projects;dur=\d+\.\d+, /);
+      expect(boardHeader).toContain("projects_list;dur=");
+      expect(boardHeader).toContain("projects_decide;dur=");
+      expect(boardHeader).toContain("projects_filter;dur=");
+      expect(boardHeader).not.toContain(companyId);
+      expect(boardHeader).not.toContain(projectAId);
+      expect(exporter.getFinishedSpans()).toHaveLength(0);
+
+      vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "otel-collector.internal:4318");
+      mocks.projectDiscoveryCandidateIds.mockResolvedValue([projectAId, projectBId]);
+      mocks.listSummaries.mockResolvedValue([
+        { id: projectAId, name: "Open A", visibility: "open", status: "in_progress" },
+      ]);
+      mocks.decideReads.mockResolvedValue([{ allowed: true }]);
+
+      const rootTracer = trace.getTracer("http.server.test");
+      await rootTracer.startActiveSpan("GET /api/companies/:companyId/projects", async (httpSpan) => {
+        const summaryRes = await request(boardApp)
+          .get(`/api/companies/${companyId}/projects?view=summary`)
+          .expect(200);
+        const summaryHeader = String(summaryRes.headers["server-timing"] ?? "");
+        expect(summaryHeader).toMatch(/^paperclip_projects;dur=\d+\.\d+, /);
+        expect(summaryHeader).toContain("projects_candidates;dur=");
+        expect(summaryHeader).toContain("projects_list;dur=");
+        expect(summaryHeader).toContain("projects_filter;dur=");
+        httpSpan.end();
+      });
+
+      const summarySpans = exporter.getFinishedSpans();
+      const byName = new Map(summarySpans.map((span) => [span.name, span]));
+      const httpSpan = byName.get("GET /api/companies/:companyId/projects")!;
+      const listRootSpan = byName.get("project.list")!;
+      const candidatesSpan = byName.get("project.list.candidates")!;
+      const listPhaseSpan = byName.get("project.list.list")!;
+      const filterSpan = byName.get("project.list.filter")!;
+
+      expect(listRootSpan.instrumentationScope.name).toBe("paperclip.project-read");
+      expect(listRootSpan.parentSpanContext?.spanId).toBe(httpSpan.spanContext().spanId);
+      expect(candidatesSpan.parentSpanContext?.spanId).toBe(listRootSpan.spanContext().spanId);
+      expect(listPhaseSpan.parentSpanContext?.spanId).toBe(listRootSpan.spanContext().spanId);
+      expect(filterSpan.parentSpanContext?.spanId).toBe(listRootSpan.spanContext().spanId);
+      expect(listRootSpan.attributes).toEqual({
+        "paperclip.project_list.view": "summary",
+        "paperclip.project_list.count": 1,
+      });
+      expect(candidatesSpan.status.code).not.toBe(SpanStatusCode.ERROR);
+
+      exporter.reset();
+      mocks.listProjects.mockResolvedValue([
+        { id: projectAId, companyId, name: "Allowed A", visibility: "open" },
+      ]);
+      mocks.decideReads.mockResolvedValue([{ allowed: true }]);
+      const agentApp = createRouteApp({
+        type: "agent",
+        agentId: "agent-1",
+        companyId,
+        runId: "run-1",
+      });
+      const agentRes = await request(agentApp).get(`/api/companies/${companyId}/projects`).expect(200);
+      const agentHeader = String(agentRes.headers["server-timing"] ?? "");
+      expect(agentHeader).toMatch(/^paperclip_projects;dur=\d+\.\d+, /);
+      expect(agentHeader).toContain("projects_list;dur=");
+      expect(agentHeader).toContain("projects_trust;dur=");
+      expect(agentHeader).toContain("projects_filter;dur=");
+    } finally {
+      manager.disable();
+      await provider.shutdown();
+    }
+  });
+
+  it("skips per-project decideReads for open projects on ?view=summary for board actors, checks private projects, and strips internal visibility from response", async () => {
+    mocks.projectDiscoveryCandidateIds.mockResolvedValue(null);
+    mocks.decide.mockResolvedValue({
+      allowed: true,
+      reason: "allow_simple_company_member",
+      action: "project:read",
+      explanation: "Allowed",
+    });
+    mocks.listSummaries.mockResolvedValue([
+      {
+        id: projectAId,
+        name: "Open Summary A",
+        status: "in_progress",
+        description: "Summary A",
+        descriptionTruncated: false,
+        visibility: "open",
+      },
+      {
+        id: projectBId,
+        name: "Private Summary B",
+        status: "in_progress",
+        description: "Summary B",
+        descriptionTruncated: false,
+        visibility: "private",
+      },
+    ]);
+    mocks.decideReads.mockResolvedValue([{ allowed: false }]);
+
+    const app = createRouteApp({
+      type: "board",
+      userId: "user-1",
+      source: "session",
+      isInstanceAdmin: false,
+      companyIds: [companyId],
+      memberships: [{ companyId, membershipRole: "member", status: "active" }],
+    });
+
+    const res = await request(app)
+      .get(`/api/companies/${companyId}/projects?view=summary&limit=50`)
+      .expect(200);
+    expect(res.body).toEqual({
+      projects: [
+        {
+          id: projectAId,
+          name: "Open Summary A",
+          status: "in_progress",
+          description: "Summary A",
+          descriptionTruncated: false,
+        },
+      ],
+      nextCursor: null,
+    });
+    expect(res.body.projects[0]).not.toHaveProperty("visibility");
+    expect(mocks.decideReads).toHaveBeenCalledTimes(1);
+    expect(mocks.decideReads).toHaveBeenCalledWith(
+      expect.objectContaining({ type: "board", userId: "user-1" }),
+      [{ type: "project", companyId, projectId: projectBId }],
+    );
+
+    mocks.decideReads.mockReset();
+    mocks.listSummaries.mockResolvedValue([
+      {
+        id: projectAId,
+        name: "Open Summary A",
+        status: "in_progress",
+        description: null,
+        descriptionTruncated: false,
+        visibility: "open",
+      },
+    ]);
+    const allOpenRes = await request(app)
+      .get(`/api/companies/${companyId}/projects?view=summary&limit=50`)
+      .expect(200);
+    expect(allOpenRes.body.projects).toHaveLength(1);
+    expect(allOpenRes.body.projects[0]).not.toHaveProperty("visibility");
+    expect(mocks.decideReads).not.toHaveBeenCalled();
   });
 });

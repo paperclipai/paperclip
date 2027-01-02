@@ -9,6 +9,7 @@ import {
   planSourceSwitch,
   rowsFromValue,
   secretNameFromKey,
+  suggestEnvKeyForSecret,
   validateName,
   valueFromRows,
   type EnvRow,
@@ -281,5 +282,25 @@ describe("name suggestion helpers", () => {
 
   it("envKeyFromSecretName uppercases to snake", () => {
     expect(envKeyFromSecretName("github token")).toBe("GITHUB_TOKEN");
+  });
+
+  it("suggestEnvKeyForSecret fills valid, unoccupied names when current name is blank", () => {
+    expect(suggestEnvKeyForSecret("", "youtube-proxy-url", new Set())).toBe("YOUTUBE_PROXY_URL");
+    expect(suggestEnvKeyForSecret("   ", "github_token", new Set())).toBe("GITHUB_TOKEN");
+  });
+
+  it("suggestEnvKeyForSecret preserves non-empty names", () => {
+    expect(suggestEnvKeyForSecret("CUSTOM_KEY", "github-token", new Set())).toBeNull();
+  });
+
+  it("suggestEnvKeyForSecret skips invalid env var names such as leading-digit secrets", () => {
+    expect(suggestEnvKeyForSecret("", "123-token", new Set())).toBeNull();
+    expect(suggestEnvKeyForSecret("", "---", new Set())).toBeNull();
+    expect(suggestEnvKeyForSecret("", undefined, new Set())).toBeNull();
+  });
+
+  it("suggestEnvKeyForSecret skips names already occupied by another row", () => {
+    expect(suggestEnvKeyForSecret("", "github-token", new Set(["GITHUB_TOKEN"]))).toBeNull();
+    expect(suggestEnvKeyForSecret("", "github-token", new Set(["OTHER_TOKEN"]))).toBe("GITHUB_TOKEN");
   });
 });

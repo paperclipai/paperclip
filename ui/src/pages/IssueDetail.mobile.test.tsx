@@ -202,10 +202,6 @@ vi.mock("../hooks/useStreamlinedUiEnabled", () => ({
   useStreamlinedUiEnabled: () => ({ enabled: true, loaded: true }),
 }));
 
-vi.mock("../hooks/useClassicTaskInterfaceEnabled", () => ({
-  useClassicTaskInterfaceEnabled: () => ({ enabled: false, loaded: true }),
-}));
-
 vi.mock("@/hooks/useCoordinatorWorkspaceEnabled", () => ({
   useCoordinatorWorkspaceEnabled: () => ({ enabled: false, loaded: true, userId: "user-1" }),
 }));
@@ -582,6 +578,66 @@ describe("IssueDetail & AgentChat mobile parity", () => {
     expect(document.querySelector('[data-testid="mobile-task-side-panel"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="task-side-panel-sentinel"]')?.textContent).toContain("PAP-9001");
     expect(container.querySelector<HTMLButtonElement>('button[aria-label="Hide properties"]')).not.toBeNull();
+  });
+
+  it("tracks visualViewport height and keyboard state on the portalled mobile task side panel", async () => {
+    testState.issue = CHAT_ISSUE;
+    const viewport = Object.assign(new EventTarget(), { height: 695, offsetTop: 0, scale: 1 });
+    const prevClientHeight = Object.getOwnPropertyDescriptor(document.documentElement, "clientHeight");
+    Object.defineProperty(document.documentElement, "clientHeight", { configurable: true, value: 695 });
+    vi.stubGlobal("visualViewport", viewport);
+
+    try {
+      await act(async () => {
+        root.render(
+          <Harness initialEntry="/PAP/chats/chief-of-staff">
+            <BreadcrumbBar showPropertiesToggle />
+            <TaskDetailSurface
+              conversation={{
+                agent: AGENT,
+                issue: CHAT_ISSUE,
+                ensureIssue: async () => CHAT_ISSUE,
+              }}
+            />
+          </Harness>,
+        );
+      });
+      await flush();
+
+      const showToggle = container.querySelector<HTMLButtonElement>('button[aria-label="Show properties"]');
+      expect(showToggle).not.toBeNull();
+      await act(async () => {
+        showToggle!.click();
+      });
+      await flush();
+
+      const sheet = document.querySelector<HTMLElement>('[data-testid="mobile-task-side-panel"]');
+      expect(sheet).not.toBeNull();
+      expect(sheet!.dataset.mobile).toBe("true");
+      expect(sheet!.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+      expect(sheet!.dataset.keyboardOpen).toBeUndefined();
+
+      await act(async () => {
+        viewport.height = 358;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+      expect(sheet!.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("358px");
+      expect(sheet!.dataset.keyboardOpen).toBe("true");
+
+      await act(async () => {
+        viewport.height = 695;
+        viewport.dispatchEvent(new Event("resize"));
+      });
+      expect(sheet!.style.getPropertyValue("--mobile-chat-viewport-height")).toBe("695px");
+      expect(sheet!.dataset.keyboardOpen).toBeUndefined();
+    } finally {
+      if (prevClientHeight) {
+        Object.defineProperty(document.documentElement, "clientHeight", prevClientHeight);
+      } else {
+        Reflect.deleteProperty(document.documentElement, "clientHeight");
+      }
+      vi.unstubAllGlobals();
+    }
   });
 
   it("does not move an existing Recents task to the top when opened passively", async () => {

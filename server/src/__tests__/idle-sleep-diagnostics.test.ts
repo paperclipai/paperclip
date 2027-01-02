@@ -33,14 +33,16 @@ function database(present: string[] = [], change?: (row: Record<string, unknown>
 
 describe("owned idle sleep diagnostics", () => {
   it("reports simultaneous blockers from every predicate in one safe snapshot", async () => {
-    const f = database(["agent_api_keys", "heartbeat_runs", "chat_deliveries", "muse_mailbox_items", "budget_evaluation_work"]);
+    const f = database(["agent_api_keys", "heartbeat_runs", "chat_deliveries", "muse_mailbox_items", "budget_evaluation_work",
+      "grok_bot_routines", "grok_bot_dispatches"]);
     const result = await readIdleSleepSafety(f.db, hold, () => now, ownerId, localNone,
       undefined, undefined, false, false, collect);
     expect(result.backgroundWork).toBe("present");
     expect(result.diagnostics?.complete).toBe(true);
     expect(result.diagnostics?.checks.filter(check => check.state === "present").map(check => check.reason))
-      .toEqual(["agent_api_keys", "budget_evaluation_work", "chat_deliveries", "heartbeat_runs", "muse_mailbox_items"]);
-    expect(f.keys()).toHaveLength(79);
+      .toEqual(["agent_api_keys", "budget_evaluation_work", "chat_deliveries", "grok_bot_dispatches", "grok_bot_routines",
+        "heartbeat_runs", "muse_mailbox_items"]);
+    expect(f.keys()).toHaveLength(81);
     expect(f.keys()).toEqual(expect.arrayContaining(["issue_timers", "mcp_file_tickets", "mcp_authorization_handoffs", "controller_instances.peer_active_lease"]));
     expect(new Set(f.keys()).size).toBe(f.keys().length);
     const inventory = readFileSync(new URL("../../../doc/plans/2026-11-02-sleep-blocker-inventory.md", import.meta.url), "utf8");

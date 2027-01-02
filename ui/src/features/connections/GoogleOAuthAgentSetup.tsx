@@ -1,5 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ChevronRight, Loader2 } from "lucide-react";
+import { useMemo, type ReactNode } from "react";
 import {
   GOOGLE_WORKSPACE_CLOSED_BETA_SLUG,
   GOOGLE_WORKSPACE_SERVICE_GROUPS,
@@ -11,18 +10,13 @@ import {
   type ConnectionMethodDef,
   type GoogleWorkspaceServiceSelection,
 } from "@paperclipai/shared";
-import { agentSetupProgressApi } from "@/api/agentSetupProgress";
-import { AgentSetupPrompt } from "@/components/AgentSetupPrompt";
 import {
-  AgentSetupProgressPanel,
   agentSetupProgressInstructions,
-  useAgentSetupProgress,
   type AgentSetupProgressClient,
   type AgentSetupStep,
 } from "@/components/AgentSetupProgress";
 import { InlineBanner } from "@/components/InlineBanner";
-import { Button } from "@/components/ui/button";
-import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
+import { OAuthAgentSetupShell } from "./CustomerOAuthAgentSetup";
 import { GoogleWorkspaceServiceFields } from "./GoogleWorkspaceServices";
 
 /** Suggested checklist steps for the external setup agent; it may adjust them as it works. */
@@ -180,103 +174,28 @@ export function GoogleOAuthAgentSetup({
   entry,
   method,
   callbackUrl,
-  companyId,
-  progressClient,
-  progressAccountId,
-  onAgentOAuthClientReceived,
   alphaNotice = null,
   workspaceServices,
   onWorkspaceServicesChange,
-  hasCredentials = false,
-  error = null,
-  manualFields,
+  ...rest
 }: GoogleOAuthAgentSetupProps) {
-  const [advancedOpen, setAdvancedOpen] = useState(hasCredentials || Boolean(error));
-  const [agentClientReady, setAgentClientReady] = useState(false);
-  const [agentClientError, setAgentClientError] = useState<string | null>(null);
-  const [agentClientRetryNonce, setAgentClientRetryNonce] = useState(0);
-  const loadedClientRevision = useRef<string | null>(null);
-
-  const agentProgress = useAgentSetupProgress({
-    companyId,
-    purpose: "google_oauth_connection",
-    subjectId: entry.slug,
-    enabled: Boolean(companyId),
-    ...(progressClient ? { client: progressClient } : {}),
-    ...(progressAccountId ? { accountId: progressAccountId } : {}),
-  });
-
-  const promptReady = !companyId || Boolean(agentProgress.handoff) || Boolean(agentProgress.error);
-
-  useEffect(() => {
-    if (hasCredentials) setAdvancedOpen(true);
-  }, [hasCredentials]);
-
-  useEffect(() => {
-    if (error) setAdvancedOpen(true);
-  }, [error]);
-
-  const progressId = agentProgress.progress?.id ?? null;
-  const progressHasOAuthClient = agentProgress.progress?.hasOAuthClient === true;
-  const progressUpdatedAt = agentProgress.progress?.updatedAt ?? null;
-  const fetchClient = progressClient?.getOAuthClient ?? agentSetupProgressApi.getOAuthClient;
-
-  useEffect(() => {
-    if (!progressId || !progressHasOAuthClient) {
-      setAgentClientReady(false);
-      return;
-    }
-    const revisionKey = `${progressId}:${progressUpdatedAt ?? ""}`;
-    if (loadedClientRevision.current === revisionKey) return;
-    let cancelled = false;
-    let retryTimer: ReturnType<typeof setTimeout> | null = null;
-    const MAX_AUTO_RETRIES = 2;
-    setAgentClientError(null);
-
-    const attemptLoad = (attempt: number) => {
-      fetchClient(progressId).then(
-        (result) => {
-          if (cancelled) return;
-          loadedClientRevision.current = revisionKey;
-          setAgentClientError(null);
-          setAgentClientReady(true);
-          onAgentOAuthClientReceived?.(result);
-        },
-        () => {
-          if (cancelled) return;
-          if (attempt < MAX_AUTO_RETRIES) {
-            retryTimer = setTimeout(() => attemptLoad(attempt + 1), 250 * (attempt + 1));
-            return;
-          }
-          setAgentClientError("Paperclip received your agent's OAuth client, but couldn't load it.");
-          setAdvancedOpen(true);
-        },
-      );
-    };
-
-    attemptLoad(0);
-    return () => {
-      cancelled = true;
-      if (retryTimer !== null) clearTimeout(retryTimer);
-    };
-  }, [progressId, progressHasOAuthClient, progressUpdatedAt, fetchClient, onAgentOAuthClientReceived, agentClientRetryNonce]);
-
   const noWorkspaceServicesSelected =
     workspaceServices !== undefined && Object.keys(workspaceServices).length === 0;
 
-  const prompt = useMemo(
-    () => buildGoogleOAuthAgentSetupPrompt({
-      entry,
-      method,
-      callbackUrl,
-      workspaceServices,
-      handoff: agentProgress.handoff,
-    }),
-    [entry, method, callbackUrl, workspaceServices, agentProgress.handoff],
+  const buildPrompt = useMemo(
+    () => (handoff: AgentSetupProgressHandoff | null) =>
+      buildGoogleOAuthAgentSetupPrompt({
+        entry,
+        method,
+        callbackUrl,
+        workspaceServices,
+        handoff,
+      }),
+    [entry, method, callbackUrl, workspaceServices],
   );
 
-  return (
-    <div className="space-y-5" data-testid="self-hosted-google-agent-setup">
+  const beforePrompt = (
+    <>
       {alphaNotice ? (
         <InlineBanner tone="warning">{alphaNotice}</InlineBanner>
       ) : null}
@@ -297,88 +216,25 @@ export function GoogleOAuthAgentSetup({
           ) : null}
         </div>
       ) : null}
+    </>
+  );
 
-      <div className="space-y-3">
-        <p className="text-sm text-muted-foreground">
-          <span className="text-foreground">Have your agent set up a Google OAuth client for {entry.name}.</span>{" "}
-          Paste this prompt into an agent such as Claude Code, Codex, or ChatGPT.
-          {agentProgress.handoff
-            ? " It will enable the required APIs, report live progress here, and send the OAuth client back to Paperclip automatically."
-            : " It will help enable the required APIs, register Paperclip’s callback URL, and give you a Client ID and Client secret to paste under Advanced."}
-        </p>
-
-        {agentProgress.error ? (
-          <InlineBanner tone="warning" title="Live progress isn’t available">
-            {agentProgress.error} The prompt still works; your agent just won’t show its steps here.{" "}
-            <Button type="button" variant="outline" size="sm" className="ml-1" onClick={agentProgress.renew}>
-              Try again
-            </Button>
-          </InlineBanner>
-        ) : null}
-
-        {promptReady ? (
-          <AgentSetupPrompt
-            prompt={prompt}
-            label="Set it up with your agent"
-            title={`Set up ${entry.name} with your agent`}
-            description={
-              agentProgress.handoff
-                ? `Paste this into your agent to set up a Google OAuth client for ${entry.name}. It includes a short-lived link for this setup, so don’t share it.`
-                : `Paste this into your agent to set up a Google OAuth client for ${entry.name}, then paste the Client ID and Client secret under Advanced.`
-            }
-            side="bottom"
-          />
-        ) : (
-          <p className="flex items-center gap-2 text-sm text-muted-foreground">
-            <Loader2 className="h-4 w-4 animate-spin" /> Preparing the prompt…
-          </p>
-        )}
-
-        {agentProgress.handoff ? (
-          <AgentSetupProgressPanel
-            progress={agentProgress.progress}
-            subject={entry.name}
-            expired={agentProgress.expired}
-            onRenew={agentProgress.renew}
-            refreshError={agentProgress.refreshError}
-            onRetryRefresh={agentProgress.retryRefresh}
-          />
-        ) : null}
-
-        {agentClientReady ? (
-          <p role="status" className="text-sm text-foreground" data-testid="agent-oauth-client-ready">
-            Your agent configured the Google OAuth client. Click Continue to sign in.
-          </p>
-        ) : null}
-
-        {agentClientError ? (
-          <InlineBanner
-            tone="warning"
-            actions={
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={() => setAgentClientRetryNonce((count) => count + 1)}
-              >
-                Try again
-              </Button>
-            }
-          >
-            {agentClientError} Try again, or paste the Client ID and Client secret under Advanced.
-          </InlineBanner>
-        ) : null}
-      </div>
-
-      <Collapsible open={advancedOpen} onOpenChange={setAdvancedOpen}>
-        <CollapsibleTrigger className="group flex items-center gap-1 text-sm font-medium text-muted-foreground hover:text-foreground">
-          <ChevronRight className="h-4 w-4 transition-transform group-data-[state=open]:rotate-90" />
-          Advanced
-        </CollapsibleTrigger>
-        <CollapsibleContent className="mt-3">
-          {manualFields}
-        </CollapsibleContent>
-      </Collapsible>
-    </div>
+  return (
+    <OAuthAgentSetupShell
+      entry={entry}
+      method={method}
+      purpose="google_oauth_connection"
+      testId="self-hosted-google-agent-setup"
+      leadHeadline={`Have your agent set up a Google OAuth client for ${entry.name}.`}
+      handoffBody=" It will enable the required APIs, report live progress here, and send the OAuth client back to Paperclip automatically."
+      manualBody=" It will help enable the required APIs, register Paperclip’s callback URL, and give you a Client ID and Client secret to paste under Advanced."
+      handoffDescription={`Paste this into your agent to set up a Google OAuth client for ${entry.name}. It includes a short-lived link for this setup, so don’t share it.`}
+      manualDescription={`Paste this into your agent to set up a Google OAuth client for ${entry.name}, then paste the Client ID and Client secret under Advanced.`}
+      readyMessage="Your agent configured the Google OAuth client. Click Continue to sign in."
+      errorFallbackText="Try again, or paste the Client ID and Client secret under Advanced."
+      buildPrompt={buildPrompt}
+      beforePrompt={beforePrompt}
+      {...rest}
+    />
   );
 }

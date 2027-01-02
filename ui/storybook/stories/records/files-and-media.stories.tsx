@@ -13,7 +13,7 @@ const meta = {
   component: RecordsStorybookHost,
   parameters: {
     layout: "fullscreen",
-    initialEntries: ["/PAP/records/aeo/blog-posts"],
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
     recordsFixture: {} satisfies RecordsFixtureSeedOptions,
     paperclip: {
       capabilities: ["records/files-and-media"],
@@ -104,7 +104,7 @@ export const TableFilesAndMediaPreview: Story = {
 
 export const BoardCardMediaCoverPreview: Story = {
   parameters: {
-    initialEntries: ["/PAP/records/aeo/blog-posts"],
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
     recordsFixture: {
       defaultViewByDatabase: {
         "aeo/blog-posts": "board",
@@ -144,9 +144,54 @@ export const BoardCardMediaCoverPreview: Story = {
   },
 };
 
+export const DefaultBoardImageCoverPreview: Story = {
+  parameters: {
+    initialEntries: ["/PAP/databases/aeo/blog-posts"],
+    recordsFixture: {
+      defaultViewByDatabase: {
+        "aeo/blog-posts": "board",
+      },
+      boardVisibleColumnIds: ["col-bp-media", "col-bp-format", "col-bp-publish-date"],
+      boardViewSettings: {
+        colorColumns: true,
+        cardSize: "medium",
+      },
+    } satisfies RecordsFixtureSeedOptions,
+  },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const body = within(canvasElement.ownerDocument.body);
+
+    await expect(
+      await canvas.findByText("How to run an autonomous software company"),
+    ).toBeInTheDocument();
+
+    // Even with cardPreview omitted from view settings and the Media column visible,
+    // image covers render automatically at the top of Kanban cards without duplicating
+    // the cover image as a raw filename pill in the card body.
+    await expect(
+      canvas.getByRole("img", { name: "autonomous-control-plane.jpg" }),
+    ).toBeInTheDocument();
+    await expect(
+      canvas.getByRole("img", { name: "single-edge-relations.jpg" }),
+    ).toBeInTheDocument();
+    await expect(canvas.queryByText("autonomous-control-plane.jpg")).not.toBeInTheDocument();
+    await expect(canvas.queryByText("single-edge-relations.jpg")).not.toBeInTheDocument();
+
+    // Open View settings -> Layout and confirm Card preview defaults to Files
+    await userEvent.click(canvas.getByRole("button", { name: "View settings" }));
+    await userEvent.click(await body.findByRole("button", { name: /Layout/i }));
+
+    const previewGroup = await body.findByRole("radiogroup", { name: "Card preview" });
+    await expect(
+      within(previewGroup).getByRole("radio", { name: "Files" }),
+    ).toHaveAttribute("aria-checked", "true");
+  },
+};
+
 export const UploadAndRemoveFilesOnRecordProperty: Story = {
   parameters: {
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -194,7 +239,7 @@ export const UploadAndRemoveFilesOnRecordProperty: Story = {
 
 export const MarkdownDocumentInlineMediaAndUpload: Story = {
   parameters: {
-    initialEntries: [`/PAP/records/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
+    initialEntries: [`/PAP/databases/item/${AUTONOMOUS_COMPANY_POST_RECORD_ID}`],
     recordsFixture: {
       seedInlineMediaOnAutonomousPost: true,
     } satisfies RecordsFixtureSeedOptions,
@@ -206,7 +251,7 @@ export const MarkdownDocumentInlineMediaAndUpload: Story = {
       name: "How to run an autonomous software company",
     });
 
-    // Read mode renders inline Markdown image, playable <video>, and downloadable PDF card
+    // The notes show inline Markdown image, playable <video>, and downloadable PDF card
     await expect(
       canvas.getByRole("button", { name: "Open image: Control plane overview" }),
     ).toBeInTheDocument();
@@ -217,9 +262,6 @@ export const MarkdownDocumentInlineMediaAndUpload: Story = {
       canvas.getByRole("button", { name: "Preview editorial-review-checklist.pdf" }),
     ).toBeInTheDocument();
 
-    // Switch into Edit mode, upload a new attachment via the Attach file input, and save
-    await userEvent.click(canvas.getByRole("button", { name: "Edit notes" }));
-
     const attachInput = (await canvas.findByLabelText(
       "Attach file to notes",
     )) as HTMLInputElement;
@@ -227,12 +269,6 @@ export const MarkdownDocumentInlineMediaAndUpload: Story = {
       type: "application/pdf",
     });
     await userEvent.upload(attachInput, attachedDoc);
-
-    const saveBtn = canvas.getByRole("button", { name: "Save" });
-    await waitFor(() => {
-      expect(saveBtn).toBeEnabled();
-    });
-    await userEvent.click(saveBtn);
 
     await waitFor(() => {
       expect(

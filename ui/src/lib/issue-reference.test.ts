@@ -63,6 +63,21 @@ describe("issue-reference", () => {
     expect(parseIssueReferenceFromHref("/issues/:id")).toBeNull();
   });
 
+  it("does not treat project task list routes or task list filter routes as issue detail links", () => {
+    expect(parseIssuePathIdFromPath("/projects/paperclip/issues/all")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/projects/paperclip/issues/all")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/projects/paperclip/issues/active")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/projects/paperclip/issues/PAP-1271")).toBeNull();
+    expect(parseIssuePathIdFromPath("/issues/all")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/issues/all")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/issues/active")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/issues/backlog")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/issues/done")).toBeNull();
+    expect(parseIssuePathIdFromPath("/PAP/issues/recent")).toBeNull();
+    expect(parseIssuePathIdFromPath("/api/issues/PAP-1271")).toBeNull();
+    expect(parseIssueReferenceFromHref("/PAP/projects/paperclip/issues/all")).toBeNull();
+  });
+
   it("treats malformed percent-encoding in issue paths as a non-reference instead of throwing", () => {
     expect(parseIssuePathIdFromPath("/issues/%E0%A4%A")).toBeNull();
     expect(parseIssuePathIdFromPath("${PAPERCLIP_API_URL%/}/api/issues/${ISSUE_ID%/}")).toBeNull();

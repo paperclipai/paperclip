@@ -3,7 +3,7 @@ import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tansta
 import type { Agent, Issue, RoutineDetail as RoutineDetailType, RoutineTrigger } from "@paperclipai/shared";
 import { AlertCircle, Repeat } from "lucide-react";
 import { ApiError } from "@/api/client";
-import { documentAnnotationsApi } from "@/api/document-annotations";
+import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { describeError } from "@/api/errors";
 import { issuesApi } from "@/api/issues";
 import { responsibilitiesApi } from "@/api/responsibilities";
@@ -180,12 +180,8 @@ function RoutineDetailPage({ companyId, routineId, view }: { companyId: string; 
 
   const annotationTarget = { kind: "routine" as const, routineId, documentKey: "description" as const };
   const annotationsQuery = useQuery({
-    queryKey: queryKeys.routines.documentAnnotations(routineId, "description", "all"),
-    queryFn: ({ signal }) =>
-      documentAnnotationsApi.listForTarget(annotationTarget, { status: "all", includeComments: true }, { signal }),
+    ...documentAnnotationsQuery(annotationTarget),
     enabled: Boolean(routine?.descriptionDocument),
-    staleTime: 30_000,
-    refetchOnWindowFocus: false,
   });
   const openCommentCount = (annotationsQuery.data ?? []).filter(
     (thread) => thread.status === "open" && thread.anchorState !== "orphaned",
