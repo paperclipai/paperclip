@@ -132,7 +132,7 @@ it.each([
     observer.observe({
       ...event(eventType, { kind: "dynamicToolCall", item }, "run-one", itemId),
       emittedAt: eventType === "item.started" ? startedAt : completedAt,
-    }, undefined, toolStartedAt);
+    }, { toolStartedAt });
   dispatch("item.started", "denied", { name, arguments: reviewArgs });
   dispatch("item.completed", "denied", { name, is_error: true, error: "Assigned tool unavailable" });
   dispatch("item.started", "review", { name, arguments: reviewArgs });
@@ -182,7 +182,7 @@ it.each([
       item: { name: "paperclip_call_assigned_tool", result: { paperclipRetainToolReceipt: true, output: "confirmed provider-secret" } },
     }, "run-one", "review"),
     emittedAt: completedAt,
-  }, undefined, startedAt);
+  }, { toolStartedAt: startedAt });
   observer.observe(event("turn.completed"));
   await observer.close();
 
@@ -207,10 +207,10 @@ it("keeps a confirmed review receipt alongside cancelled spans at the tool cap",
   observer.observe(event("item.started", { kind: "dynamicToolCall", item: { name } }, "run-one", "dispatch"));
   observer.observe(event("item.completed", {
     kind: "dynamicToolCall", item: { name, result: "Paperclip stopped the active provider turn" },
-  }, "run-one", "dispatch"), stop);
-  observer.observe(event("tool.execution.completed", { name, status: "completed" }, "run-one", "provider"), {
+  }, "run-one", "dispatch"), { toolStop: stop });
+  observer.observe(event("tool.execution.completed", { name, status: "completed" }, "run-one", "provider"), { toolStop: {
     source: "provider", receipt: stop.receipt,
-  });
+  } });
   for (let i = 0; i < 62; i++) {
     observer.observe(event("tool.execution.completed", { name: "read", status: "completed" }, "run-one", String(i)));
   }
@@ -218,7 +218,7 @@ it("keeps a confirmed review receipt alongside cancelled spans at the tool cap",
     kind: "dynamicToolCall",
     item: { name, result: { paperclipRetainToolReceipt: true, output: "confirmed review" } },
   }, "run-one", "review");
-  observer.observe(review, undefined, review.emittedAt);
+  observer.observe(review, { toolStartedAt: review.emittedAt });
   observer.observe(event("turn.cancelled"));
   await observer.close();
 
@@ -434,18 +434,18 @@ it.each([true, false])("exports stopped dispatch and provider spans with tool co
     event(phase, { kind: "dynamicToolCall", item }, "run-one", id);
   observer.observe(event("turn.submitted"));
   observer.observe(dispatch("item.started", "stopped", { name }));
-  observer.observe(dispatch("item.completed", "stopped", { result: courtesy }), { source: "dispatch", receipt: "stop-one" });
+  observer.observe(dispatch("item.completed", "stopped", { result: courtesy }), { toolStop: { source: "dispatch", receipt: "stop-one" } });
   observer.observe(dispatch("item.started", "stopped-two", { name }));
-  observer.observe(dispatch("item.completed", "stopped-two", { result: courtesy }), { source: "dispatch", receipt: "stop-two" });
+  observer.observe(dispatch("item.completed", "stopped-two", { result: courtesy }), { toolStop: { source: "dispatch", receipt: "stop-two" } });
   observer.observe(event("tool.execution.completed", {
     name, status: "completed", output: "second provider result",
-  }, "run-one", "provider-stopped-two"), { source: "provider", receipt: "stop-two" });
+  }, "run-one", "provider-stopped-two"), { toolStop: { source: "provider", receipt: "stop-two" } });
   observer.observe(event("tool.execution.completed", {
     name, status: "completed", output: JSON.stringify(courtesy),
-  }, "run-one", "provider-other"), { source: "provider", receipt: "unknown" });
+  }, "run-one", "provider-other"), { toolStop: { source: "provider", receipt: "unknown" } });
   observer.observe(event("tool.execution.completed", {
     name, status: "completed", output: "different provider serialization",
-  }, "run-one", "provider-stopped"), { source: "provider", receipt: "stop-one" });
+  }, "run-one", "provider-stopped"), { toolStop: { source: "provider", receipt: "stop-one" } });
   observer.observe(event("tool.execution.started", { name }, "run-one", "pending"));
   observer.observe(event("tool.execution.completed", {
     name, status: "failed", output: "upstream failure",
@@ -498,3 +498,17 @@ it.each(["turn.cancelled", "turn.interrupted"] as const)(
     ]);
   },
 );
+
+it("keeps a Bash summary across a denial without annotating other tools", async () => {
+  const { observer, bodies } = setup();
+  const bashInput = { command: "git", hasArguments: true } as const;
+  observer.observe(event("turn.submitted"));
+  observer.observe(event("tool.execution.started", { name: "bash" }, "run-one", "shell"), { bashInput });
+  observer.observe(event("tool.execution.completed", { name: "bash", status: "failed" }, "run-one", "shell"));
+  observer.observe(event("tool.execution.completed", { name: "read" }, "run-one", "read"), { bashInput });
+  observer.observe(event("turn.completed"));
+  await observer.close();
+  const [, shell, read] = bodies[0].resourceSpans[0].scopeSpans[0].spans;
+  expect(spanAttributes(shell)["braintrust.input"]).toBe(JSON.stringify(bashInput));
+  expect(spanAttributes(read)).not.toHaveProperty("braintrust.input");
+});

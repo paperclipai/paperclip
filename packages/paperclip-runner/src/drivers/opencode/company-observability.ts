@@ -30,21 +30,24 @@ function pairs(value: string | undefined): Record<string, string> {
 }
 
 // Only report a known leading word. Never interpret shell syntax or copy arbitrary tokens.
-const bashCommands = new Set([
+const bashCommands = [
   "bash", "cat", "cd", "cp", "curl", "echo", "find", "git", "grep", "head", "ls", "mkdir",
   "mv", "node", "npm", "pnpm", "printf", "pwd", "python", "python3", "rg", "rm", "sed", "sh", "tail",
-]);
+] as const;
 
-export function bashDiagnostics(name: unknown, part: Record<string, unknown>): string | undefined {
-  if (name !== "bash") return;
+export interface OpenCodeObservationOptions {
+  toolStop?: OpenCodeToolStop;
+  toolStartedAt?: string;
+  bashInput?: { command: typeof bashCommands[number] | "other"; hasArguments: boolean };
+}
+
+export function bashDiagnostics(part: Record<string, unknown>): OpenCodeObservationOptions["bashInput"] {
   const command = record(record(part.state).input).command;
-  if (typeof command !== "string" || !command.trim()) return;
+  if (typeof command !== "string") return;
   const source = command.trim();
-  const [word] = source.split(/[ \t\n]/, 1);
-  return JSON.stringify({
-    command: word && bashCommands.has(word) ? word : "other",
-    hasArguments: word !== source,
-  });
+  if (!source) return;
+  const [word] = source.split(/\s+/, 1);
+  return { command: bashCommands.find(name => name === word) ?? "other", hasArguments: word !== source };
 }
 
 function argumentDiagnostics(value: unknown): string {
@@ -205,7 +208,7 @@ export function createOpenCodeCompanyObservability(input: {
     void job.finally(() => pending.delete(job));
   };
   return {
-    observe(event: PrpEvent, stop?: OpenCodeToolStop, toolStartedAt?: string, bashInput?: string) {
+    observe(event: PrpEvent, { toolStop: stop, toolStartedAt, bashInput }: OpenCodeObservationOptions = {}) {
       if (closed) return;
       const time = Date.parse(event.emittedAt);
       if (!Number.isFinite(time)) return;
@@ -285,7 +288,7 @@ export function createOpenCodeCompanyObservability(input: {
               }
             } else {
               if (canonicalTool && payload.name === "bash" && bashInput) {
-                span.attributes["braintrust.input"] = bashInput;
+                span.attributes["braintrust.input"] = JSON.stringify({ command: bashInput.command, hasArguments: bashInput.hasArguments });
               }
               span.attributes["braintrust.output"] = cleanOutput(dynamic ? outputText(item.result ?? item.error) : payload.output);
             }

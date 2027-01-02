@@ -38,8 +38,8 @@ import {
   type OpenCodeMemoryKillProbe,
   type OpenCodeMemoryKillProbePaths,
 } from "./memory-kill-evidence.js";
-import { bashDiagnostics, createOpenCodeCompanyObservability } from "./company-observability.js";
-import { OPEN_CODE_STOP_RECEIPT, OpenCodeFailedToolResult, OpenCodeStoppedToolError, OpenCodeStoppedToolResult, type OpenCodeToolStop } from "./stopped-tool-result.js";
+import { bashDiagnostics, createOpenCodeCompanyObservability, type OpenCodeObservationOptions } from "./company-observability.js";
+import { OPEN_CODE_STOP_RECEIPT, OpenCodeFailedToolResult, OpenCodeStoppedToolError, OpenCodeStoppedToolResult } from "./stopped-tool-result.js";
 import {
   type OpenCodeProviderTrafficEvidence,
   type OpenCodeProviderTrafficMeter,
@@ -2944,7 +2944,7 @@ class OpenCodeHarnessSession implements HarnessSession {
       this.#emit(canonical.eventType, canonical.payload, {
         turnId,
         itemId: canonical.itemId,
-      }, { bashInput: bashDiagnostics(canonical.payload.name, part) });
+      }, { bashInput: bashDiagnostics(part) });
     }
   }
 
@@ -3117,7 +3117,7 @@ class OpenCodeHarnessSession implements HarnessSession {
         itemId: canonical.itemId,
       }, {
         toolStop: typeof receipt === "string" ? { source: "provider", receipt } : undefined,
-        bashInput: bashDiagnostics(canonical.payload.name, part),
+        bashInput: bashDiagnostics(part),
       });
     }
     if (
@@ -3465,7 +3465,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     eventType: PrpEvent["eventType"],
     payload: Record<string, unknown>,
     refs: { turnId?: string; itemId?: string } = {},
-    options?: { bypassTerminalTurnGate?: boolean; toolStop?: OpenCodeToolStop; toolStartedAt?: string; bashInput?: string },
+    options?: OpenCodeObservationOptions & { bypassTerminalTurnGate?: boolean },
   ): string | undefined {
     if (
       !options?.bypassTerminalTurnGate &&
@@ -3527,7 +3527,7 @@ class OpenCodeHarnessSession implements HarnessSession {
     if (this.#activeTraceFrameId !== null) {
       this.#activeTraceEmittedEventIds.push(event.sourceEventId);
     }
-    this.#companyObservability?.observe(event, options?.toolStop, options?.toolStartedAt, options?.bashInput);
+    this.#companyObservability?.observe(event, options);
     this.#transcript.push(structuredClone(event));
     this.#events.push(event);
     return event.emittedAt;
