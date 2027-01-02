@@ -13,6 +13,8 @@ import {
   companies,
   completionContracts,
   createDb,
+  environmentLeases,
+  environments,
   heartbeatRunEvents,
   heartbeatRuns,
   issueComments,
@@ -30,6 +32,7 @@ const mockTelemetryClient = vi.hoisted(() => ({ track: vi.fn() }));
 vi.mock("../telemetry.ts", () => ({ getTelemetryClient: () => mockTelemetryClient }));
 
 import { heartbeatService } from "../services/heartbeat.ts";
+import { withEnvironmentLeaseController } from "../services/environment-lease-controller.ts";
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import {
   ISSUE_TERMINAL_MIN_RUN_AGE_MS,
@@ -69,6 +72,8 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
     await db.delete(activityLog);
     await db.delete(heartbeatRunEvents);
     await db.delete(costEvents);
+    await db.delete(environmentLeases);
+    await db.delete(environments);
     await db.delete(heartbeatRuns);
     await db.delete(completionContracts);
     await db.delete(issues);
@@ -1359,5 +1364,126 @@ describeEmbeddedPostgres("recovery sweepStaleIssueLocks", () => {
       .from(heartbeatRunEvents)
       .where(eq(heartbeatRunEvents.runId, runningRunId));
     expect(events).toEqual([]);
+  });
+
+  it("queues durable pending_cleanup for an orphaned SSH lease when sweepStaleIssueLocks terminalizes a dead run", async () => {
+    const { companyId, agentId, runningRunId } = await seed({
+      runningRunStartedAt: orphanedRunStartedAt(),
+    });
+    const environmentId = randomUUID();
+    const leaseId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(environments).values({
+      id: environmentId,
+      name: `SSH Host ${environmentId}`,
+      driver: "ssh",
+      status: "active",
+      config: { host: "dev.example", port: 22, username: "dev", remoteWorkspacePath: "/home/dev/work" },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Terminal issue holding orphaned SSH lease",
+      status: "done",
+      priority: "high",
+      assigneeAgentId: agentId,
+      checkoutRunId: runningRunId,
+      executionRunId: runningRunId,
+      executionLockedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: leaseId,
+      companyId,
+      environmentId,
+      issueId,
+      heartbeatRunId: runningRunId,
+      status: "active",
+      leasePolicy: "ephemeral",
+      provider: "ssh",
+      providerLeaseId: "ssh://dev@dev.example:22/home/dev/work",
+      metadata: withEnvironmentLeaseController({
+        driver: "ssh",
+        host: "dev.example",
+        port: 22,
+        username: "dev",
+      }),
+    });
+
+    const heartbeat = heartbeatService(db);
+    const result = await heartbeat.sweepStaleIssueLocks({ companyId, issueId });
+    expect(result.terminalizedRunIds).toEqual([runningRunId]);
+    expect(result.cleared).toBe(1);
+
+    const [lease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(lease).toMatchObject({
+      status: "pending_cleanup",
+      failureReason: "orphaned_active_lease_recovered",
+    });
+
+    const [issue] = await db
+      .select({ checkoutRunId: issues.checkoutRunId, executionRunId: issues.executionRunId })
+      .from(issues)
+      .where(eq(issues.id, issueId));
+    expect(issue).toEqual({ checkoutRunId: null, executionRunId: null });
+  });
+
+  it("keeps a same-boot active lease untouched when a live in-process execution still owns the run", async () => {
+    const { companyId, agentId, failedRunId } = await seed();
+    const environmentId = randomUUID();
+    const leaseId = randomUUID();
+    const issueId = randomUUID();
+
+    await db.insert(environments).values({
+      id: environmentId,
+      name: `SSH Live Holder ${environmentId}`,
+      driver: "ssh",
+      status: "active",
+      config: { host: "dev.example", port: 22, username: "dev", remoteWorkspacePath: "/home/dev/work" },
+    });
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Stale lock whose run is still unwinding in-process",
+      status: "in_progress",
+      priority: "high",
+      assigneeAgentId: agentId,
+      checkoutRunId: failedRunId,
+      executionRunId: failedRunId,
+      executionLockedAt: new Date(),
+    });
+    await db.insert(environmentLeases).values({
+      id: leaseId,
+      companyId,
+      environmentId,
+      issueId,
+      heartbeatRunId: failedRunId,
+      status: "active",
+      leasePolicy: "ephemeral",
+      provider: "ssh",
+      providerLeaseId: "ssh://dev@dev.example:22/home/dev/work",
+      metadata: withEnvironmentLeaseController({
+        driver: "ssh",
+      }),
+    });
+
+    const liveSet = new Set<string>([failedRunId]);
+    const recovery = recoveryService(db, {
+      enqueueWakeup: vi.fn(),
+      liveRunExecutions: liveSet,
+    });
+    const firstSweep = await recovery.sweepStaleIssueLocks({ companyId, issueId });
+    expect(firstSweep.cleared).toBe(0);
+    const [keptLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(keptLease?.status).toBe("active");
+
+    liveSet.delete(failedRunId);
+    const secondSweep = await recovery.sweepStaleIssueLocks({ companyId, issueId });
+    expect(secondSweep.cleared).toBe(1);
+    const [settledLease] = await db.select().from(environmentLeases).where(eq(environmentLeases.id, leaseId));
+    expect(settledLease).toMatchObject({
+      status: "pending_cleanup",
+      failureReason: "orphaned_active_lease_recovered",
+    });
   });
 });

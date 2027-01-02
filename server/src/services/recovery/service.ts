@@ -7746,6 +7746,27 @@ export function recoveryService(
       if (outcome.terminalized) result.terminalizedRunIds.push(row.id);
     }
 
+    const terminalReferencedRunIds = referencedRunIds.filter((runId) => {
+      const status = runStatusById.get(runId);
+      return status !== undefined && TERMINAL_HEARTBEAT_RUN_STATUSES.has(status);
+    });
+    if (terminalReferencedRunIds.length > 0) {
+      await import("./ownership-invariant-report.js")
+        .then(({ settleOwnableKind }) =>
+          settleOwnableKind(db, "environment_run_lease_active", {
+            runIds: terminalReferencedRunIds,
+            skipRunIds: deps.liveRunExecutions ?? runningProcesses,
+            ...(deps.liveRunExecutions ? { currentProcessIdle: true } : {}),
+          }),
+        )
+        .catch((error) => {
+          logger.warn(
+            { err: error, runIds: terminalReferencedRunIds },
+            "failed to settle orphaned active environment leases in stale-lock sweep",
+          );
+        });
+    }
+
     const isCleanable = (runId: string | null) => {
       if (!runId) return true;
       const status = runStatusById.get(runId);
