@@ -12,6 +12,7 @@ import type { CreateToolProfileBindingForProfile, CreateToolProfileEntryForProfi
 import { badRequest, conflict, notFound, unprocessable } from "../../../errors.js";
 import type { ActorInfo, ToolAccessMutationDb } from "../types.js";
 import { lockProfileEntryReferences, lockToolAssignmentAgents } from "../assignment-locks.js";
+import { retryTransientLockContention } from "../../transient-lock-contention.js";
 import {
   cleanupConnectionIntentPolicyAfterEntryDelete,
   connectionIntentProfileScope,
@@ -787,7 +788,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
     addProfileEntry: async (
       profileId: string,
       input: CreateToolProfileEntryForProfile, managementContext?: ConnectionManagementContext,
-    ): Promise<ToolProfileEntry> => db.transaction(async tx => {
+    ): Promise<ToolProfileEntry> => retryTransientLockContention(() => db.transaction(async tx => {
       await managementContext?.reauthorize();
       const db = tx as unknown as Db;
       const profile = await getProfileRow(profileId, undefined, tx);
@@ -815,7 +816,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .set({ updatedAt: new Date() })
         .where(eq(toolProfiles.id, profile.id));
       return toProfileEntry(row);
-    }),
+    })),
 
     getProfileEntry: async (entryId: string): Promise<ToolProfileEntry> => {
       const [row] = await db
@@ -829,7 +830,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
     updateProfileEntry: async (
       entryId: string,
       input: UpdateToolProfileEntry, managementContext?: ConnectionManagementContext,
-    ): Promise<ToolProfileEntry> => db.transaction(async tx => {
+    ): Promise<ToolProfileEntry> => retryTransientLockContention(() => db.transaction(async tx => {
       await managementContext?.reauthorize();
       const db = tx as unknown as Db;
       const [existing] = await db
@@ -872,9 +873,9 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .set({ updatedAt: new Date() })
         .where(eq(toolProfiles.id, existing.profileId));
       return toProfileEntry(row);
-    }),
+    })),
 
-    deleteProfileEntry: async (entryId: string, managementContext?: ConnectionManagementContext): Promise<ToolProfileEntry> => db.transaction(async tx => {
+    deleteProfileEntry: async (entryId: string, managementContext?: ConnectionManagementContext): Promise<ToolProfileEntry> => retryTransientLockContention(() => db.transaction(async tx => {
       await managementContext?.reauthorize();
       const db = tx as unknown as Db;
       const [existing] = await tx.select().from(toolProfileEntries).where(eq(toolProfileEntries.id, entryId));
@@ -899,7 +900,7 @@ export function createToolProfileService(db: Db, now: () => Date) {
         .set({ updatedAt: new Date() })
         .where(eq(toolProfiles.id, row.profileId));
       return toProfileEntry(row);
-    }),
+    })),
 
     bindProfile: async (
       profileId: string,

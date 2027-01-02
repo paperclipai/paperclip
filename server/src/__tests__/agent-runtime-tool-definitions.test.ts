@@ -5,6 +5,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { toolAccessService } from "../services/tool-access.js";
 import { toolAccessPolicyService } from "../services/tool-access-policy.js";
+import type { ConnectionManagementContext } from "../services/connection-management.js";
 
 const support = await getEmbeddedPostgresTestSupport();
 const describeDatabase = support.supported ? describe : describe.skip;
@@ -30,6 +31,31 @@ describeDatabase("tool definition runtime synchronization", () => {
     const [connection] = await db.insert(toolConnections).values({ companyId, applicationId, name: "Fixture connection", uid: randomUUID(), transport: "mcp_remote", authKind: "none", enabled: true, status: "active" }).returning(); connectionId = connection.id;
   });
   const events = () => db.select().from(resourceLifecycleEvents).where(and(eq(resourceLifecycleEvents.companyId, companyId), eq(resourceLifecycleEvents.resourceType, "agent_runtime"))).orderBy(resourceLifecycleEvents.id);
+  const entryWriteService = (failures: number, code = "40P01", reauthorize?: () => Promise<void>) => {
+    let attempts = 0; let reauthorizations = 0;
+    const transaction = async <T>(work: (tx: Db) => Promise<T>): Promise<T> => {
+      attempts += 1;
+      return db.transaction(async tx => {
+        const result = await work(tx as unknown as Db);
+        if (attempts <= failures) throw new Error("Failed query", { cause: Object.assign(new Error("deadlock detected"), { code }) });
+        return result;
+      });
+    };
+    const context = {
+      actor: { type: "board", userId: "user-1" },
+      reauthorize: reauthorize ?? (async () => { reauthorizations += 1; }),
+    } as unknown as ConnectionManagementContext;
+    return {
+      service: toolAccessService(Object.assign(Object.create(db), { transaction }) as Db),
+      context, attempts: () => attempts, reauthorizations: () => reauthorizations,
+    };
+  };
+  const seedProfileEntry = async () => {
+    const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: `deadlock-${randomUUID()}`, name: "Deadlock retry" }).returning();
+    const input = { selectorType: "connection" as const, effect: "include" as const, applicationId, connectionId };
+    const [entry] = await db.insert(toolProfileEntries).values({ companyId, profileId: profile.id, ...input }).returning();
+    return { profile, entry, input };
+  };
 
   it("captures settings and removal while ignoring health bookkeeping and empty writes", async () => {
     const before = (await events()).length;
@@ -296,6 +322,41 @@ describeDatabase("tool definition runtime synchronization", () => {
       if (change === "edit" || change === "replace") expect(rows[0].effect).toBe("exclude");
     } finally { clearTimeout(timer); await single.$client.end({ timeout: 1 }); await settled; }
   }, 10000);
+
+  it.each(["add", "edit", "delete"] as const)("retries profile entry %s after a deadlock and reauthorizes each attempt", async change => {
+    const { profile, entry, input } = await seedProfileEntry();
+    const writer = entryWriteService(1);
+    const result = change === "add" ? await writer.service.addProfileEntry(profile.id, input, writer.context)
+      : change === "edit" ? await writer.service.updateProfileEntry(entry.id, { effect: "exclude" }, writer.context)
+        : await writer.service.deleteProfileEntry(entry.id, writer.context);
+    expect(writer.attempts()).toBe(2);
+    expect(writer.reauthorizations()).toBe(2);
+    const rows = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.profileId, profile.id));
+    expect(rows).toHaveLength(change === "delete" ? 0 : change === "add" ? 2 : 1);
+    if (change === "edit") expect(rows[0].effect).toBe("exclude");
+    if (change !== "delete") expect(rows.map(row => row.id)).toContain(result.id);
+  });
+  it("does not retry profile entry writes after non-transient or authorization failures", async () => {
+    const { entry } = await seedProfileEntry();
+    const nonTransient = entryWriteService(99, "23505");
+    await expect(nonTransient.service.updateProfileEntry(entry.id, { effect: "exclude" }, nonTransient.context)).rejects.toThrow("Failed query");
+    expect(nonTransient.attempts()).toBe(1);
+    expect(nonTransient.reauthorizations()).toBe(1);
+    const revoked = entryWriteService(0, "40P01", async () => { throw new Error("authorization revoked"); });
+    await expect(revoked.service.updateProfileEntry(entry.id, { effect: "exclude" }, revoked.context)).rejects.toThrow("authorization revoked");
+    expect(revoked.attempts()).toBe(1);
+    const [row] = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.id, entry.id));
+    expect(row.effect).toBe("include");
+  });
+  it("surfaces a profile entry deadlock after exhausting retries without applying the write", async () => {
+    const { entry } = await seedProfileEntry();
+    const writer = entryWriteService(99);
+    await expect(writer.service.updateProfileEntry(entry.id, { effect: "exclude" }, writer.context)).rejects.toThrow("Failed query");
+    expect(writer.attempts()).toBe(5);
+    expect(writer.reauthorizations()).toBe(5);
+    const [row] = await db.select().from(toolProfileEntries).where(eq(toolProfileEntries.id, entry.id));
+    expect(row.effect).toBe("include");
+  });
 
   it.each(["entry", "policy"] as const)("keeps repeated single-agent %s changes scoped and atomic", async change => {
     const [profile] = await db.insert(toolProfiles).values({ companyId, profileKey: "scoped", name: "Scoped" }).returning();
