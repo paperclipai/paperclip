@@ -2,6 +2,22 @@
 
 How task workspaces get their directories and repository checkouts, and how caches and finished worktrees are cleaned up.
 
+Worktree realization, persisted-worktree restoration and Git cleanup share one
+server-process queue per canonical Git common directory. Linked checkouts that
+write the same Git configuration therefore share the queue; independent
+repositories remain independent. A new task branch is created without implicit
+tracking, then its worktree and remote-base upstream are configured in that
+transaction. Failure rolls back only the branch and worktree this attempt
+created; a rollback failure preserves both causes. Reuse of a task branch repairs
+missing or partial upstream configuration when the remote base exists.
+Restoration does the same only for a branch recorded as created by the runtime.
+Both preserve complete existing configuration and recorded ownership, and never
+adopt an unowned historical branch. An exact operator branch keeps its ownership
+and tracking configuration, including none, when it is attached and when its
+workspace is reopened. External writers and process crashes remain
+outside the in-process queue; an upstream write that meets another process's
+brief configuration lock is retried a few times before the attempt fails.
+
 ## Workspace metadata reads
 
 Task detail, heartbeat context, and closed-workspace admission guards read stored

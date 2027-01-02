@@ -3182,7 +3182,7 @@ async function runWorkspaceCommand(input: {
 }
 
 /**
- * `git worktree add` writes the repository's shared `.git/config` (the new
+ * Creating a task worktree writes the repository's shared `.git/config` (the new
  * branch's upstream). Two creates on one repository at once fail with "could
  * not lock config file". Creates in this process run one at a time per
  * repository, keyed by its git common dir; a create that still meets another
@@ -3213,34 +3213,20 @@ function isGitConfigLockFailure(result: { code: number | null; stderr: string })
   return result.code !== 0 && /could not lock config file/i.test(result.stderr);
 }
 
+function isWorktreeCreateStep(args: string[]) {
+  return (args[0] === "worktree" && args[1] === "add")
+    || (args[0] === "branch" && args[1]?.startsWith("--set-upstream-to=") === true);
+}
+
 async function executeGitCommand(args: string[], cwd: string) {
-  if (args[0] !== "worktree" || args[1] !== "add") return executeProcess({ command: "git", args, cwd });
-  return withRepositoryWorktreeLock(cwd, async () => {
-    const branchIndex = args.indexOf("-b");
-    const branch = branchIndex > 0 ? args[branchIndex + 1] : undefined;
-    const startPoint = branch ? args[branchIndex + 3] : undefined;
-    const baseCommit = branch && startPoint ? await executeProcess({ command: "git",
-      args: ["rev-parse", "--verify", "--quiet", `${startPoint}^{commit}`], cwd }).then(result => result.code === 0 ? result.stdout.trim() : null)
-      .catch(ifGitFails(() => null)) : null;
-    for (let attempt = 0; ; attempt += 1) {
-      const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
-      if (!isGitConfigLockFailure(result)) return result;
-      // `worktree add -b` creates the branch, then fails writing its upstream,
-      // and adds no worktree. The branch did not exist before (otherwise git
-      // refuses with "already exists" first), so this command created it.
-      // Remove it, also after the last attempt, so a retry creates it again
-      // with its upstream. A branch that moved off the base commit belongs to
-      // someone else meanwhile (a same-issue retry elsewhere) and is kept.
-      if (branch && baseCommit) {
-        const tip = await executeProcess({ command: "git", args: ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], cwd })
-          .then(found => found.code === 0 ? found.stdout.trim() : null).catch(ifGitFails(() => null));
-        if (tip === baseCommit) await executeProcess({ command: "git", args: ["branch", "-D", branch], cwd }).catch(() => undefined);
-      }
-      const delayMs = WORKTREE_CONFIG_LOCK_RETRY_DELAYS_MS[attempt];
-      if (delayMs === undefined) return result;
-      await new Promise(resolve => setTimeout(resolve, delayMs));
-    }
-  });
+  if (!isWorktreeCreateStep(args)) return executeProcess({ command: "git", args, cwd });
+  for (let attempt = 0; ; attempt += 1) {
+    const result = await executeProcess({ command: "git", args, cwd, timeoutMs: worktreeCreateLimits.timeoutMs });
+    if (!isGitConfigLockFailure(result)) return result;
+    const delayMs = WORKTREE_CONFIG_LOCK_RETRY_DELAYS_MS[attempt];
+    if (delayMs === undefined) return result;
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+  }
 }
 
 async function recordGitOperation(
@@ -3490,6 +3476,94 @@ async function resolveGitRepoRootForWorkspaceCleanup(
   return path.dirname(resolvedGitDir);
 }
 
+async function ensureGitBranchUpstream(
+  repoRoot: string,
+  branchName: string,
+  baseRef: string,
+  recorder?: WorkspaceOperationRecorder | null,
+  newBranch = false,
+) {
+  const tracking = parseRemoteTrackingRef(baseRef);
+  if (!tracking) return;
+  const upstream = `refs/remotes/${tracking.remote}/${tracking.branch}`;
+  if (!await resolveBaseRefSha(repoRoot, upstream)) return;
+  const remote = await runGit(["config", "--get", `branch.${branchName}.remote`], repoRoot).catch(ifGitFails(() => null));
+  const merge = await runGit(["config", "--get", `branch.${branchName}.merge`], repoRoot).catch(ifGitFails(() => null));
+  if (remote && merge && !newBranch) return;
+  await recordGitOperation(recorder, {
+    phase: "worktree_prepare",
+    args: ["branch", `--set-upstream-to=${upstream}`, branchName],
+    cwd: repoRoot,
+    metadata: { repoRoot, branchName, baseRef, upstreamRestored: true },
+    failureLabel: `Configure upstream for ${branchName}`,
+  });
+}
+
+async function createTrackedGitWorktree(input: {
+  repoRoot: string;
+  worktreePath: string;
+  branchName: string;
+  baseRef: string;
+  baseRefSha: string | null;
+  recorder?: WorkspaceOperationRecorder | null;
+}) {
+  const { repoRoot, worktreePath, branchName, baseRef, baseRefSha, recorder } = input;
+  await recordGitOperation(recorder, {
+    phase: "worktree_prepare",
+    args: ["branch", "--no-track", branchName, baseRef],
+    cwd: repoRoot,
+    metadata: { repoRoot, branchName, baseRef, baseRefSha, created: true, branchCreated: true },
+    failureLabel: `Create branch ${branchName}`,
+  });
+  try {
+    await recordGitOperation(recorder, {
+      phase: "worktree_prepare",
+      args: ["worktree", "add", worktreePath, branchName],
+      cwd: repoRoot,
+      metadata: { repoRoot, worktreePath, branchName, baseRef, baseRefSha, created: true },
+      successMessage: `Created git worktree at ${worktreePath}\n`,
+    });
+    await ensureGitBranchUpstream(repoRoot, branchName, baseRef, recorder, true);
+  } catch (error) {
+    try {
+      await rollBackCreatedGitWorktree({ repoRoot, worktreePath, branchName, recorder });
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], `Worktree preparation and rollback failed for ${branchName}`, { cause: rollbackError });
+    }
+    throw error;
+  }
+}
+
+async function rollBackCreatedGitWorktree(input: {
+  repoRoot: string;
+  worktreePath: string;
+  branchName: string;
+  recorder?: WorkspaceOperationRecorder | null;
+}) {
+  const { repoRoot, worktreePath, branchName, recorder } = input;
+  const registeredPath = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
+  if (registeredPath) {
+    if (await resolvePathForWorktreeComparison(registeredPath)
+      !== await resolvePathForWorktreeComparison(worktreePath)) {
+      return;
+    }
+    await recordGitOperation(recorder, {
+      phase: "worktree_cleanup",
+      args: ["worktree", "remove", "--force", worktreePath],
+      cwd: repoRoot,
+      metadata: { branchName, rollback: true },
+    });
+  }
+  if (await localBranchExists(repoRoot, branchName)) {
+    await recordGitOperation(recorder, {
+      phase: "worktree_cleanup",
+      args: ["branch", "-D", branchName],
+      cwd: repoRoot,
+      metadata: { branchName, rollback: true },
+    });
+  }
+}
+
 export async function realizeExecutionWorkspace(input: {
   db?: Db | null;
   base: ExecutionWorkspaceInput;
@@ -3541,6 +3615,15 @@ export async function realizeExecutionWorkspace(input: {
   await prepareTaskRepository({ companyId: input.agent.companyId, cwd: input.base.baseCwd, repoUrl: input.base.repoUrl, resolveGitAuth: input.resolveGitAuth });
   const repoRoot = await resolveGitOwnerRepoRoot(input.base.baseCwd);
   assertGitRefNames(requestedExistingBranch, asString(rawStrategy.baseRef, "").trim(), input.base.repoRef);
+  return withRepositoryWorktreeLock(repoRoot, () => realizeGitWorktree(input, rawStrategy, requestedExistingBranch, repoRoot));
+}
+
+async function realizeGitWorktree(
+  input: Parameters<typeof realizeExecutionWorkspace>[0],
+  rawStrategy: Record<string, unknown>,
+  requestedExistingBranch: string,
+  repoRoot: string,
+): Promise<RealizedExecutionWorkspace> {
   let branchName: string;
   if (requestedExistingBranch) {
     // Exact-branch mode: attach the requested pre-existing branch verbatim.
@@ -3616,6 +3699,9 @@ export async function realizeExecutionWorkspace(input: {
 
   async function reuseExistingWorktree(reusablePath: string, effectiveBranchName = branchName, extraWarnings: string[] = []) {
     if (reusablePath !== worktreePath) await input.beforeSourceCopy?.(repoRoot, reusablePath);
+    if (!requestedExistingBranch) {
+      await ensureGitBranchUpstream(repoRoot, effectiveBranchName, baseRef, input.recorder);
+    }
     // An exact-branch attach must never move the requested branch, so skip
     // the unstarted-worktree fast-forward that template-derived reuse gets.
     const refresh = currentBaseRefSha && !requestedExistingBranch
@@ -3863,57 +3949,24 @@ export async function realizeExecutionWorkspace(input: {
     throw error;
   }
 
-  let branchCreatedByRuntime = true;
-  try {
+  const branchExisted = await localBranchExists(repoRoot, branchName);
+  const branchCreatedByRuntime = !branchExisted
+    || (input.recordedBranchOwnership?.branchName === branchName
+      && input.recordedBranchOwnership.createdByRuntime === true);
+  if (branchExisted) {
     await recordGitOperation(input.recorder, {
       phase: "worktree_prepare",
-      args: ["worktree", "add", "-b", branchName, worktreePath, baseRef],
+      args: ["worktree", "add", worktreePath, branchName],
       cwd: repoRoot,
-      metadata: {
-        repoRoot,
-        worktreePath,
-        branchName,
-        baseRef,
-        baseRefSha: currentBaseRefSha,
-        created: true,
-      },
-      successMessage: `Created git worktree at ${worktreePath}\n`,
-      failureLabel: `git worktree add ${worktreePath}`,
+      metadata: { repoRoot, worktreePath, branchName, baseRef, created: false, reusedExistingBranch: true },
+      successMessage: `Attached existing branch ${branchName} at ${worktreePath}\n`,
     });
-  } catch (error) {
-    if (!gitErrorIncludes(error, "already exists")) {
-      throw error;
-    }
-    try {
-      await recordGitOperation(input.recorder, {
-        phase: "worktree_prepare",
-        args: ["worktree", "add", worktreePath, branchName],
-        cwd: repoRoot,
-        metadata: {
-          repoRoot,
-          worktreePath,
-          branchName,
-          baseRef,
-          baseRefSha: currentBaseRefSha,
-          created: false,
-          reusedExistingBranch: true,
-        },
-        successMessage: `Attached existing branch ${branchName} at ${worktreePath}\n`,
-        failureLabel: `git worktree add ${worktreePath}`,
-      });
-      // The template rendered to a branch that already existed, so this
-      // attach did not create the branch and cleanup must not delete it.
-      branchCreatedByRuntime = false;
-    } catch (attachError) {
-      if (!gitErrorIncludes(attachError, "already checked out")) {
-        throw attachError;
-      }
-      const reusablePath = await findRegisteredGitWorktreeByBranch(repoRoot, branchName);
-      if (!reusablePath || !await isGitCheckout(reusablePath)) {
-        throw attachError;
-      }
-      return await reuseExistingWorktree(reusablePath);
-    }
+    await ensureGitBranchUpstream(repoRoot, branchName, baseRef, input.recorder);
+  } else {
+    await createTrackedGitWorktree({
+      repoRoot, worktreePath, branchName, baseRef,
+      baseRefSha: currentBaseRefSha, recorder: input.recorder,
+    });
   }
   await input.afterSourceCopy?.(repoRoot, worktreePath);
   await provisionExecutionWorktree({
@@ -4061,6 +4114,19 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
       "Cannot rebuild the git worktree: the base project checkout directory does not exist.",
     );
   }
+  const repoRoot = await runGit(["rev-parse", "--show-toplevel"], baseCwd);
+  return withRepositoryWorktreeLock(repoRoot, () =>
+    restoreGitWorktree(input, realized, cwd, baseCwd, provisionCommand, repoRoot));
+}
+
+async function restoreGitWorktree(
+  input: Parameters<typeof ensurePersistedExecutionWorkspaceAvailable>[0],
+  realized: RealizedExecutionWorkspace,
+  cwd: string,
+  baseCwd: string,
+  provisionCommand: string,
+  repoRoot: string,
+): Promise<RealizedExecutionWorkspace> {
   const restoration = savedGitWorkspaceRestoration({ metadata: input.workspace.metadata, companyId: input.agent.companyId,
     workspaceId: input.workspace.id, cwd, baseCwd, repoUrl: input.workspace.repoUrl ?? input.base.repoUrl,
     branchName: input.workspace.branchName ?? null });
@@ -4121,7 +4187,6 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
       }, prepareLocalSource: input.prepareRestoredLocalSource });
     await persistContentsRestoredAt(new Date().toISOString());
   };
-  const repoRoot = await runGit(["rev-parse", "--show-toplevel"], baseCwd);
   await input.beforeSourceCopy?.(repoRoot, realized.worktreePath ?? cwd);
   const recordedBaseRefSha = readRecordedBaseRefSha(input.workspace.metadata);
   if (await directoryExists(cwd)) {
@@ -4179,6 +4244,9 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
       ? await refreshRemoteTrackingBaseRef(repoRoot, reuseBaseRef, input.resolveGitAuth)
       : [];
     const currentBaseRefSha = reuseBaseRef ? await resolveBaseRefSha(repoRoot, reuseBaseRef) : null;
+    if (realized.branchCreatedByRuntime && reuseBaseRef && realized.branchName) {
+      await ensureGitBranchUpstream(repoRoot, realized.branchName, reuseBaseRef, input.recorder);
+    }
     // An unstarted-worktree refresh can fast-forward the checked-out branch.
     // Never run it for an attached operator-owned ref.
     const refresh = !savedCommit && realized.branchCreatedByRuntime && reuseBaseRef && currentBaseRefSha
@@ -4282,25 +4350,16 @@ export async function ensurePersistedExecutionWorkspaceAvailable(input: {
     }
     const baseRef = savedCommit ?? input.workspace.baseRef ?? await detectDefaultBranch(repoRoot) ?? "HEAD";
     const recreatedBaseRefSha = await resolveBaseRefSha(repoRoot, baseRef);
-    await recordGitOperation(input.recorder, {
-      phase: "worktree_prepare",
-      args: ["worktree", "add", "-b", branchName, worktreePath, baseRef],
-      cwd: repoRoot,
-      metadata: {
-        repoRoot,
-        worktreePath,
-        branchName,
-        baseRef,
-        baseRefSha: recreatedBaseRefSha,
-        created: true,
-        restored: true,
-      },
-      successMessage: `Recreated missing git worktree at ${worktreePath}\n`,
-      failureLabel: `git worktree add ${worktreePath}`,
+    await createTrackedGitWorktree({
+      repoRoot, worktreePath, branchName, baseRef,
+      baseRefSha: recreatedBaseRefSha, recorder: input.recorder,
     });
     created = true;
   }
 
+  if (realized.branchCreatedByRuntime && restoreBaseRef) {
+    await ensureGitBranchUpstream(repoRoot, branchName, restoreBaseRef, input.recorder);
+  }
   const baseDrift = await inspectExecutionWorkspaceBaseDrift({
     repoRoot,
     worktreePath,
@@ -4506,6 +4565,17 @@ export async function cleanupExecutionWorkspaceArtifacts(input: {
       isolatedSource ?? input.projectWorkspace?.cwd ?? null,
     )
     : null;
+  const cleanUpArtifacts = () => cleanupWorkspaceArtifacts(input, repoRoot, workspacePath, isolatedSource, warnings);
+  return repoRoot ? withRepositoryWorktreeLock(repoRoot, cleanUpArtifacts) : cleanUpArtifacts();
+}
+
+async function cleanupWorkspaceArtifacts(
+  input: Parameters<typeof cleanupExecutionWorkspaceArtifacts>[0],
+  repoRoot: string | null,
+  workspacePath: string | null,
+  isolatedSource: string | null,
+  warnings: string[],
+) {
   const cleanupEnv = buildExecutionWorkspaceCleanupEnv({
     workspace: input.workspace,
     projectWorkspaceCwd: isolatedSource ?? input.projectWorkspace?.cwd ?? null,

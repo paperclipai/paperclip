@@ -84,7 +84,7 @@ import {
 } from "@paperclipai/shared";
 import { resolvePaperclipConfigPath } from "../paths.ts";
 import type { WorkspaceOperation } from "@paperclipai/shared";
-import type { WorkspaceOperationRecorder } from "../services/workspace-operations.ts";
+import { workspaceOperationService, type WorkspaceOperationRecorder } from "../services/workspace-operations.ts";
 import { HttpError } from "../errors.ts";
 import { setManagedSandboxFloorSettings } from "../services/managed-sandbox-host-floor.ts";
 import { deriveWorktreeInstanceId } from "../services/workspace-instance-cleanup.ts";
@@ -168,8 +168,14 @@ async function runPnpm(cwd: string, args: string[]) {
 
 async function writeRegisteredSourceConfig(baseCwd: string, instanceId = "source-instance") {
   const configDir = path.join(baseCwd, ".paperclip");
+  process.env.PAPERCLIP_WORKTREES_DIR = path.join(configDir, "worktree-home");
   await fs.mkdir(configDir, { recursive: true });
-  await fs.writeFile(path.join(configDir, "config.json"), "{}\n", "utf8");
+  await fs.writeFile(path.join(configDir, "config.json"), JSON.stringify({
+    $meta: { version: 1, updatedAt: "2026-05-23T00:00:00.000Z", source: "configure" },
+    database: { mode: "embedded-postgres", embeddedPostgresDataDir: path.join(configDir, "db") },
+    logging: { mode: "file", logDir: path.join(configDir, "logs") },
+    server: { deploymentMode: "local_trusted", exposure: "private" },
+  }), "utf8");
   await fs.writeFile(
     path.join(configDir, ".env"),
     `PAPERCLIP_INSTANCE_ID=${instanceId}\n`,
@@ -802,6 +808,481 @@ describe("ensureServerWorkspaceLinksCurrent", () => {
     await ensureServerWorkspaceLinksCurrent(path.join(repoRoot, "server"));
     expect(await fs.realpath(path.join(serverNodeModulesScopeDir, "db"))).toBe(await fs.realpath(stalePackageDir));
   });
+});
+
+
+describeEmbeddedPostgres("repository-scoped task worktree preparation", () => {
+  const roots: string[] = [];
+  let db!: ReturnType<typeof createDb>;
+  let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
+
+  beforeAll(async () => {
+    tempDb = await startEmbeddedPostgresTestDatabase("paperclip-worktree-transactions-");
+    db = createDb(tempDb.connectionString);
+  });
+
+  afterAll(async () => { await tempDb?.cleanup(); });
+
+  async function operationRecorder() {
+    const companyId = randomUUID();
+    await db.insert(companies).values({
+      id: companyId, name: "Worktree transaction test",
+      issuePrefix: `WT${companyId.slice(0, 6).toUpperCase()}`,
+    });
+    return workspaceOperationService(db).createRecorder({ companyId });
+  }
+
+  async function fixture() {
+    const repo = await createClonedRepoWithRemote();
+    roots.push(repo.sourceRepo, path.dirname(repo.remotePath), path.dirname(repo.repoRoot));
+    return repo;
+  }
+
+  function request(repoRoot: string, identifier: string) {
+    return {
+      base: {
+        baseCwd: repoRoot, source: "project_primary", projectId: "project-1",
+        workspaceId: "workspace-1", repoUrl: null, repoRef: "origin/master",
+      },
+      config: { workspaceStrategy: {
+        type: "git_worktree", baseRef: "origin/master",
+        branchTemplate: "tasks/{{issue.identifier}}-{{slug}}",
+      } },
+      issue: { id: identifier, identifier, title: "Concurrent preparation" },
+      agent: { id: "agent-1", name: "Coder", companyId: "company-1" },
+    } satisfies Parameters<typeof realizeExecutionWorkspace>[0];
+  }
+
+  async function expectUpstream(repoRoot: string, branch: string) {
+    expect(await readGit(repoRoot, ["config", "--get", `branch.${branch}.remote`])).toBe("origin");
+    expect(await readGit(repoRoot, ["config", "--get", `branch.${branch}.merge`])).toBe("refs/heads/master");
+  }
+
+  function persistedWorkspace(workspace: RealizedExecutionWorkspace) {
+    return {
+      mode: "isolated_workspace", strategyType: "git_worktree",
+      cwd: workspace.cwd, providerRef: workspace.worktreePath,
+      projectId: workspace.projectId, projectWorkspaceId: workspace.workspaceId,
+      repoUrl: workspace.repoUrl, baseRef: workspace.repoRef, branchName: workspace.branchName,
+      metadata: { ...RUNTIME_OWNED_GIT_BRANCH_METADATA, baseRefSha: workspace.baseRefSha },
+    };
+  }
+
+  afterEach(async () => {
+    await db.delete(workspaceOperations);
+    await db.delete(companies);
+    await Promise.all(roots.splice(0).map(root => fs.rm(root, { recursive: true, force: true })));
+  });
+
+  it("concurrent task starts both produce tracked runtime-owned worktrees without overlapping repository mutations", async () => {
+    const { repoRoot } = await fixture();
+    const alias = path.join(path.dirname(repoRoot), "repository-alias");
+    await fs.symlink(repoRoot, alias, "dir");
+    const recorder = await operationRecorder();
+    let active = 0;
+    let maximum = 0;
+    const observed: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        active += 1;
+        maximum = Math.max(maximum, active);
+        try { return await recorder.recordOperation(operation); }
+        finally { active -= 1; }
+      },
+    };
+
+    const starts = [
+      realizeExecutionWorkspace({ ...request(repoRoot, "TASK-1"), recorder: observed }),
+      realizeExecutionWorkspace({ ...request(alias, "TASK-2"), recorder: observed }),
+    ];
+    const workspaces = await Promise.all(starts).finally(() => Promise.allSettled(starts));
+
+    expect(maximum).toBe(1);
+    expect(workspaces[0].cwd).not.toBe(workspaces[1].cwd);
+    for (const workspace of workspaces) {
+      expect(workspace.created).toBe(true);
+      expect(workspace.branchCreatedByRuntime).toBe(true);
+      expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(workspace.branchName);
+      await expectUpstream(repoRoot, workspace.branchName!);
+    }
+  });
+
+  it.each([
+    [false, "none"], [true, "none"], [false, "remote"], [true, "merge"],
+  ] as const)("restores missing upstream for an interrupted task branch while preserving recorded ownership %s with %s config", async (ownership, existingKey) => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    await runGit(repoRoot, ["branch", "--no-track", branch, "origin/master"]);
+    if (existingKey === "remote") await runGit(repoRoot, ["config", `branch.${branch}.remote`, "origin"]);
+    if (existingKey === "merge") await runGit(repoRoot, ["config", `branch.${branch}.merge`, "refs/heads/master"]);
+
+    const workspace = await realizeExecutionWorkspace({
+      ...input, recordedBranchOwnership: { branchName: branch, createdByRuntime: ownership },
+    });
+
+    expect(workspace.branchCreatedByRuntime).toBe(ownership);
+    await expectUpstream(repoRoot, branch);
+    const reused = await realizeExecutionWorkspace({
+      ...input, recordedBranchOwnership: { branchName: branch, createdByRuntime: ownership },
+    });
+    expect(reused.created).toBe(false);
+    expect(reused.branchCreatedByRuntime).toBe(ownership);
+    await expectUpstream(repoRoot, branch);
+  });
+
+  it("recreates a missing runtime-owned branch with upstream when Git implicit tracking is disabled", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const recorder = await operationRecorder();
+    const workspace = await realizeExecutionWorkspace({ ...input, recorder });
+    const snapshot = persistedWorkspace(workspace);
+    await runGit(repoRoot, ["worktree", "remove", workspace.cwd]);
+    await runGit(repoRoot, ["branch", "-D", workspace.branchName!]);
+    await runGit(repoRoot, ["config", "branch.autoSetupMerge", "false"]);
+
+    const restored = await ensurePersistedExecutionWorkspaceAvailable({
+      base: input.base, issue: input.issue, agent: input.agent, workspace: snapshot, recorder,
+    });
+
+    expect(restored).toMatchObject({ cwd: workspace.cwd, created: true, branchCreatedByRuntime: true });
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(workspace.baseRefSha);
+    await expectUpstream(repoRoot, workspace.branchName!);
+    const operations = await db.select().from(workspaceOperations);
+    expect(operations.some(operation => operation.status === "failed" && operation.command?.includes("worktree add"))).toBe(true);
+    expect(operations.some(operation => operation.status === "succeeded" && operation.command?.includes("--set-upstream-to="))).toBe(true);
+  });
+
+  it("preserves a persisted task branch and reports an unavailable remote base without inventing upstream tracking", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const workspace = await realizeExecutionWorkspace(input);
+    await runGit(repoRoot, ["config", "--remove-section", `branch.${workspace.branchName}`]);
+    const tip = await readGit(workspace.cwd, ["rev-parse", "HEAD"]);
+
+    const restored = await ensurePersistedExecutionWorkspaceAvailable({
+      base: input.base, issue: input.issue, agent: input.agent,
+      workspace: { ...persistedWorkspace(workspace), baseRef: "origin/missing" },
+      recorder: await operationRecorder(),
+    });
+
+    expect(restored).toMatchObject({ cwd: workspace.cwd, created: false, branchCreatedByRuntime: true });
+    expect(restored?.warnings.join("\n")).toContain("Could not refresh base ref origin/missing");
+    expect(await readGit(workspace.cwd, ["rev-parse", "HEAD"])).toBe(tip);
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${workspace.branchName}.remote`])).rejects.toThrow();
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${workspace.branchName}.merge`])).rejects.toThrow();
+  });
+
+  it.each(["present", "missing"] as const)("leaves an untracked pinned branch untracked when its worktree is %s on reopen", async worktree => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "release/frozen";
+    await runGit(repoRoot, ["branch", "--no-track", branch, "origin/master"]);
+    const workspace = await realizeExecutionWorkspace({
+      ...input,
+      config: { workspaceStrategy: { type: "git_worktree", baseRef: "origin/master", existingBranch: branch } },
+    });
+    if (worktree === "missing") await runGit(repoRoot, ["worktree", "remove", workspace.cwd]);
+
+    const reopened = await ensurePersistedExecutionWorkspaceAvailable({
+      base: input.base, issue: input.issue, agent: input.agent,
+      workspace: {
+        ...persistedWorkspace(workspace),
+        metadata: { ...RUNTIME_OWNED_GIT_BRANCH_METADATA, createdByRuntime: false, baseRefSha: workspace.baseRefSha },
+      },
+      recorder: await operationRecorder(),
+    });
+
+    expect(reopened).toMatchObject({ cwd: workspace.cwd, branchName: branch, branchCreatedByRuntime: false });
+    expect(await readGit(workspace.cwd, ["branch", "--show-current"])).toBe(branch);
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${branch}.remote`])).rejects.toThrow();
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${branch}.merge`])).rejects.toThrow();
+  });
+
+  it("waits out another process's brief config lock during upstream setup instead of failing the task start", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const configLock = path.join(repoRoot, ".git", "config.lock");
+    const recorder = await operationRecorder();
+    const longerThanGitWaitsMs = 2_000;
+    const briefLock: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (!operation.command?.includes("--set-upstream-to=")) return recorder.recordOperation(operation);
+        return recorder.recordOperation({
+          ...operation,
+          run: async reportProgress => {
+            await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+            // test-budget:allow-sleep: Hold a real Git config lock longer than Git's own one-second wait.
+            const release = setTimeout(() => { void fs.rm(configLock, { force: true }); }, longerThanGitWaitsMs);
+            try { return await operation.run(reportProgress); }
+            finally {
+              clearTimeout(release);
+              await fs.rm(configLock, { force: true });
+            }
+          },
+        });
+      },
+    };
+
+    const workspace = await realizeExecutionWorkspace({ ...input, recorder: briefLock });
+
+    expect(workspace).toMatchObject({ created: true, branchCreatedByRuntime: true });
+    await expectUpstream(repoRoot, branch);
+    const operations = await db.select().from(workspaceOperations);
+    expect(operations.filter(op => op.command?.includes("--set-upstream-to=")).map(op => op.status)).toEqual(["succeeded"]);
+  });
+
+  it("rolls back a new branch and worktree when a config lock outlasts every retry and releases the repository for retry", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const configLock = path.join(repoRoot, ".git", "config.lock");
+    const recorder = await operationRecorder();
+    let injected = false;
+    const failing: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (injected || !operation.command?.includes("--set-upstream-to=")) {
+          return recorder.recordOperation(operation);
+        }
+        injected = true;
+        await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+        try { return await recorder.recordOperation(operation); }
+        finally { await fs.rm(configLock); }
+      },
+    };
+
+    await expect(realizeExecutionWorkspace({ ...input, recorder: failing })).rejects.toThrow(/config.*lock|could not lock config/);
+    const operations = await db.select().from(workspaceOperations);
+    expect(operations.some(op => op.status === "failed" && op.stderrExcerpt?.includes("config"))).toBe(true);
+    expect(await readGit(repoRoot, ["branch", "--list", branch])).toBe("");
+    expect(existsSync(path.join(repoRoot, ".paperclip", "worktrees", branch))).toBe(false);
+    await expect(readGit(repoRoot, ["config", "--get", `branch.${branch}.remote`])).rejects.toThrow();
+
+    const retried = await realizeExecutionWorkspace({ ...input, recorder: failing });
+    expect(retried.branchCreatedByRuntime).toBe(true);
+    await expectUpstream(repoRoot, branch);
+  });
+
+  it("retains the original config failure and rollback refusal when a new worktree is externally locked", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const worktree = path.join(repoRoot, ".paperclip", "worktrees", branch);
+    const configLock = path.join(repoRoot, ".git", "config.lock");
+    const recorder = await operationRecorder();
+    const failing: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (!operation.command?.includes("--set-upstream-to=")) return recorder.recordOperation(operation);
+        await runGit(repoRoot, ["worktree", "lock", "--reason", "test-owned external lock", worktree]);
+        await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+        try { return await recorder.recordOperation(operation); }
+        finally { await fs.rm(configLock); }
+      },
+    };
+
+    const error = await realizeExecutionWorkspace({ ...input, recorder: failing }).catch(error => error);
+    expect(error).toBeInstanceOf(AggregateError);
+    expect(error.errors).toHaveLength(2);
+    expect(error.errors[0].message).toMatch(/config/);
+    expect(error.errors[1].message).toMatch(/locked/);
+    await runGit(repoRoot, ["worktree", "unlock", worktree]);
+    await runGit(repoRoot, ["worktree", "remove", "--force", worktree]);
+    await runGit(repoRoot, ["branch", "-D", branch]);
+  });
+
+  it("keeps a branch that another process creates after the branch check when branch creation then fails", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const recorder = await operationRecorder();
+    const racing: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (operation.command?.includes("git branch --no-track")) {
+          await runGit(repoRoot, ["branch", "--no-track", branch, "origin/master"]);
+        }
+        return recorder.recordOperation(operation);
+      },
+    };
+
+    await expect(realizeExecutionWorkspace({ ...input, recorder: racing })).rejects.toThrow(/already exists/);
+    expect(await readGit(repoRoot, ["rev-parse", branch])).toBe(await readGit(repoRoot, ["rev-parse", "origin/master"]));
+    expect(existsSync(path.join(repoRoot, ".paperclip", "worktrees", branch))).toBe(false);
+  });
+
+  it("removes the branch and worktree that this attempt created when a post-checkout hook fails, and a retry owns the branch", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const hook = path.join(repoRoot, ".git", "hooks", "post-checkout");
+    await fs.mkdir(path.dirname(hook), { recursive: true });
+    await fs.writeFile(hook, "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+    await expect(realizeExecutionWorkspace({ ...input, recorder: await operationRecorder() })).rejects.toThrow();
+    expect(await readGit(repoRoot, ["branch", "--list", branch])).toBe("");
+    expect(await readGit(repoRoot, ["worktree", "list", "--porcelain"])).not.toContain(branch);
+    expect(existsSync(path.join(repoRoot, ".paperclip", "worktrees", branch))).toBe(false);
+
+    await fs.rm(hook);
+    const retried = await realizeExecutionWorkspace({ ...input, recorder: await operationRecorder() });
+    expect(retried.branchCreatedByRuntime).toBe(true);
+    await expectUpstream(repoRoot, branch);
+  });
+
+  it("removes the branch that this attempt created when worktree add then fails", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const worktree = path.join(repoRoot, ".paperclip", "worktrees", branch);
+    const recorder = await operationRecorder();
+    let injected = false;
+    const failing: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (!injected && operation.command?.includes("worktree add")) {
+          injected = true;
+          await fs.mkdir(worktree, { recursive: true });
+          await fs.writeFile(path.join(worktree, "occupied.txt"), "test-owned\n");
+        }
+        return recorder.recordOperation(operation);
+      },
+    };
+
+    await expect(realizeExecutionWorkspace({ ...input, recorder: failing })).rejects.toThrow(/already exists/);
+    expect(await readGit(repoRoot, ["branch", "--list", branch])).toBe("");
+    expect(await readGit(repoRoot, ["worktree", "list", "--porcelain"])).not.toContain(branch);
+    expect(await fs.readFile(path.join(worktree, "occupied.txt"), "utf8")).toBe("test-owned\n");
+
+    await fs.rm(worktree, { recursive: true, force: true });
+    const retried = await realizeExecutionWorkspace({ ...input, recorder: await operationRecorder() });
+    expect(retried.branchCreatedByRuntime).toBe(true);
+    await expectUpstream(repoRoot, branch);
+  });
+
+  it("rolls back a new worktree whose parent directory is reached through a symlink", async () => {
+    const { repoRoot } = await fixture();
+    const physicalParent = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-worktree-parent-"));
+    roots.push(physicalParent);
+    const linkedParent = path.join(path.dirname(repoRoot), "worktree-parent-link");
+    await fs.symlink(physicalParent, linkedParent, "dir");
+    const base = request(repoRoot, "TASK-1");
+    const input = { ...base, config: { workspaceStrategy: { ...base.config.workspaceStrategy, worktreeParentDir: linkedParent } } };
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    const configLock = path.join(repoRoot, ".git", "config.lock");
+    const recorder = await operationRecorder();
+    const failing: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        if (!operation.command?.includes("--set-upstream-to=")) return recorder.recordOperation(operation);
+        await fs.writeFile(configLock, "test-owned config lock\n", { flag: "wx" });
+        try { return await recorder.recordOperation(operation); }
+        finally { await fs.rm(configLock); }
+      },
+    };
+
+    const error = await realizeExecutionWorkspace({ ...input, recorder: failing }).catch(error => error);
+    expect(error).not.toBeInstanceOf(AggregateError);
+    expect(error.message).toMatch(/config.*lock|could not lock config/);
+    expect(await readGit(repoRoot, ["branch", "--list", branch])).toBe("");
+    expect(await readGit(repoRoot, ["worktree", "list", "--porcelain"])).not.toContain(branch);
+    expect(existsSync(path.join(physicalParent, branch))).toBe(false);
+  });
+
+  it("serializes task starts from a primary checkout and a linked checkout that share separate Git metadata", async () => {
+    const { repoRoot } = await fixture();
+    const separateGitDir = path.join(path.dirname(repoRoot), "separate-metadata.git");
+    await runGit(repoRoot, ["init", `--separate-git-dir=${separateGitDir}`]);
+    roots.push(separateGitDir);
+    const linkedCheckout = path.join(path.dirname(repoRoot), "linked-checkout");
+    await runGit(repoRoot, ["worktree", "add", "--detach", linkedCheckout, "origin/master"]);
+    const recorder = await operationRecorder();
+    let active = 0;
+    let maximum = 0;
+    const observed: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        active += 1;
+        maximum = Math.max(maximum, active);
+        try { return await recorder.recordOperation(operation); }
+        finally { active -= 1; }
+      },
+    };
+
+    const starts = [
+      realizeExecutionWorkspace({ ...request(repoRoot, "TASK-1"), recorder: observed }),
+      realizeExecutionWorkspace({ ...request(linkedCheckout, "TASK-2"), recorder: observed }),
+    ];
+    const workspaces = await Promise.all(starts).finally(() => Promise.allSettled(starts));
+
+    expect(maximum).toBe(1);
+    for (const workspace of workspaces) await expectUpstream(repoRoot, workspace.branchName!);
+  });
+
+  it("gives the selected linked checkout, not the primary checkout, to the restore source callback", async () => {
+    const { repoRoot } = await fixture();
+    const linkedCheckout = path.join(path.dirname(repoRoot), "linked-source-checkout");
+    await runGit(repoRoot, ["worktree", "add", "--detach", linkedCheckout, "origin/master"]);
+    const input = request(linkedCheckout, "TASK-1");
+    const workspace = await realizeExecutionWorkspace(input);
+    const sources: string[] = [];
+
+    await ensurePersistedExecutionWorkspaceAvailable({
+      base: input.base, issue: input.issue, agent: input.agent, workspace: persistedWorkspace(workspace),
+      recorder: await operationRecorder(),
+      beforeSourceCopy: async sourceCwd => { sources.push(await fs.realpath(sourceCwd)); },
+    });
+
+    expect(sources).toEqual([await fs.realpath(linkedCheckout)]);
+  });
+
+  it("preserves a complete existing upstream and the existing branch tip", async () => {
+    const { repoRoot } = await fixture();
+    const input = request(repoRoot, "TASK-1");
+    const branch = "tasks/TASK-1-concurrent-preparation";
+    await runGit(repoRoot, ["branch", "--no-track", branch, "origin/master"]);
+    await runGit(repoRoot, ["config", `branch.${branch}.remote`, "."]);
+    await runGit(repoRoot, ["config", `branch.${branch}.merge`, "refs/heads/master"]);
+    const tip = await readGit(repoRoot, ["rev-parse", branch]);
+
+    const result = await realizeExecutionWorkspace(input);
+
+    expect(result.branchCreatedByRuntime).toBe(false);
+    expect(await readGit(repoRoot, ["config", "--get", `branch.${branch}.remote`])).toBe(".");
+    expect(await readGit(repoRoot, ["rev-parse", branch])).toBe(tip);
+  });
+
+  it("allows another repository to prepare while the first repository's operation is pending", async () => {
+    const first = await fixture();
+    const second = await fixture();
+    let enter!: () => void;
+    let release!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    const recorder = await operationRecorder();
+    const held: WorkspaceOperationRecorder = {
+      ...recorder,
+      recordOperation: async operation => {
+        enter();
+        await released;
+        return recorder.recordOperation(operation);
+      },
+    };
+
+    const pending = realizeExecutionWorkspace({ ...request(first.repoRoot, "TASK-1"), recorder: held });
+    await entered;
+    try {
+      const other = await realizeExecutionWorkspace(request(second.repoRoot, "TASK-2"));
+      await expectUpstream(second.repoRoot, other.branchName!);
+    } finally {
+      release();
+      await pending;
+    }
+  });
+
 });
 
 describe("realizeExecutionWorkspace", () => {
@@ -2275,7 +2756,7 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
     await fs.copyFile(provisionWorktreeScriptPath, path.join(repoRoot, "scripts", "provision-worktree.sh"));
     await fs.chmod(path.join(repoRoot, "scripts", "provision-worktree.sh"), 0o755);
     await runPnpm(repoRoot, ["install"]);
-    await runGit(repoRoot, ["add", "."]);
+    await runGit(repoRoot, ["add", "package.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "packages/shared", "server", "scripts/provision-worktree.sh"]);
     await runGit(repoRoot, ["commit", "-m", "Add pnpm workspace fixture"]);
 
     const workspace = await realizeExecutionWorkspace({
@@ -2306,6 +2787,8 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       },
     });
 
+    const provisionedEnv = parseEnvContents(await fs.readFile(path.join(workspace.cwd, ".paperclip", ".env"), "utf8"));
+    expect(provisionedEnv.PAPERCLIP_HOME).toBe(process.env.PAPERCLIP_WORKTREES_DIR);
     expect((await fs.lstat(path.join(workspace.cwd, "node_modules"))).isSymbolicLink()).toBe(false);
     expect((await fs.lstat(path.join(workspace.cwd, "server", "node_modules"))).isSymbolicLink()).toBe(false);
     await expect(fs.realpath(path.join(workspace.cwd, "server", "node_modules", "@repo", "shared"))).resolves.toBe(
@@ -2759,14 +3242,20 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
 
     expect(operations.map((operation) => operation.phase)).toEqual([
       "worktree_prepare",
+      "worktree_prepare",
       "workspace_provision",
     ]);
-    expect(operations[0]?.command).toContain("git worktree add");
+    expect(operations[0]?.command).toContain("git branch --no-track");
     expect(operations[0]?.metadata).toMatchObject({
+      branchName: "PAP-540-record-workspace-operations",
+      branchCreated: true,
+    });
+    expect(operations[1]?.command).toContain("git worktree add");
+    expect(operations[1]?.metadata).toMatchObject({
       branchName: "PAP-540-record-workspace-operations",
       created: true,
     });
-    expect(operations[1]?.command).toBe("bash ./scripts/provision.sh");
+    expect(operations[2]?.command).toBe("bash ./scripts/provision.sh");
   });
 
   it("truncates oversized provision command output before storing it in memory", async () => {
@@ -3828,6 +4317,74 @@ process.stderr.write(${JSON.stringify(stderr)}, () => { process.exitCode = ${cod
       "Cannot rebuild the git worktree: the base project checkout directory does not exist.",
     );
   });
+
+  it("reopens a saved worktree when the base folder name ends with a space", async () => {
+    const repoRoot = await createTempRepo();
+    const baseCwd = path.join(repoRoot, "packages ");
+    await fs.mkdir(baseCwd);
+    const branchName = "PAP-462-spaced-base-checkout";
+    const worktreePath = path.join(repoRoot, ".paperclip", "worktrees", branchName);
+    await fs.mkdir(path.dirname(worktreePath), { recursive: true });
+    await runGit(repoRoot, ["worktree", "add", "-b", branchName, worktreePath, "HEAD"]);
+    const commit = (await execFileAsync("git", ["rev-parse", "HEAD"], { cwd: repoRoot })).stdout.trim();
+    const repoUrl = "https://example.invalid/acme/spaced-base.git";
+    const workspaceId = "execution-workspace-spaced-base";
+
+    const reopened = await ensurePersistedExecutionWorkspaceAvailable({
+      base: {
+        baseCwd,
+        source: "project_primary",
+        projectId: "project-1",
+        workspaceId: "workspace-1",
+        repoUrl,
+        repoRef: "HEAD",
+      },
+      workspace: {
+        id: workspaceId,
+        mode: "isolated_workspace",
+        strategyType: "git_worktree",
+        cwd: worktreePath,
+        providerRef: worktreePath,
+        projectId: "project-1",
+        projectWorkspaceId: "workspace-1",
+        repoUrl,
+        baseRef: "HEAD",
+        branchName,
+        metadata: {
+          ...RUNTIME_OWNED_GIT_BRANCH_METADATA,
+          gitCacheRestoration: {
+            schema: "paperclip.git-cache-restoration.v1",
+            companyId: "company-1",
+            workspaceId,
+            sourceIssueId: "issue-spaced-base",
+            repoUrl,
+            commit,
+            branchName,
+            sourceKind: "isolated_remote",
+            projectId: null,
+            sourcePath: baseCwd,
+            worktreePath,
+            gitBranchOwnershipVersion: 1,
+            restoredAt: new Date().toISOString(),
+          },
+        },
+      },
+      issue: {
+        id: "issue-spaced-base",
+        identifier: "PAP-462",
+        title: "Base checkout folder ends with a space",
+      },
+      agent: {
+        id: "agent-1",
+        name: "Codex Coder",
+        companyId: "company-1",
+      },
+      skipHostProvision: true,
+    });
+
+    expect(reopened?.cwd).toBe(worktreePath);
+    expect(reopened?.baseCwd).toBe(baseCwd);
+  }, 15_000);
 
   it("auto-detects the default branch when baseRef is not configured", async () => {
     // Create a repo with "master" as default branch (not "main")
