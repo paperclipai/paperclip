@@ -96,6 +96,7 @@ afterEach(async () => {
   }
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   vi.clearAllMocks();
 });
 
@@ -245,8 +246,14 @@ rl.on('line', line => {
     });
     const fetch = googleUserinfo(true, "fixture-refreshed-access-token");
     vi.stubGlobal("fetch", fetch);
+    vi.stubEnv("https_proxy", "http://proxy.example.test:3128");
+    vi.stubEnv("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt");
 
     const verified = await verifyAntigravityCredential(home);
+    expect(setup.spawn.mock.calls[0]![1].env).toMatchObject({
+      https_proxy: "http://proxy.example.test:3128",
+      SSL_CERT_FILE: "/etc/ssl/certs/ca-certificates.crt",
+    });
     expect(verified.accountEmail).toBe("person@example.test");
     expect(JSON.parse(verified.credential)).toEqual({
       ...CONSUMER_CREDENTIAL,
@@ -263,6 +270,9 @@ rl.on('line', line => {
     const home = await fixture("success", stateToken);
     const fetch = googleUserinfo(true);
     vi.stubGlobal("fetch", fetch);
+    vi.stubEnv("HTTPS_PROXY", "http://proxy.example.test:3128");
+    vi.stubEnv("NO_PROXY", "127.0.0.1,localhost");
+    vi.stubEnv("GOOGLE_APPLICATION_CREDENTIALS", "/host/adc.json");
 
     const login = startAntigravityBrowserLogin(home);
     await vi.waitFor(() => expect(login.submitRedirect).toBeTypeOf("function"), { timeout: 5_000 });
@@ -274,8 +284,10 @@ rl.on('line', line => {
       AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
       AGY_CLI_DISABLE_AUTO_UPDATE: "1",
       BROWSER: "/usr/bin/true",
+      HTTPS_PROXY: "http://proxy.example.test:3128",
+      NO_PROXY: "127.0.0.1,localhost",
     });
-    expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS|HTTP_PROXY)/.test(key))).toBe(false);
+    expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS)/.test(key))).toBe(false);
 
     const uniqueCode = `4/0valid-cli-code-${Date.now()}`;
     const pasted = `https://antigravity.google/oauth-callback?state=${encodeURIComponent(stateToken)}&code=${encodeURIComponent(uniqueCode)}&scope=email&extra=ignored`;

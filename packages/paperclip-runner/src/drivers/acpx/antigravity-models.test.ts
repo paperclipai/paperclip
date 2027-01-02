@@ -27,7 +27,9 @@ afterEach(async () => {
   for (const child of children.splice(0)) { try { process.kill(-child.pid!, "SIGKILL"); } catch {} }
   await Promise.all(roots.splice(0).map(root => rm(root, { recursive: true, force: true })));
   setup.uncertainRetirement = false;
-  vi.unstubAllGlobals(); vi.clearAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.clearAllMocks();
 });
 
 async function fixture(mode = "success") {
@@ -75,6 +77,7 @@ reader.on('close',()=>mode==='stubborn'||mode==='blocked'?setInterval(()=>{},100
 describe("Antigravity prompt-free account model discovery", () => {
   it("returns account models from agy acp session/new after process retirement with no ambient auth", async () => {
     const home = await fixture(), fetch = vi.fn(() => { throw new Error("direct account requests forbidden"); }); vi.stubGlobal("fetch", fetch);
+    vi.stubEnv("HTTP_PROXY", "http://proxy.example.test:3128");
     const result = await discoverAntigravityModels(home);
     expect(result).toEqual({
       models: [{ id: "gemini-4-neon-high", label: "Gemini 4 Neon (High)" }, { id: "gemini-3.8-flash-low", label: "Gemini 3.8 Flash (Low)" }],
@@ -84,9 +87,15 @@ describe("Antigravity prompt-free account model discovery", () => {
     expect(requests.map((value: { method: string }) => value.method)).toEqual(["initialize", "session/new"]);
     expect(setup.spawn.mock.calls[0]![1]).toMatchObject({
       detached: true,
-      env: { GEMINI_HOME: home, AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1", AGY_CLI_DISABLE_AUTO_UPDATE: "1", BROWSER: "/usr/bin/true" },
+      env: {
+        HTTP_PROXY: "http://proxy.example.test:3128",
+        GEMINI_HOME: home,
+        AGY_CLI_FORCE_FILE_TOKEN_STORAGE: "1",
+        AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+        BROWSER: "/usr/bin/true",
+      },
     });
-    expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS|HTTP_PROXY)/.test(key))).toBe(false);
+    expect(Object.keys(setup.spawn.mock.calls[0]![1].env).some(key => /^(?:GOOGLE_|GEMINI_API|ANTIGRAVITY_|PYTHON|NODE_OPTIONS)/.test(key))).toBe(false);
     expect(children[0]!.exitCode).toBe(0); expect(setup.close).toHaveBeenCalledOnce(); expect(fetch).not.toHaveBeenCalled();
   });
 
