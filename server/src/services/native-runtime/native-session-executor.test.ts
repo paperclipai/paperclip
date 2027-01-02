@@ -21298,6 +21298,12 @@ describe("runnerd provider runtime wiring", () => {
     }));
   });
 
+  function useAutoAdvancingRecoveryClock() {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setTimerTickMode("nextTimerAsync");
+    onTestFinished(() => { vi.useRealTimers(); });
+  }
+
   function scopedNativeExecution(suffix: string): NativeExecutionInputV1 {
     return {
       ...execution,
@@ -25677,6 +25683,7 @@ describe("runnerd provider runtime wiring", () => {
         await writeFile(corePath, savedControlBytes);
       }
       replacementPhase = true;
+      if (failureMode === "probe-timeout") useAutoAdvancingRecoveryClock();
       await expect(backend.openReplacementSession!({ identity: nativeIdentity } as never, {} as never))
         .rejects.toThrow("native_runner_replacement_stop_unproven");
       expect(execute.mock.calls.some(([request]) => request.args[1]?.includes(".continuity-break-"))).toBe(false);
@@ -26521,6 +26528,7 @@ describe("runnerd provider runtime wiring", () => {
     });
     state.createBackend.mockClear(); state.createTransport.mockClear();
     const logs: string[] = [];
+    if (mode === "wedged") useAutoAdvancingRecoveryClock();
     await createRunnerdBackend({ db: leaseDb(current), execution: current, runnerInstanceId: identity.runnerInstanceId,
       runnerIngressAuthorized: true, onLog: async (_stream, chunk) => { logs.push(chunk); },
       controllerPersistence: { bootId: "successor", runnerArtifact: { version: "admitted-version", digest: `sha256:${"a".repeat(64)}` } },
@@ -27565,6 +27573,7 @@ describe("runnerd provider runtime wiring", () => {
           ],
         }));
         try {
+          if (options.sandboxRunnerAliveAndUnstoppable) useAutoAdvancingRecoveryClock();
           await transportOptions.prepareExternalRunnerState();
         } finally {
           await rm(stateRoot, { recursive: true, force: true });
