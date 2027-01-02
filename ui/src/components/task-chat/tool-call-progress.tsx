@@ -3,6 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import {
   boundToolCallProgressMessage,
   directAppDisplayName,
+  nativeAppToolDigest,
   normalizeToolCallProgress,
   toolCallProgressFraction,
   type ToolCallProgressSnapshot,
@@ -67,7 +68,11 @@ export function rowShowsTool(item: Pick<TaskChatToolItem, "rawName" | "name" | "
     if (!entry.nativeToolName) return false;
     if (toolCallNameMatches(rowName, entry.nativeToolName)) return true;
     const version = /_v[0-9a-f]{12}$/.exec(rowName);
-    return !!version && toolCallNameMatches(rowName.slice(0, version.index), directAppDisplayName(entry.nativeToolName));
+    if (version && toolCallNameMatches(rowName.slice(0, version.index), directAppDisplayName(entry.nativeToolName))) {
+      return true;
+    }
+    const entryDigest = nativeAppToolDigest(entry.nativeToolName);
+    return Boolean(entryDigest && nativeAppToolDigest(rowName) === entryDigest);
   });
 }
 

@@ -987,7 +987,9 @@ describeEmbeddedPostgres("generic remote MCP connections", () => {
         expect.stringMatching(/^mcp\.8-8-8-8-paperclip-[0-9a-f]+:create-insight$/),
         expect.stringMatching(/^mcp\.8-8-8-8-paperclip-[0-9a-f]+:list-insights$/),
       ]);
-      expect(assignedToolName(peerTools[0]!.name)).toMatch(/^app_mcp_8_8_8_8_papercli_create_insight_/);
+      const peerAssignedName = assignedToolName(peerTools[0]!.name);
+      expect(peerAssignedName).toMatch(/^app_mcp_8_8_8_8_paperc_create_insight_/);
+      expect(peerAssignedName.length).toBeLessThanOrEqual(50);
 
       // Provider icons are keyed by the same gateway name, so the chat finds them.
       const icons = [{ src: "https://cdn.example.com/peer.png", mimeType: "image/png" }];

@@ -165,7 +165,7 @@ describe("tool call progress reporter", () => {
     });
     const names: unknown[] = [];
     instance.report({ progress: 1 });
-    expect(names).toEqual(["app_mcp_kv_demo_1a2b3c4d_slow_with_progress_889fb9a8d98e"]);
+    expect(names).toEqual(["app_mcp_kv_demo_1a_slow_with_progress_889fb9a8d98e"]);
   });
 
   it("gives each call its own progress token", () => {

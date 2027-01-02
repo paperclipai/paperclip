@@ -16,10 +16,26 @@ vi.mock("@/context/LiveUpdatesProvider", () => ({
 }));
 
 it("matches live and saved progress to a direct app revision by its stable name", () => {
-  const entry = { nativeToolName: "app_linear_1234567890ab", toolName: "mcp.linear-1234abcd:list-issues" };
+  const entry = {
+    nativeToolName: "app_mcp_app_galle_create_pull_request_1234567890ab",
+    toolName: "mcp.app-gallery-github-a1b2c3d4:create_pull_request",
+  };
   const name = directAppToolName(entry.nativeToolName, "a".repeat(64));
+  expect(name.length).toBeLessThanOrEqual(50);
   const row = { name, rawName: "mcp__paperclip__" + name };
+  const antigravityRow = { name, rawName: "mcp_paperclip_" + name };
+  const legacyRow = {
+    name: "app_mcp_app_gallery_gith_create_pull_request_1234567890ab",
+    rawName: "mcp__paperclip__app_mcp_app_gallery_gith_create_pull_request_1234567890ab",
+  };
+  const legacyDirectRow = {
+    name: "app_p_gallery_gith_create_pull_request_1234567890ab_vaaaaaaaaaaaa",
+    rawName: "mcp__paperclip__app_p_gallery_gith_create_pull_request_1234567890ab_vaaaaaaaaaaaa",
+  };
   expect(rowShowsTool(row, entry)).toBe(true);
+  expect(rowShowsTool(antigravityRow, entry)).toBe(true);
+  expect(rowShowsTool(legacyRow, entry)).toBe(true);
+  expect(rowShowsTool(legacyDirectRow, entry)).toBe(true);
   expect(rowShowsTool(row, { ...entry, nativeToolName: "app_linear_1234567890ac" })).toBe(false);
 });
 
