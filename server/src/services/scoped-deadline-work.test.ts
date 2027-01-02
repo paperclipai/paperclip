@@ -656,27 +656,31 @@ describe("registerScopedDeadlineWork scope matching and draining", () => {
     }
   });
 
-  it("drains more than 25 scopes when drainAllScopes is enabled and yields between batches", async () => {
+  it("drains up to maxScopesPerPass scopes while yielding every 25 scopes and bounding excess work", async () => {
     const owner = createTestOwner();
     const onError = vi.fn();
     const coordinator = createDeliveryWorkCoordinator({ owner, canRun: () => true, onError });
     try {
       const loadedScopes: string[] = [];
       let yieldedDuringPass = false;
-      const allDone = deferred();
+      let passCount = 0;
+      const firstPassDone = deferred();
 
       const worker = registerScopedDeadlineWork<Entry, { scopeId: string }>(
         coordinator,
         {
           queue: DELIVERY_QUEUES.nativeHarnessBackupExpiration,
           batchSize: 5,
-          minimumPassIntervalMs: 1000,
-          drainAllScopes: true,
+          minimumPassIntervalMs: 50,
+          maxScopesPerPass: 60,
+          beforePass: async () => {
+            passCount += 1;
+          },
           decodeScope: (hint) => (hint === "*" ? undefined : { scopeId: hint }),
           matches: () => true,
           load: async (scope) => {
             if (!scope) {
-              for (let i = 0; i < 60; i++) {
+              for (let i = 0; i < 80; i++) {
                 publishDatabaseWorkSettled(owner, DELIVERY_QUEUES.nativeHarnessBackupExpiration, `scope-${i}`);
               }
               return [];
@@ -687,7 +691,7 @@ describe("registerScopedDeadlineWork scope matching and draining", () => {
               });
             }
             loadedScopes.push(scope.scopeId);
-            if (loadedScopes.length === 60) allDone.resolve();
+            if (loadedScopes.length === 60) firstPassDone.resolve();
             return [];
           },
           check: async () => null,
@@ -695,9 +699,10 @@ describe("registerScopedDeadlineWork scope matching and draining", () => {
         () => true,
       );
 
-      await allDone.promise;
+      await firstPassDone.promise;
       await worker.ready;
 
+      expect(passCount).toBe(2);
       expect(loadedScopes).toHaveLength(60);
       expect(yieldedDuringPass).toBe(true);
       expect(onError).not.toHaveBeenCalled();

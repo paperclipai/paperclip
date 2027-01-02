@@ -240,8 +240,10 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
     queue: DeliveryQueue;
     batchSize?: number;
     minimumPassIntervalMs?: number;
-    /** Process all ready scopes in a pass (yielding every 25 scopes) instead of capping at 25. */
-    drainAllScopes?: boolean;
+    /** Maximum ready scopes to process per pass (defaults to 25); yields every 25 scopes. */
+    maxScopesPerPass?: number;
+    /** Optional wall-clock budget (ms) for scope reconstruction within a single pass. */
+    scopePassBudgetMs?: number;
     /** Whether throttled/deferred dirty hints keep the coordinator's idle hold active. Defaults to true. */
     holdIdleWhileDeferred?: boolean;
     concurrentChecks?: {
@@ -375,10 +377,11 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           throw error;
         }
         const errors: unknown[] = [];
+        const maxScopes = Math.max(1, Math.floor(options.maxScopesPerPass ?? 25));
         const orderedReady = ready.includes("*")
           ? ["*", ...ready.filter(hint => hint !== "*")]
           : ready;
-        const requested = options.drainAllScopes ? orderedReady : orderedReady.slice(0, 25);
+        const requested = orderedReady.slice(0, maxScopes);
         for (const hint of requested) dirty.delete(hint);
         // Entries by scope key for this pass, built on first use, so a keyed
         // scope visits only its own entries when it drops vanished ones.
@@ -395,8 +398,13 @@ export function registerScopedDeadlineWork<Entry extends ScheduledEntry, Scope>(
           if (!byKey) { byKey = new Map(); for (const entry of entries.values()) indexEntry(entry); }
           return [...(byKey.get(key) ?? [])].flatMap(id => entries.get(id) ?? []);
         };
+        const scopePassStartedAt = Date.now();
         for (let index = 0; index < requested.length; index++) {
-          if (options.drainAllScopes && index > 0 && index % 25 === 0) {
+          if (index > 0 && index % 25 === 0) {
+            if (options.scopePassBudgetMs !== undefined && Date.now() - scopePassStartedAt >= options.scopePassBudgetMs) {
+              for (const hint of requested.slice(index)) dirty.add(hint);
+              break;
+            }
             await new Promise<void>(resolve => setImmediate(resolve));
           }
           if (signal.aborted || !canRun()) { for (const hint of requested.slice(index)) dirty.add(hint); return; }

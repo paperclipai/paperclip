@@ -89,7 +89,8 @@ export function registerNativeHarnessBackupExpirationWork(
   }
   const worker = registerScopedDeadlineWork(coordinator, {
     queue: DELIVERY_QUEUES.nativeHarnessBackupExpiration, batchSize: options.maxRemovals ?? 25,
-    drainAllScopes: true,
+    maxScopesPerPass: 250,
+    scopePassBudgetMs: 5_000,
     decodeScope: (hint: string): NativeHarnessBackupExpirationScope | undefined => hint === "*" ? undefined : JSON.parse(hint),
     matches,
     load: async (scope, signal) => {
