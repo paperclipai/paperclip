@@ -5,6 +5,7 @@ import { assertHostProcessAllowed, hostProcessesRestricted, serverEnvironmentFor
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { isOpenRouterUrl, openRouterClaudeHeaders } from "@paperclipai/shared/openrouter-attribution";
 import { prepareAcpxCodexObservabilityHome } from "../codex-observability-home.js";
+import { createManagedCodexRolloutCache, type ManagedCodexRolloutClaim } from "./codex-rollout-cache.js";
 import { codexShellEnvironmentKeys } from "../codex-shell-environment.js";
 import { applyObservabilityEnvironment } from "../agent-observability.js";
 import { cancellableSandboxStartup } from "./startup-cancellation.js";
@@ -511,6 +512,7 @@ interface AcpxPreparedRuntime {
   timeoutResolution: AdapterExecutionTargetTimeoutResolution;
   sessionKey: string;
   fingerprint: string;
+  managedCodexRollout?: { home: string; scope: string };
   agentCommand: string | null;
   agentRegistry: AcpAgentRegistry;
   processSessionBridge: AdapterExecutionTargetProcessSessionBridgeHandle | null;
@@ -2346,6 +2348,26 @@ async function buildRuntime(input: {
   // The 17 fields the session fingerprint hashes. Company, agent, and task
   // identifiers are NOT here; they scope the outer session key only (see
   // `keyIdentity`). The fingerprint builder accepts only this identity.
+  const managedAiConnection = parseObject(config.managedAiConnection);
+  const managedAiRouting = parseObject(config.managedAiRouting);
+  const managedLocalCodexHome = acpxAgent === "codex" && mode === "persistent" &&
+    os.platform() !== "win32" && !executionTargetIsRemote && executionTarget?.kind !== "remote" &&
+    typeof managedAiConnection.sessionIdentity === "string" && managedAiConnection.sessionIdentity &&
+    resolvedAdapterEnv.HOME && path.isAbsolute(resolvedAdapterEnv.HOME) &&
+    resolvedAdapterEnv.CODEX_HOME === path.join(resolvedAdapterEnv.HOME, "provider")
+      ? resolvedAdapterEnv.HOME : undefined;
+  const managedSsh = useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh";
+  const localCodexFingerprintEnv = { ...resolvedAdapterEnv };
+  if (managedLocalCodexHome && managedAiRouting.kind === "microsoft-foundry" &&
+    parseObject(managedAiRouting.foundry).authMode === "entra_service_principal") {
+    delete localCodexFingerprintEnv.PAPERCLIP_AI_PROVIDER_KEY;
+    delete localCodexFingerprintEnv.PAPERCLIP_AI_PROVIDER_URL;
+  }
+  const managedLocalCodexIdentity = managedLocalCodexHome ? {
+    ...managedAiSessionFingerprintConfig({ env: localCodexFingerprintEnv }, managedLocalCodexHome),
+    connection: managedAiConnection.sessionIdentity,
+    routing: managedAiRouting,
+  } : undefined;
   let fingerprintIdentity: SessionFingerprintIdentity = {
     ...(input.ctx.agentIdentity ? { agentIdentityKeyId: input.ctx.agentIdentity.keyId } : {}),
     acpxAgent,
@@ -2386,16 +2408,17 @@ async function buildRuntime(input: {
     // Managed SSH identity uses the selected account's stable session identity;
     // temporary credential homes and token refreshes affect only the launch env.
     adapterEnvHash: shortHash(
-      useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh"
+      managedSsh
         ? managedAiSessionFingerprintConfig(
           { env: resolvedAdapterEnv, managedAiConnection: config.managedAiConnection },
           asString(resolvedAdapterEnv.HOME, "") || undefined,
         )
-        : resolvedAdapterEnv,
+        : managedLocalCodexIdentity ?? resolvedAdapterEnv,
     ),
   };
-  if (useRemoteProcessSession && executionTarget?.kind === "remote" && executionTarget.transport === "ssh" && config.managedAiConnection && env.HOME) {
-    const managedHome = path.resolve(env.HOME);
+  const managedFingerprintHome = managedLocalCodexHome ?? (managedSsh && config.managedAiConnection && env.HOME ? env.HOME : undefined);
+  if (managedFingerprintHome) {
+    const managedHome = path.resolve(managedFingerprintHome);
     const skills = Object.fromEntries(Object.entries(skillsIdentity).map(([key, value]) => [key,
       typeof value === "string" && path.isAbsolute(value) && (value === managedHome || value.startsWith(managedHome + path.sep))
         ? path.join("<managed-ai-home>", path.relative(managedHome, value)) : value,
@@ -2419,6 +2442,11 @@ async function buildRuntime(input: {
     taskKey,
   };
   const sessionKey = buildSessionKey(keyIdentity, fingerprint);
+  const managedCodexRollout = managedLocalCodexHome ? {
+    home: path.join(managedLocalCodexHome, "provider"),
+    scope: createHash("sha256")
+      .update(stableJson({ stateDir, keyIdentity, fingerprintIdentity, managedLocalCodexIdentity })).digest("hex"),
+  } : undefined;
 
   // Ship the workspace into the sandbox and capture `{ workspaceRemoteDir,
   // runtimeRootDir, assetDirs, restoreWorkspace }`. Done once here, before the
@@ -2812,6 +2840,7 @@ async function buildRuntime(input: {
     timeoutResolution,
     sessionKey,
     fingerprint,
+    managedCodexRollout,
     agentCommand,
     agentRegistry,
     processSessionBridge,
@@ -4282,6 +4311,8 @@ function openTurnSpan(
   };
 }
 
+const managedCodexRollouts = createManagedCodexRolloutCache();
+
 export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
   const createRuntime = deps.createRuntime
     ?? ((options: PaperclipAcpRuntimeOptions) => {
@@ -4395,6 +4426,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
     // null on the host lane (no staging) and on a build failure (where
     // `buildRuntime` already released its own partial lease).
     let releaseStagingLease: (() => void) | null = null;
+    let managedRolloutClaim: ManagedCodexRolloutClaim | undefined;
     let stopTimer: ReturnType<typeof setTimeout> | undefined;
     let removeStopListener: (() => void) | undefined;
     // Unregisters the sandbox duplex bridge's loss listener (below, in
@@ -4615,6 +4647,7 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // ledger, because the inline teardown reads `prepared.*`, not the ledger, in
       // this phase.
       let capturedResult: AdapterExecutionResult | null = null;
+      let managedCodexRolloutMissing = false;
       const emptyConsumed = createRunResourceLedger().takeForSettlement();
       // Build the `settle` startup result for a pre-turn failure. The step wrapper
       // already recorded the external result and ran the inline teardown; this
@@ -4700,14 +4733,23 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         await hostStore.evictIdle(now());
 
         const previousParams = parseObject(ctx.runtime.sessionParams);
-        const canResume = isCompatibleSession(previousParams, prepared);
-        const resumeSessionId = canResume ? asString(previousParams.acpSessionId, "") || undefined : undefined;
+        const identityMatches = isCompatibleSession(previousParams, prepared);
+        const priorSessionId = identityMatches ? asString(previousParams.acpSessionId, "") || undefined : undefined;
+        const managedRollout = prepared.managedCodexRollout;
+        if (managedRollout && priorSessionId) {
+          managedRolloutClaim = await managedCodexRollouts
+            .restoreForStartup(managedRollout.home, managedRollout.scope, priorSessionId).catch(() => undefined);
+        }
+        const restored = !managedRollout || Boolean(managedRolloutClaim);
+        managedCodexRolloutMissing = Boolean(priorSessionId && !restored);
+        const canResume = identityMatches && restored;
+        const resumeSessionId = canResume ? priorSessionId : undefined;
         // Borrow the warm entry without removing it, so an overlapping run of the
         // same session still sees it. The borrow clears the entry's idle timer, so
         // the reused runtime cannot expire under its own timer while this run uses
         // it (today's `clearWarmHandleTimer(cached)` after the reuse decision).
         let cached = canResume ? hostStore.borrow(prepared.sessionKey) : undefined;
-        providerProcessReason = canResume ? "cache_miss" : Object.keys(previousParams).length ? "identity_mismatch" : "created";
+        providerProcessReason = canResume || identityMatches ? "cache_miss" : Object.keys(previousParams).length ? "identity_mismatch" : "created";
         if (cached && (cached.observabilityCompatibilityKey !== ctx.observability?.compatibilityKey || ctx.context.refreshTools === true
           || asString(previousParams.mcpFingerprint, "") !== shortHash(prepared.mcpIdentity)
           // MCP bearer credentials are run-scoped, even for an unchanged catalog.
@@ -4829,7 +4871,9 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
           },
           scope: "per_run",
         });
-        if (!canResume && asString(previousParams.runtimeSessionName, "")) {
+        if (managedCodexRolloutMissing) {
+          await ctx.onLog("stdout", "[paperclip] ACPX managed Codex session is no longer available in memory; starting fresh.\n");
+        } else if (!canResume && asString(previousParams.runtimeSessionName, "")) {
           await ctx.onLog(
             "stdout",
             `[paperclip] ACPX session "${asString(previousParams.runtimeSessionName, "")}" does not match the current agent/cwd/mode/runtime identity; starting fresh in "${prepared.cwd}".\n`,
@@ -5338,6 +5382,8 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         // After entering startTurn, a thrown error cannot prove the provider
         // received no work. Only failures before this boundary are free to settle.
         turnDispatchAttempted = true;
+        managedRolloutClaim?.consume();
+        managedRolloutClaim = undefined;
         // Diagnostics are retained even when an adapter has no recovery
         // classifier. Redact before bounding so partial secrets cannot leak.
         activeTurnFailureHandler = (failure: AcpxTerminalSessionFailure) => {
@@ -6189,12 +6235,32 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
               await new Promise((resolve) => setTimeout(resolve, 25));
             }
           }
+          const stopAcknowledged = ctx.signal?.aborted === true && providerExited && (runtimeStopConfirmed || forcedStop);
+          const restoreFailed = "workspaceRestoreFailure" in workspaceRestoreFailureField;
+          let interruptedSessionPreserved = stopAcknowledged && safeInterruptedSession && !forcedStop && !restoreFailed;
+          const rollout = prepared.managedCodexRollout;
+          const rolloutSessionId = asString(capturedResult.sessionParams?.acpSessionId, "");
+          if (managedRolloutClaim) {
+            // No turn was sent. Keep the prior session reference even if
+            // startup tried and failed to establish a replacement session.
+            if (capturedResult.clearSession) capturedResult = { ...capturedResult, clearSession: false };
+          } else if (rollout && rolloutSessionId) {
+            const preserve = !forcedStop && !capturedResult.clearSession && (runtimeStopConfirmed || providerExited)
+              && !restoreFailed && (interruptedSessionPreserved || (capturedResult.exitCode === 0 && !ctx.signal?.aborted));
+            const saved = preserve && await managedCodexRollouts
+              .capture(rollout.home, rollout.scope, rolloutSessionId).catch(() => false);
+            if (!saved) {
+              managedCodexRollouts.invalidate(rollout.scope, rolloutSessionId);
+              interruptedSessionPreserved = false;
+              capturedResult = { ...capturedResult, clearSession: true };
+            }
+          }
           // A forced process exit can reject ACP close after the OS has already
           // confirmed termination. Acknowledge Stop, but never grant replay.
-          if (ctx.signal?.aborted && providerExited && (runtimeStopConfirmed || forcedStop)) {
+          if (stopAcknowledged) {
             capturedResult = {
               ...capturedResult,
-              ...(safeInterruptedSession && !forcedStop && !("workspaceRestoreFailure" in workspaceRestoreFailureField)
+              ...(interruptedSessionPreserved
                 ? { executionRecovery: { kind: "interrupted", providerStopped: true, sessionPreserved: true, actionOutcomes: "settled" },
                     sessionParams: { ...capturedResult.sessionParams, interruptedCheckpoint: true } }
                 : {}),
@@ -6238,8 +6304,13 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
         } };
         return attemptResult;
       }
-      attemptResult = result;
+      attemptResult = managedCodexRolloutMissing
+        ? { ...result, resultJson: { ...result.resultJson,
+            sessionReset: { code: "acpx_managed_codex_history_unavailable", reason: "Managed Codex history is not available in memory." },
+          } }
+        : result;
     } finally {
+      managedRolloutClaim?.release();
       // Record the in-memory evidence synchronously, but never let diagnostic
       // persistence hold the staging lease or delay the completed run's return.
       // The emitter catches sink failures, including a later rejection.

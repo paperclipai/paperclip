@@ -37,6 +37,10 @@ minimum. Malformed or ambiguous version output fails the check.
 
 Codex uses `previous_response_id` for session continuity. The adapter serializes and restores this across heartbeats, allowing the agent to maintain conversation context.
 
+On the local ACP path with a Paperclip-managed AI connection, a new credential directory is created for each run. On POSIX hosts, its generated paths and the per-run credentials and endpoint of the managed Foundry Entra proxy do not change session identity. The controller retains only the latest rollout after provider shutdown, for a successful turn or a Stop that preserves the session with settled tool outcomes. The bounded in-memory cache is scoped to the task, agent, workspace and effective connection. It keeps up to 32 rollouts, 8 MiB each and 64 MiB total, for up to 30 minutes. Restoring a rollout into the next run's disposable directory reserves the cached copy until the engine attempts to dispatch the turn. If ACP fails before dispatch, the original copy is available for retry without extending its expiry. The engine starts fresh if the updated history cannot be kept or if the session is not safe to preserve. There is no shared transcript directory, and credentials are not cached. A controller restart, eviction, or incompatible configuration starts a new session. This does not add filesystem isolation between simultaneously running local agents. Native Windows keeps the previous behavior and does not use this cache.
+
+Sessions created with the older fingerprint that included the temporary directory start fresh once with `acpx_session_identity_changed`. This does not recover history that was already removed with an old credential directory.
+
 ## Skills Injection
 
 The adapter symlinks Paperclip skills into the global Codex skills directory (`~/.codex/skills`). Existing user skills are not overwritten.

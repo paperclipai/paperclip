@@ -1,4 +1,5 @@
 import fs from "node:fs/promises";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { summarizeStartupReuse } from "../startup-reuse.js";
 import os from "node:os";
@@ -58,7 +59,7 @@ import { setExpensiveWorkspaceGitExecutor } from "../git-workspace-sync.js";
 import { createWorkspaceRestoreTeardown } from "../workspace-restore-teardown.js";
 import { withWorkspaceRestoreDiagnostics, withWorkspaceRestoreStep } from "../workspace-restore-diagnostics.js";
 import { resolveReferencedSourceIgnore } from "../sandbox-managed-runtime.js";
-import { managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
+import { managedAiHomeEnvironment, managedAiSessionFingerprintConfig } from "../managed-ai-runtime-env.js";
 import {
   getActiveStepContext,
   runWithRuntimeParent,
@@ -2230,6 +2231,88 @@ describe("shared ACPX engine runtime behavior", () => {
     // per-wake PAPERCLIP_* churn does not needlessly reset the session.
     expect(fp(sameEnvNewWake)).toBe(fp(first));
     expect(sameEnvNewWake.result.resultJson?.sessionReset).toBeUndefined();
+  });
+
+  it.skipIf(process.platform === "win32")("resumes local managed Codex across disposable homes and rotating Foundry proxies but not across connections", async () => {
+    const root = await makeTempRoot();
+    const config = {
+      agent: "codex", agentCommand: "node ./fake-acp.js", mode: "persistent",
+      cwd: root, stateDir: path.join(root, "state"),
+      paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
+    };
+    const context = { taskId: "issue-managed-codex" };
+    const relativeRollout = path.join("sessions", "rollout-fixture-backend-session.jsonl");
+    let proxyGeneration = 0;
+    async function run(connection: string | null, previous?: Record<string, unknown> | null, envOverride = {}, projectEndpoint = "https://foundry.example.test/project", writeRollout = false) {
+      const home = await fs.mkdtemp(path.join(root, "credential-"));
+      const env = managedAiHomeEnvironment(home);
+      await fs.mkdir(env.CODEX_HOME!);
+      await fs.writeFile(path.join(env.CODEX_HOME!, "config.toml"), 'model_provider = "fixture"\n');
+      const proxy = {
+        PAPERCLIP_AI_PROVIDER_KEY: `fixture-${++proxyGeneration}`,
+        PAPERCLIP_AI_PROVIDER_URL: `http://127.0.0.1:${4100 + proxyGeneration}/openai/v1`,
+      };
+      const result = await runExecutor({
+        ...config, env: { ...env, ...proxy, ...envOverride },
+        ...(connection ? { managedAiConnection: { identity: connection, sessionIdentity: connection } } : {}),
+        managedAiRouting: { kind: "microsoft-foundry", auth: "api_key", foundry: { authMode: "entra_service_principal", projectEndpoint } },
+      }, { context, runtime: { sessionParams: previous }, onStartTurn: writeRollout ? () => {
+        mkdirSync(path.join(env.CODEX_HOME!, "sessions"), { recursive: true });
+        writeFileSync(path.join(env.CODEX_HOME!, relativeRollout), "previous conversation");
+      } : undefined });
+      return { ...result, home, codexHome: env.CODEX_HOME!, proxy };
+    }
+
+    const old = await run(null);
+    const first = await run("grant-a:shared:secret-a:1", old.result.sessionParams, undefined, undefined, true);
+    expect(first.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    expect(first.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+    const sessionId = first.result.sessionParams?.acpSessionId;
+    expect(sessionId).toBe("backend-session");
+    await fs.rm(first.home, { recursive: true });
+
+    const resumed = await run("grant-a:shared:secret-a:1", first.result.sessionParams);
+    expect(resumed.codexHome).not.toBe(first.codexHome);
+    expect(resumed.proxy).not.toEqual(first.proxy);
+    expect((resumed.sessionInputs[0]?.sessionOptions as { env?: Record<string, string> })?.env).toMatchObject(resumed.proxy);
+    expect(resumed.sessionInputs[0]?.resumeSessionId).toBe(sessionId);
+    expect(resumed.result.sessionParams?.acpSessionId).toBe(sessionId);
+    await expect(fs.readFile(path.join(resumed.codexHome, relativeRollout), "utf8")).resolves.toBe("previous conversation");
+    expect(await fs.realpath(path.join(resumed.codexHome, "sessions"))).toBe(await fs.realpath(path.join(resumed.home, "provider", "sessions")));
+    await expect(fs.stat(path.join(config.stateDir, "managed-codex-sessions"))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const changed = await run("grant-b:shared:secret-b:1", resumed.result.sessionParams);
+    expect(changed.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    expect(changed.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_session_identity_changed" });
+    await expect(fs.stat(path.join(changed.codexHome, relativeRollout))).rejects.toMatchObject({ code: "ENOENT" });
+
+    const changedEnv = await run("grant-a:shared:secret-a:1", resumed.result.sessionParams, { USER_OPTION: "changed" });
+    expect(changedEnv.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    const changedRoute = await run("grant-a:shared:secret-a:1", resumed.result.sessionParams, {}, "https://other.example.test/project");
+    expect(changedRoute.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    const missing = await run("grant-a:shared:secret-a:1", { ...resumed.result.sessionParams, acpSessionId: "missing-session" });
+    expect(missing.sessionInputs[0]?.resumeSessionId).toBeUndefined();
+    expect(missing.result.resultJson?.sessionReset).toMatchObject({ code: "acpx_managed_codex_history_unavailable" });
+  });
+
+  it("starts local managed Codex without a POSIX session store on Windows", async () => {
+    const root = await makeTempRoot();
+    const home = path.join(root, "credential");
+    const env = managedAiHomeEnvironment(home);
+    const stateDir = path.join(root, "state");
+    const platform = vi.spyOn(os, "platform").mockReturnValue("win32");
+    try {
+      const run = await runExecutor({
+        agent: "codex", agentCommand: "node ./fake-acp.js", mode: "persistent",
+        cwd: root, stateDir, env,
+        paperclipRuntimeSkills: [], paperclipSkillSync: { desiredSkills: [] },
+        managedAiConnection: { sessionIdentity: "grant:shared:secret:1" },
+      });
+      expect(run.sessionInputs).toHaveLength(1);
+      await expect(fs.stat(path.join(stateDir, "managed-codex-sessions"))).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      platform.mockRestore();
+    }
   });
 
   it("reports a named reset when a session saved under a long key resumes as a digest key", async () => {

@@ -3,7 +3,15 @@
 import fs from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
+import path from 'node:path';
 const root = process.env.PAPERCLIP_STOP_FIXTURE_ROOT ?? process.cwd();
+const rolloutEnabled = process.env.PAPERCLIP_STOP_FIXTURE_CODEX_ROLLOUT === '1';
+const rolloutFor = (id) => path.join(process.env.CODEX_HOME, 'sessions', `rollout-fixture-${id}.jsonl`);
+function appendRollout(id, entry) {
+  const file = rolloutFor(id);
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  fs.appendFileSync(file, `${entry}\n`, { mode: 0o600 });
+}
 const send = (message) => process.stdout.write(`${JSON.stringify(message)}\n`);
 let active;
 let timer;
@@ -22,11 +30,24 @@ async function request(message) {
       return { sessionId };
     }
     case 'session/load':
+      if (rolloutEnabled) {
+        const content = fs.readFileSync(rolloutFor(message.params.sessionId), 'utf8');
+        fs.appendFileSync(`${root}/loaded-rollouts`, JSON.stringify({ runId: process.env.PAPERCLIP_RUN_ID, content }) + '\n');
+        return {};
+      }
       if (!fs.existsSync(`${root}/session`) || fs.readFileSync(`${root}/session`, 'utf8') !== message.params.sessionId) throw Error('Unknown session');
       return {};
     case 'session/prompt': {
       fs.appendFileSync(`${root}/prompts`, `${JSON.stringify(message.params)}\n`);
       fs.appendFileSync(`${root}/run-env`, `${JSON.stringify({ runId: process.env.PAPERCLIP_RUN_ID, tokenHash: createHash('sha256').update(process.env.PAPERCLIP_API_KEY ?? '').digest('hex'), scratchDir: process.env.PAPERCLIP_RUN_SCRATCH_DIR })}\n`);
+      if (rolloutEnabled && process.env.PAPERCLIP_RUN_ID === 'codex-rollout-seed') {
+        appendRollout(message.params.sessionId, 'seed history');
+        return { stopReason: 'end_turn' };
+      }
+      if (rolloutEnabled && process.env.PAPERCLIP_RUN_ID === 'codex-rollout-retry-startup') {
+        appendRollout(message.params.sessionId, 'retried turn');
+        return { stopReason: 'end_turn' };
+      }
       if (fs.existsSync(`${root}/continued`)) {
         const paused = JSON.stringify(message.params.prompt).includes('tree-hold interaction: yes');
         if (!paused) {
@@ -60,6 +81,10 @@ async function request(message) {
     case 'session/cancel':
       clearInterval(timer);
       fs.writeFileSync(`${root}/continued`, 'ready');
+      if (rolloutEnabled && active) {
+        if (process.env.PAPERCLIP_STOP_FIXTURE_DROP_ROLLOUT === '1') fs.rmSync(rolloutFor(active.params.sessionId), { force: true });
+        else appendRollout(active.params.sessionId, 'interrupted history');
+      }
       if (active) send({ jsonrpc: '2.0', id: active.id, result: { stopReason: 'cancelled' } });
       active = undefined;
       return undefined;
