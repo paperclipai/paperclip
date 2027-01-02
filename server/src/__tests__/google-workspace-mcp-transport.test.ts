@@ -443,12 +443,12 @@ const support = await getEmbeddedPostgresTestSupport();
       expect(event).toMatchObject({ errorCode: "google_permission_denied", errorMessage: GOOGLE_ORGANIZER_ERROR });
     });
 
-    it("sees a stable code from Google's structured error, never Google's own text, and the activity log records the code", async () => {
+    it("sees a stable code and Google's structured error text, and the activity log records the code", async () => {
       const f = await connectWorkspace();
       const failure = await f.runnerCall("calendar__respond_to_event", { calendarId: "primary", eventId: "own1", responseStatus: "accepted" })
         .then(() => null, (error: unknown) => error as Error & { status: number });
-      expect(failure).toMatchObject({ status: 422, reasonCode: "tool_error", message: "google_permission_denied: The connected tool reported an error." });
-      expect(failure!.message).not.toContain("organizer");
+      expect(failure).toMatchObject({ status: 422, reasonCode: "tool_error", message: `google_permission_denied: ${GOOGLE_ORGANIZER_ERROR}` });
+      expect(failure!.message).toContain("The organizer cannot respond to their own event.");
       expect(f.google.calls()).toEqual(["calendarmcp.googleapis.com respond_to_event"]);
       const [event] = await f.failedEvents();
       expect(event).toMatchObject({ errorCode: "google_permission_denied", errorMessage: GOOGLE_ORGANIZER_ERROR });
