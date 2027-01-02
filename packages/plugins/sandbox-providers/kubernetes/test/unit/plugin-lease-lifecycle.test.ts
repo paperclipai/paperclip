@@ -161,18 +161,30 @@ describe("onEnvironmentResumeLease", () => {
   });
 });
 
-describe("onEnvironmentDestroyLease", () => {
-  it("deletes the Sandbox CR, pod, and per-run Secret", async () => {
-    const deleteCr = vi.fn().mockResolvedValue({});
-    const deletePod = vi.fn().mockResolvedValue({});
-    const deleteSecret = vi.fn().mockResolvedValue({});
+describe("onEnvironmentReleaseLease", () => {
+  it("returns an exact destroyed receipt only after the workload and pod are gone", async () => {
+    const getCr = vi
+      .fn()
+      .mockResolvedValueOnce({ metadata: { name: "pc-abc" } })
+      .mockRejectedValue(notFound());
+    const readPod = vi
+      .fn()
+      .mockResolvedValueOnce({ metadata: { name: "pc-abc-pod" } })
+      .mockRejectedValue(notFound());
     h.clients = {
-      custom: { deleteNamespacedCustomObject: deleteCr },
-      core: { deleteNamespacedPod: deletePod, deleteNamespacedSecret: deleteSecret },
-      batch: { deleteNamespacedJob: vi.fn() },
+      custom: {
+        deleteNamespacedCustomObject: vi.fn().mockResolvedValue({}),
+        getNamespacedCustomObject: getCr,
+      },
+      core: {
+        deleteNamespacedPod: vi.fn().mockResolvedValue({}),
+        deleteNamespacedSecret: vi.fn().mockResolvedValue({}),
+        readNamespacedPod: readPod,
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+      },
     };
 
-    await plugin.definition.onEnvironmentDestroyLease!({
+    const receipt = await plugin.definition.onEnvironmentReleaseLease!({
       driverKey: "kubernetes",
       companyId: "acme",
       environmentId: "env-1",
@@ -181,6 +193,67 @@ describe("onEnvironmentDestroyLease", () => {
       leaseMetadata: leaseMetadata(),
     });
 
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+    expect(getCr).toHaveBeenCalledTimes(2);
+    expect(readPod).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns an exact destroyed receipt when every resource is already absent", async () => {
+    h.clients = {
+      custom: {
+        deleteNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+        getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+      },
+      core: {
+        deleteNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        deleteNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+      },
+    };
+
+    const receipt = await plugin.definition.onEnvironmentReleaseLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    });
+
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+  });
+});
+
+describe("onEnvironmentDestroyLease", () => {
+  it("deletes and confirms the Sandbox CR, pod, and per-run Secret are gone", async () => {
+    const deleteCr = vi.fn().mockResolvedValue({});
+    const deletePod = vi.fn().mockResolvedValue({});
+    const deleteSecret = vi.fn().mockResolvedValue({});
+    h.clients = {
+      custom: {
+        deleteNamespacedCustomObject: deleteCr,
+        getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+      },
+      core: {
+        deleteNamespacedPod: deletePod,
+        deleteNamespacedSecret: deleteSecret,
+        readNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+      },
+      batch: { deleteNamespacedJob: vi.fn() },
+    };
+
+    const receipt = await plugin.definition.onEnvironmentDestroyLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    });
+
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
     expect(deleteCr).toHaveBeenCalledWith(
       expect.objectContaining({ namespace: "paperclip-acme", name: "pc-abc" }),
     );
@@ -196,24 +269,29 @@ describe("onEnvironmentDestroyLease", () => {
 
   it("is idempotent: resolves cleanly when every resource is already gone (404)", async () => {
     h.clients = {
-      custom: { deleteNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()) },
+      custom: {
+        deleteNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+        getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()),
+      },
       core: {
         deleteNamespacedPod: vi.fn().mockRejectedValue(notFound()),
         deleteNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
       },
       batch: { deleteNamespacedJob: vi.fn() },
     };
 
-    await expect(
-      plugin.definition.onEnvironmentDestroyLease!({
-        driverKey: "kubernetes",
-        companyId: "acme",
-        environmentId: "env-1",
-        config: CONFIG,
-        providerLeaseId: "pc-abc",
-        leaseMetadata: leaseMetadata(),
-      }),
-    ).resolves.toBeUndefined();
+    const receipt = await plugin.definition.onEnvironmentDestroyLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata(),
+    });
+
+    expect(receipt).toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
   });
 
   it("is a no-op when providerLeaseId is null", async () => {
@@ -236,7 +314,7 @@ describe("onEnvironmentDestroyLease", () => {
     expect(deleteCr).not.toHaveBeenCalled();
   });
 
-  it("deletes the Job for job-backend leases", async () => {
+  it("deletes and confirms the Job-backed lease is gone", async () => {
     const deleteJob = vi.fn().mockResolvedValue({});
     const deleteCr = vi.fn();
     h.clients = {
@@ -244,8 +322,13 @@ describe("onEnvironmentDestroyLease", () => {
       core: {
         deleteNamespacedPod: vi.fn().mockResolvedValue({}),
         deleteNamespacedSecret: vi.fn().mockResolvedValue({}),
+        readNamespacedPod: vi.fn().mockRejectedValue(notFound()),
+        readNamespacedSecret: vi.fn().mockRejectedValue(notFound()),
       },
-      batch: { deleteNamespacedJob: deleteJob },
+      batch: {
+        deleteNamespacedJob: deleteJob,
+        readNamespacedJobStatus: vi.fn().mockRejectedValue(notFound()),
+      },
     };
 
     await plugin.definition.onEnvironmentDestroyLease!({
@@ -254,7 +337,12 @@ describe("onEnvironmentDestroyLease", () => {
       environmentId: "env-1",
       config: { inCluster: true, backend: "job" },
       providerLeaseId: "pc-job",
-      leaseMetadata: leaseMetadata({ jobName: "pc-job", backend: "job", podName: "pc-job-pod", secretName: "pc-job-env" }),
+      leaseMetadata: leaseMetadata({
+        jobName: "pc-job",
+        backend: "job",
+        podName: "pc-job-pod",
+        secretName: "pc-job-env",
+      }),
     });
 
     expect(deleteJob).toHaveBeenCalledWith(
