@@ -7240,7 +7240,12 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     } catch (error) {
       this.#closeFinished = true;
       this.#queue.close();
-      try { await this.#retireControllerForRecovery(fallbackDeadline); }
+      try {
+        await this.#retireControllerForRecovery(
+          fallbackDeadline,
+          this.#releaseEpisode ? "keep_task" : "detach",
+        );
+      }
       catch (retirementError) {
         this.#diagnostic(`controller retirement after failed close is unconfirmed: ${String(retirementError)}`);
       }
@@ -7308,12 +7313,45 @@ class DurablePrpCodexTransport implements CodexAppServerTransport {
     );
     if (this.#releaseEpisode && !claimedAdoptedRelease) {
       this.#quietReleasedRunner();
+      const checkpoint = this.#controlPlaneCheckpoint;
+      this.#controlPlaneCheckpoint = null;
+      if (!checkpoint) {
+        await this.#retireControllerForRecovery(closeDeadline, "keep_task");
+        throw new Error("native_runner_released_cleanup_unavailable");
+      }
+      let checkpointFailed = false;
+      let retirementFailed = false;
+      let closeError: unknown;
       try {
-        if (!this.#controlPlaneCheckpoint) throw new Error("native_runner_released_cleanup_unavailable");
-        await this.#controlPlaneCheckpoint("unsettled");
-      } finally {
-        await this.#retireControllerForRecovery(closeDeadline);
-        this.#controlPlaneCheckpoint = null;
+        await checkpoint("unsettled");
+      } catch (error) {
+        checkpointFailed = true;
+        closeError = error;
+      }
+      try {
+        await this.#retireControllerForRecovery(closeDeadline, "keep_task");
+      } catch (error) {
+        retirementFailed = true;
+        closeError ??= error;
+      }
+      if (closeError !== undefined) {
+        this.#pendingCloseCheckpointRetry = {
+          checkpoint: async () => {
+            if (retirementFailed) {
+              await this.#retireControllerForRecovery(
+                Date.now() + this.#effectiveCloseGraceMs(),
+                "keep_task",
+              );
+              retirementFailed = false;
+            }
+            if (checkpointFailed) {
+              await checkpoint("unsettled");
+              checkpointFailed = false;
+            }
+          },
+          finish: async () => {},
+        };
+        throw closeError;
       }
       return;
     }
