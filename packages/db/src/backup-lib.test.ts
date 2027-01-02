@@ -760,3 +760,223 @@ describe("runDatabaseBackup (local PostgreSQL)", () => {
     },
   );
 });
+
+describe("runDatabaseBackup abort handling", () => {
+  it("rejects with the abort reason before connecting when handed an already-aborted signal", async () => {
+    const backupDir = createTempDir("paperclip-db-backup-preaborted-");
+    const reason = new Error("CANCELLED_BEFORE_START");
+
+    await expect(
+      runDatabaseBackup({
+        connectionString: "postgres://unused:unused@127.0.0.1:1/unused",
+        backupDir,
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        signal: AbortSignal.abort(reason),
+      }),
+    ).rejects.toBe(reason);
+
+    expect(fs.readdirSync(backupDir)).toEqual([]);
+  });
+});
+
+describe("runDatabaseBackup with a signal", () => {
+  async function skipWithoutEmbeddedPostgres(skip: (note?: string) => void): Promise<void> {
+    const support = await getEmbeddedPostgresTestSupport();
+    if (!support.supported) skip(support.reason ?? "Embedded PostgreSQL is not supported");
+  }
+
+  async function seedTable(connectionString: string, table: string, rows: number): Promise<void> {
+    const sql = postgres(connectionString, { max: 1, onnotice: () => {} });
+    try {
+      await sql.unsafe(`
+        CREATE TABLE "public"."${table}" ("id" serial PRIMARY KEY, "payload" text NOT NULL);
+      `);
+      await sql.unsafe(`
+        INSERT INTO "public"."${table}" ("payload")
+        SELECT repeat('x', 512) FROM generate_series(1, ${rows});
+      `);
+    } finally {
+      await sql.end();
+    }
+  }
+
+  /**
+   * Installs a pg_dump stand-in that never writes output. It records its PID in
+   * `started` and writes `terminated` when it receives SIGTERM.
+   */
+  function useStallingPgDump(): { startedFile: string; terminatedFile: string } {
+    const dir = createTempDir("paperclip-fake-pgdump-");
+    const bin = path.join(dir, "pg_dump");
+    const startedFile = path.join(dir, "started");
+    const terminatedFile = path.join(dir, "terminated");
+    fs.writeFileSync(
+      bin,
+      [
+        "#!/bin/sh",
+        `trap 'echo terminated > "${terminatedFile}"; kill $sleeper 2>/dev/null; exit 143' TERM`,
+        "sleep 120 &",
+        "sleeper=$!",
+        `echo $$ > "${startedFile}"`,
+        "wait $sleeper",
+        "",
+      ].join("\n"),
+    );
+    fs.chmodSync(bin, 0o755);
+
+    const previousPgDump = process.env.PAPERCLIP_PG_DUMP_PATH;
+    process.env.PAPERCLIP_PG_DUMP_PATH = bin;
+    cleanups.push(() => {
+      if (previousPgDump === undefined) {
+        delete process.env.PAPERCLIP_PG_DUMP_PATH;
+      } else {
+        process.env.PAPERCLIP_PG_DUMP_PATH = previousPgDump;
+      }
+    });
+    return { startedFile, terminatedFile };
+  }
+
+  async function waitForFile(file: string, timeoutMs: number): Promise<boolean> {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      if (fs.existsSync(file)) return true;
+      await new Promise((resolveWait) => setTimeout(resolveWait, 25));
+    }
+    return fs.existsSync(file);
+  }
+
+  it(
+    "still completes normally when the signal is never aborted",
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-backup-signal-ok-");
+      await seedTable(connectionString, "signal_ok", 10);
+
+      const controller = new AbortController();
+      const result = await runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        signal: controller.signal,
+      });
+
+      expect(fs.existsSync(result.backupFile)).toBe(true);
+      expect(gunzipSync(fs.readFileSync(result.backupFile)).toString("utf8")).toContain("signal_ok");
+      expect(fs.readdirSync(backupDir).filter((f) => f.endsWith(".sql"))).toEqual([]);
+    },
+    30_000,
+  );
+
+  it(
+    "rejects the javascript engine when the signal aborts after the backup starts",
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-backup-abort-js-");
+      await seedTable(connectionString, "abort_js", 500);
+
+      const controller = new AbortController();
+      const pending = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "javascript",
+        signal: controller.signal,
+      });
+      queueMicrotask(() => controller.abort());
+
+      await expect(pending).rejects.toThrow();
+      expect(fs.readdirSync(backupDir).filter((f) => f.endsWith(".sql"))).toEqual([]);
+      expect(fs.readdirSync(backupDir).filter((f) => f.endsWith(".sql.gz"))).toEqual([]);
+    },
+    30_000,
+  );
+
+  it(
+    "does not fall back to the javascript engine when pg_dump is aborted in auto mode",
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-backup-abort-auto-");
+      await seedTable(connectionString, "abort_auto", 500);
+      const { startedFile } = useStallingPgDump();
+
+      const reason = new Error("CANCELLED_BY_TEST");
+      const controller = new AbortController();
+      const pending = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "auto",
+        signal: controller.signal,
+      });
+      expect(await waitForFile(startedFile, 10_000)).toBe(true);
+      controller.abort(reason);
+
+      await expect(pending).rejects.toBe(reason);
+      expect(fs.readdirSync(backupDir).filter((f) => f.endsWith(".sql.gz"))).toEqual([]);
+    },
+    40_000,
+  );
+
+  it(
+    "terminates the pg_dump child when the signal aborts mid-dump",
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-backup-abort-kill-");
+      const { startedFile, terminatedFile } = useStallingPgDump();
+
+      const reason = new Error("CANCELLED_BY_TEST");
+      const controller = new AbortController();
+      const pending = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "pg_dump",
+        signal: controller.signal,
+      });
+      expect(await waitForFile(startedFile, 10_000)).toBe(true);
+      const pid = Number(fs.readFileSync(startedFile, "utf8").trim());
+      controller.abort(reason);
+
+      await expect(pending).rejects.toBe(reason);
+      expect(await waitForFile(terminatedFile, 10_000)).toBe(true);
+      await expect.poll(() => {
+        try {
+          process.kill(pid, 0);
+          return true;
+        } catch {
+          return false;
+        }
+      }, { timeout: 10_000 }).toBe(false);
+    },
+    40_000,
+  );
+
+  it(
+    "does not spawn pg_dump when the signal aborts before the dump starts",
+    async ({ skip }) => {
+      await skipWithoutEmbeddedPostgres(skip);
+      const connectionString = await createTempDatabase();
+      const backupDir = createTempDir("paperclip-db-backup-abort-prespawn-");
+      const { startedFile } = useStallingPgDump();
+
+      const reason = new Error("CANCELLED_BY_TEST");
+      const controller = new AbortController();
+      const pending = runDatabaseBackup({
+        connectionString,
+        backupDir,
+        retention: { dailyDays: 1, weeklyWeeks: 1, monthlyMonths: 1 },
+        backupEngine: "pg_dump",
+        signal: controller.signal,
+      });
+      queueMicrotask(() => controller.abort(reason));
+
+      await expect(pending).rejects.toBe(reason);
+      expect(await waitForFile(startedFile, 1_000)).toBe(false);
+    },
+    30_000,
+  );
+});

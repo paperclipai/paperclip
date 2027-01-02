@@ -30,6 +30,7 @@ export type RunDatabaseBackupOptions = {
   excludeTables?: string[];
   nullifyColumns?: Record<string, string[]>;
   backupEngine?: "auto" | "pg_dump" | "javascript";
+  signal?: AbortSignal;
   /** Optional durability gate. A rejected archive must not prune history. */
   verifyBeforePrune?: (backupFile: string) => Promise<void>;
 };
@@ -329,7 +330,9 @@ async function runPgDumpBackup(opts: {
   connectionString: string;
   backupFile: string;
   connectTimeout: number;
+  signal?: AbortSignal;
 }): Promise<void> {
+  opts.signal?.throwIfAborted();
   const pgDumpBin = process.env.PAPERCLIP_PG_DUMP_PATH || "pg_dump";
   const child = spawn(
     pgDumpBin,
@@ -354,10 +357,23 @@ async function runPgDumpBackup(opts: {
     throw new Error("pg_dump did not expose stdout");
   }
 
-  await Promise.all([
-    pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile)),
-    waitForChildExit(child, pgDumpBin),
-  ]);
+  const killChild = () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+    }
+  };
+  opts.signal?.addEventListener("abort", killChild, { once: true });
+
+  try {
+    await Promise.all([
+      pipeline(child.stdout, createGzip(), createWriteStream(opts.backupFile), {
+        signal: opts.signal,
+      }),
+      waitForChildExit(child, pgDumpBin),
+    ]);
+  } finally {
+    opts.signal?.removeEventListener("abort", killChild);
+  }
 }
 
 async function restoreWithPsql(opts: RunDatabaseRestoreOptions, connectTimeout: number): Promise<void> {
@@ -533,6 +549,7 @@ export function createBufferedTextFileWriter(filePath: string, maxBufferedBytes 
 }
 
 export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise<RunDatabaseBackupResult> {
+  opts.signal?.throwIfAborted();
   const filenamePrefix = opts.filenamePrefix ?? "paperclip";
   const retention = opts.retention;
   const connectTimeout = Math.max(1, Math.trunc(opts.connectTimeoutSeconds ?? 5));
@@ -566,12 +583,14 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
           connectionString: opts.connectionString,
           backupFile,
           connectTimeout,
+          signal: opts.signal,
         });
         dumped = true;
       } catch (error) {
         if (existsSync(backupFile)) {
           try { unlinkSync(backupFile); } catch { /* ignore */ }
         }
+        opts.signal?.throwIfAborted();
         if (backupEngine === "pg_dump") {
           throw error;
         }
@@ -1071,7 +1090,7 @@ export async function runDatabaseBackup(opts: RunDatabaseBackupOptions): Promise
     // Compress the SQL file with gzip
     const sqlReadStream = createReadStream(sqlFile);
     const gzWriteStream = createWriteStream(backupFile);
-    await pipeline(sqlReadStream, createGzip(), gzWriteStream);
+    await pipeline(sqlReadStream, createGzip(), gzWriteStream, { signal: opts.signal });
     unlinkSync(sqlFile);
 
     const sizeBytes = statSync(backupFile).size;
