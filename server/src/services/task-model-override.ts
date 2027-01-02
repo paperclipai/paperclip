@@ -137,7 +137,7 @@ function plainEnvBindings(config: Record<string, unknown>): Record<string, unkno
     else if (binding && typeof binding === "object" && "type" in binding
       && (binding as { type?: unknown }).type === "plain"
       && typeof (binding as { value?: unknown }).value === "string") {
-      plain[key] = (binding as { value: string }).value;
+      plain[key] = (binding as unknown as { value: string }).value;
     }
   }
   return plain;
