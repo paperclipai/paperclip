@@ -177,7 +177,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
       const [connection] = await (isDatabaseTransaction(queryDb)
         ? readConnection()
         : retryIdempotentDatabaseOperation(readConnection));
-      if (!connection || connection.company.status === "archived" || connection.membershipRole === "viewer") throw invalidGrant();
+      if (!connection || connection.company.status === "archived" || connection.company.status === "deleting" || connection.membershipRole === "viewer") throw invalidGrant();
       const provider = connection.bindingProvider;
       if (provider !== null && !externalBotEnabledIn(runnerSettings ?? await settings.getExperimentalReadOnly(queryDb), provider)) throw invalidGrant();
       if (!agentId) {
@@ -205,7 +205,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     const access = await boardAuthService(queryDb).resolveBoardAccess(grant.userId);
     const membership = access.memberships.find((m) => m.companyId === grant.companyId && m.status === "active");
     const [company] = await queryDb.select({ status: companies.status }).from(companies).where(eq(companies.id, grant.companyId));
-    if (!access.user || !membership || !company || company.status === "archived") throw invalidGrant();
+    if (!access.user || !membership || !company || company.status === "archived" || company.status === "deleting") throw invalidGrant();
     if (museAgentConnection) {
       if (grant.purpose !== "agent" || !grant.scopes.includes("paperclip:agent")) throw invalidGrant();
       if (membership.membershipRole === "viewer" || !grant.agentId) throw invalidGrant();
@@ -330,7 +330,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     return { requiresSignIn: !access?.user, companies: available.flatMap((company) => {
       if (requestedCompanyId && company.id !== requestedCompanyId) return [];
       const membership = access?.memberships.find((m) => m.companyId === company.id);
-      return membership?.status === "active" && company.status !== "archived"
+      return membership?.status === "active" && company.status !== "archived" && company.status !== "deleting"
         ? [{ id: company.id, name: company.name, logoUrl: company.logoAssetId ? `/api/assets/${company.logoAssetId}/content` : null, canWrite: membership.membershipRole !== "viewer" }] : [];
     }) };
   }
@@ -342,7 +342,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
     const membership = access.memberships.find(m => m.companyId === input.companyId && m.status === "active");
     if (!access.user || !membership || (request.requestedCompanyId && request.requestedCompanyId !== input.companyId)) throw new McpOAuthError("access_denied", "Choose an available organization for this request.", 403);
     const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, input.companyId!));
-    if (!company || company.status === "archived") throw new McpOAuthError("access_denied", "This organization is no longer available.", 403);
+    if (!company || company.status === "archived" || company.status === "deleting") throw new McpOAuthError("access_denied", "This organization is no longer available.", 403);
     if (request.resource !== config.resource) throw invalidGrant();
     if (agentConnection && membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Dot agent connections require an operator role.", 403);
     if ((input.allowWrites || input.allowConfiguration) && membership.membershipRole === "viewer") throw new McpOAuthError("access_denied", "Viewer access is read-only.", 403);
@@ -755,7 +755,7 @@ export function createPublicMcpOAuth(db: Db, config: PublicMcpConfig, options: {
         const access = await boardAuthService(tx as unknown as Db).resolveBoardAccess(binding.operatorId);
         const membership = access.memberships.find(m => m.companyId === binding.companyId && m.status === "active");
         const [company] = await tx.select().from(companies).where(eq(companies.id, binding.companyId));
-        if (!access.user || !membership || membership.membershipRole === "viewer" || !company || company.status === "archived") throw invalidGrant();
+        if (!access.user || !membership || membership.membershipRole === "viewer" || !company || company.status === "archived" || company.status === "deleting") throw invalidGrant();
         return { providerKind: binding.providerKind, authorizingPerson: access.user.name,
           company: { id: company.id, name: company.name }, agent: { id: agent.id, name: agent.name },
           permissions: binding.providerKind === "claude_duet" ? duetPermissions

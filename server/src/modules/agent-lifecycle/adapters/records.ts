@@ -35,7 +35,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const status = options?.setupOnly ? "paused" : data.status;
         const pauseReason = options?.setupOnly ? "setup" : data.pauseReason;
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, companyId));
-        const companyHolds = company?.status === "paused" ? ["company_paused"] : company?.status === "archived" ? ["company_archived"] : [];
+        const companyHolds = company?.status === "paused" ? ["company_paused"] : (company?.status === "archived" || company?.status === "deleting") ? ["company_archived"] : [];
         const holds = [...(status === "paused" ? [pauseReason ?? "manual"] : []), ...companyHolds];
         const prepareSetup = options?.setupOnly && !companyHolds.length && await effects.setupRequiresPreparation(txDb, companyId, prepared.defaultEnvironmentId, prepared);
         const keepsPreparation = setup !== undefined && status !== "pending_approval" && status !== "terminated" && !holds.length
@@ -149,7 +149,7 @@ export function agentRecords(db: Db, effects: LifecycleEffects) {
         const [company] = await tx.select({ status: companies.status }).from(companies).where(eq(companies.id, existing.companyId));
         const holds = existing.lifecycleHolds.filter(hold => hold !== "company_paused" && hold !== "company_archived");
         if (company?.status === "paused") holds.push("company_paused");
-        if (company?.status === "archived") holds.push("company_archived");
+        if (company?.status === "archived" || company?.status === "deleting") holds.push("company_archived");
         if(!holds.length)await effects.beforeConnectionEligibilityRestore?.(txDb,existing.companyId,existing.id);
         await effects.notifyWork(txDb);
         const updated = await tx
