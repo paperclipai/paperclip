@@ -18,6 +18,7 @@ import { grokRoutineFixture } from "./helpers/grok-routine-fixture.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { dotRunnerBroker } from "../services/dot-runner-broker.js";
 import { createGrokRoutineDispatcher } from "../services/grok-bot/dispatcher.js";
+import { startEarlyGrokChatWake } from "../services/grok-bot/early-wake.js";
 import { grokRoutineService } from "../services/grok-bot/routine.js";
 import { grokWorkspaceRecoveryPending } from "../services/grok-bot/eligibility.js";
 import * as secretModule from "../services/secrets.js";
@@ -134,6 +135,53 @@ describe("early Grok chat wake", () => {
     await uncertain.send();
     expect(await uncertain.service.recoveryNeeded(uncertain.company.id, uncertain.agent.id)).toBe(false);
     expect((await uncertain.offer()).id).not.toBe(uncertain.early.id);
+  });
+
+  it("allows new routine credentials once an empty wake's run has ended", async () => {
+    const f = await started();
+    await f.send();
+    const replace = () => f.service.configure({ ...f.config, expectedRevision: 1, webhookKey: "replacement-sender-key" });
+    await expect(replace()).rejects.toThrow("before replacing routine credentials");
+    await db.update(heartbeatRuns).set({ status: "failed" }).where(eq(heartbeatRuns.id, f.run.id));
+    expect(await replace()).toMatchObject({ verified: false });
+    await expect(f.service.acknowledge(f.principal, f.ack)).rejects.toThrow("authority changed");
+  });
+
+  it("starts early only for a new direct chat that Grok will answer", async () => {
+    const f = await started();
+    await db.delete(grokBotDispatches).where(eq(grokBotDispatches.id, f.early.id));
+    const chat = { ...f.run, contextSnapshot: { source: "issue.comment", conversationMode: true } };
+    const agent = { ...f.agent, adapterConfig: { provider: "grok_bot", externalBindingId: f.pairing.bindingId } };
+    const early = () => db.select().from(grokBotDispatches).where(and(eq(grokBotDispatches.bindingId, f.pairing.bindingId),
+      eq(grokBotDispatches.kind, "mailbox_updated")));
+    await startEarlyGrokChatWake(db, chat, { ...agent, runtimeConfig: { aiConnection: { mode: "router", connectionId: randomUUID() } } });
+    await startEarlyGrokChatWake(db, { ...chat, retryOfRunId: randomUUID() }, agent);
+    await startEarlyGrokChatWake(db, { ...chat, contextSnapshot: { source: "issue.update" } }, agent);
+    await startEarlyGrokChatWake(db, { ...chat, contextSnapshot: { ...chat.contextSnapshot, conversationMode: false } }, agent);
+    await startEarlyGrokChatWake(db, { ...chat, contextSnapshot: { ...chat.contextSnapshot, grokProactiveRequest: { bindingId: f.pairing.bindingId } } }, agent);
+    await startEarlyGrokChatWake(db, chat, { ...agent, adapterConfig: { provider: "grok_bot" } });
+    expect(await early()).toEqual([]);
+    await startEarlyGrokChatWake(db, chat, agent);
+    expect(await early()).toMatchObject([{ status: "prepared", assignmentId: null }]);
+  });
+
+  it("stops waiting for a slow offer, which then gets its own wake", async () => {
+    const f = await started();
+    await f.send();
+    const service = grokRoutineService(db, f.delivery, { earlyOfferWaitMs: 300 });
+    expect(await service.acknowledge(f.principal, f.ack)).toMatchObject({ offerAvailable: false });
+    const normal = await f.offer();
+    expect(normal.id).not.toBe(f.early.id);
+    await f.service.send(f.company.id, f.agent.id, normal.id);
+    expect(await service.acknowledge(f.principal, { ...f.ack, correlationId: normal.id })).toMatchObject({ offerAvailable: true, assignmentId: f.work.id });
+  });
+
+  it("explains that a rejected early wake needs no retry", async () => {
+    const f = await started();
+    f.delivery.mockResolvedValueOnce({ delivery: "rejected", httpStatus: 429 });
+    await f.send();
+    await expect(f.service.retryRejected(f.company.id, f.agent.id, f.config.operatorId, f.early.id)).rejects.toThrow("needs no retry");
+    expect((await f.offer()).id).not.toBe(f.early.id);
   });
 
   it("keeps the recovery hold when a wake that carries work has an uncertain delivery", async () => {

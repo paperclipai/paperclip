@@ -23,7 +23,7 @@ import {
   type Db,
 } from "@paperclipai/db";
 import type { PaperclipPluginManifestV1 } from "@paperclipai/shared";
-import { checkGrokHistoryBudget, grokSleepAssertions, seedGrokSleepBinding } from "../__tests__/helpers/settled-grok-chat.js";
+import { checkEarlyWakeSleep, checkGrokHistoryBudget, grokSleepAssertions, seedGrokSleepBinding } from "../__tests__/helpers/settled-grok-chat.js";
 import { meterDatabaseStatements } from "../__tests__/helpers/database-statement-meter.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -692,7 +692,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
 
   it("holds Grok sleep during uncertain delivery, missing receipts and pending accounting", async () => {
     const { dt, held, quiet, chat } = await grokSleepFixture();
-    const { operations, mailbox } = await chat();
+    const { runId, operations, mailbox } = await chat();
     await quiet();
     for (const status of ["prepared", "sending", "accepted", "unknown"] as const) {
       await db.update(grokBotDispatches).set({ status, acknowledgedAt: null }).where(mailbox);
@@ -717,26 +717,7 @@ describeDb("MCP broker O(1) query budget and held-worker idle sleep proof (Postg
     await db.update(heartbeatRuns).set({ costAccountingPending: true });
     await held("dot_runner_assignments");
     await db.update(heartbeatRuns).set({ costAccountingPending: false });
-    await quiet();
-  });
-
-  it("lets Grok sleep after an early wake ends without work, and holds it until then", async () => {
-    const { dt, held, quiet, chat } = await grokSleepFixture();
-    const { runId, mailbox } = await chat();
-    const early = eq(grokBotDispatches.sourceEventId, `early-chat-run:${runId}`);
-    await db.update(grokBotDispatches).set({ sourceEventId: `early-chat-run:${runId}`, assignmentId: null }).where(mailbox);
-    await quiet();
-    await db.update(heartbeatRuns).set({ status: "running", finishedAt: null }).where(eq(heartbeatRuns.id, runId));
-    await held("grok_bot_dispatches");
-    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: dt }).where(eq(heartbeatRuns.id, runId));
-    for (const status of ["sending", "accepted", "unknown"] as const) {
-      await db.update(grokBotDispatches).set({ status, acknowledgedAt: null, expiresAt: new Date("2099-01-01") }).where(early);
-      await held("grok_bot_dispatches");
-      await db.update(grokBotDispatches).set({ expiresAt: new Date(0) }).where(early);
-      await quiet();
-    }
-    await db.update(grokBotDispatches).set({ status: "prepared" }).where(early);
-    await held("grok_bot_dispatches");
+    await checkEarlyWakeSleep(db, runId, dt, { held, quiet });
   });
 
   it("holds Grok sleep for workspace recovery and retired routines", async () => {

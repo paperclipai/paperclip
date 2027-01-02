@@ -1,4 +1,4 @@
-import { GROK_EARLY_WAKE_PREFIX } from "../../services/grok-bot/early-wake-source.js";
+import { unfilledEarlyWakeSql } from "../../services/grok-bot/early-wake-source.js";
 import { finishedIdleRun } from "../../services/idle-work-proof.js";
 
 function grokCompletionReceipts(alias: string) {
@@ -72,7 +72,7 @@ function mailboxCheck(provider: "dot" | "muse") {
 
 // A wake that started the Bot before its run offered work. Without an assignment
 // it gave the Bot nothing to do, so it leaves nothing to wait for once its run ends.
-const emptyEarlyWake = `(d.kind = 'mailbox_updated' AND d.assignment_id IS NULL AND d.source_event_id LIKE '${GROK_EARLY_WAKE_PREFIX}%')`;
+const emptyEarlyWake = unfilledEarlyWakeSql("d");
 
 export const idleExternalAgentHistoryChecks = [
   { reason: "dot_agent_bindings", query: `SELECT 1 FROM dot_agent_bindings b WHERE (
@@ -89,10 +89,10 @@ export const idleExternalAgentHistoryChecks = [
         AND d.routine_revision > 0 AND d.routine_revision <= r.revision)
     AND (((d.status = 'acknowledged' AND d.sent_at IS NOT NULL AND d.acknowledged_at IS NOT NULL)
       OR (d.status IN ('rejected', 'cancelled') AND d.acknowledged_at IS NULL)
-      OR (${emptyEarlyWake} AND d.status IN ('sending', 'accepted', 'unknown') AND d.expires_at <= now()))
-    AND ((d.kind = 'verify' AND d.assignment_id IS NULL) OR (${emptyEarlyWake} AND NOT EXISTS (
+      OR (${emptyEarlyWake.matches} AND d.status IN ('sending', 'accepted', 'unknown') AND d.expires_at <= now()))
+    AND ((d.kind = 'verify' AND d.assignment_id IS NULL) OR (${emptyEarlyWake.matches} AND NOT EXISTS (
       SELECT 1 FROM heartbeat_runs run WHERE run.company_id = d.company_id AND run.status IN ('queued', 'running')
-        AND run.id = CASE WHEN ${emptyEarlyWake} THEN substr(d.source_event_id, ${GROK_EARLY_WAKE_PREFIX.length + 1})::uuid END))
+        AND run.id = ${emptyEarlyWake.runId}))
       OR (d.kind = 'mailbox_updated' AND EXISTS (
       SELECT 1 FROM dot_runner_assignments a WHERE a.id = d.assignment_id AND a.company_id = d.company_id
         AND a.binding_id = d.binding_id AND a.binding_generation = d.binding_generation
