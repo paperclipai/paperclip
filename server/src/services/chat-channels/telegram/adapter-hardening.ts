@@ -1,4 +1,5 @@
 import type { TelegramAdapter } from "@chat-adapter/telegram";
+import { formatTelegramRichMessage } from "./rich-markdown.js";
 
 export function stripUnpairedSurrogates(value: string): string {
   let result = "";
@@ -113,7 +114,7 @@ function normalizeTelegramFetchPayload(payload: unknown): unknown {
       : undefined;
   const cleanedRichMessage =
     record.rich_message !== undefined
-      ? sanitizeSurrogatesDeep(record.rich_message)
+      ? formatTelegramRichMessage(sanitizeSurrogatesDeep(record.rich_message))
       : undefined;
   const textChanged = cleanedText !== undefined && cleanedText !== record.text;
   const captionChanged =
