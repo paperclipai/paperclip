@@ -23,6 +23,12 @@ The alpha surface includes:
 - wiki page writes with plugin path validation, atomic local-folder writes, metadata/revision rows, backlink extraction, and optional stale-hash protection
 - wiki tools for search/read/write/propose patch/source/log/index/backlinks workflows
 
+## Page discovery
+
+`wiki_list_pages` and `wiki_search` show a page status such as `[superseded]` in the text and return `status` in the page data. The plugin indexes the top-level `status` field in the leading frontmatter when it writes a page. Use a short token such as `draft` or `in_review`. Existing pages pick up the status on their next write.
+
+`wiki_search` first looks for the full query in paths, titles and source URLs. If there are no results, it tries up to eight distinct words and ranks results by the number of matching words. The first line lists the search words when this fallback finds results.
+
 ## Phase 5 Security Gate
 
 Paperclip-derived text ingestion stays limited to issue titles/descriptions, issue comments, and issue documents.
