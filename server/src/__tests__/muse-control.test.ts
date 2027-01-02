@@ -4879,7 +4879,7 @@ describe("personal Muse control plane",()=>{
     } finally { unsubscribe(); await f.detach(); }
   });
 
-  it("keeps the board on the unaccepted v10 offer after a lost pickup response", async () => {
+  it.each(["10", "11"] as const)("keeps the board on the unaccepted v%s offer after a lost pickup response", async version => {
     const f = await active(await oauthFixture(true));
     const offer = offerControls(f);
     const updates: unknown[] = [];
@@ -4889,11 +4889,14 @@ describe("personal Muse control plane",()=>{
     const project = () => executionProjectionForRun(db, f.company.id, f.runId);
     try {
       await db.update(nativeRunFinalizations).set({ phase: "observed" }).where(eq(nativeRunFinalizations.runId, f.runId));
-      await offer.identify("10");
+      await offer.identify(version);
       expect(await project()).toMatchObject({ label: "Waiting for Muse", canStop: true });
       await offer.pickup();
       expect(await offer.pickup()).toMatchObject({ status: "already_presented", revision: f.assignment.revision });
-      const waiting = { phase: "waiting_for_provider", cause: "muse_offer_presented", label: "Awaiting Muse acceptance", canStop: true };
+      const waiting = {
+        phase: "waiting_for_provider", cause: "muse_offer_presented", label: "Awaiting Muse acceptance", canStop: true,
+        nextAction: expect.stringMatching(/Don’t repeat pickup.*inspect the original offer without accepting it.*saved offer is missing.*use Stop/),
+      };
       expect(await project()).toMatchObject(waiting);
       await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 341_000) }).where(eq(bindings.id, f.binding.id));
       expect(await offer.recover()).toHaveProperty("original");

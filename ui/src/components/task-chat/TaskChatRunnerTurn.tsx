@@ -3,6 +3,7 @@ import { motionTokenMs } from "./motion-tokens";
 import { AgentQueueWait } from "@/components/AgentQueueWait";
 import { providerStopCause } from "@/components/ProviderStopGuidance";
 import { agentQueueWaitOf } from "@/lib/agent-queue-wait";
+import { musePickupPauseReason } from "@/lib/muse-offer";
 import { WAITING_TO_START_LABEL, useWaitingToStart } from "./useWaitingToStart";
 import { McpAppTurnViews, mcpAppRunRefreshKey } from "@/components/mcp-app/McpAppTurnViews";
 import { ToolCallProgressRunProvider } from "./tool-call-progress";
@@ -227,8 +228,7 @@ export function TaskChatRunnerHeader({
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
   const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
-  const musePickupPaused = waitingForProvider
-    && (props.execution?.cause === "muse_offer_held" || props.execution?.cause === "muse_offer_presented");
+  const musePickupPaused = waitingForProvider && musePickupPauseReason(props.execution?.cause) !== null;
   const providerPickupWait = waitingForProvider && Boolean(waitAction);
   const offeredAtMs = providerPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
   const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
