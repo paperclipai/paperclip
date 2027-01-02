@@ -42,7 +42,7 @@ import express from "express";
 import request from "supertest";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
 import { assets, authUsers, budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, companies, companyMemberships, principalPermissionGrants, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations, heartbeatRuns, mcpOauthGrants, mcpOauthTokens, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issueTreeHolds, issues, nativeRunResults, nativeRunFinalizations, mcpEventDeliveries, mcpEventSubscriptions, issueThreadInteractions } from "@paperclipai/db";
-import { ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
+import { DOT_EVENT_INBOX_GUIDANCE, ISSUE_REFERENCE_IDENTIFIER_RE } from "@paperclipai/shared";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpEvents } from "../services/public-mcp/events.js";
 import { idleMcpHistoryChecks } from "../services/public-mcp/idle-history-proof.js";
@@ -1337,8 +1337,7 @@ describe("durable Dot Runner integration", () => {
         resource: f.oauth.config.resource, code: new URL(freshConsent.redirectUrl).searchParams.get("code"), code_verifier: freshVerifier });
       const paired = await f.broker.pair(await f.oauth.authenticate(freshTokens.access_token), pairing.pairingCode);
       expect(paired.eventInstructions).toContain("refreshBefore");
-      expect(paired.eventInstructions).toContain("after set to the event's mailboxItemId minus 1");
-      expect(paired.eventInstructions).toContain("While accepted work is open, save its cursor");
+      expect(paired.eventInstructions).toContain(DOT_EVENT_INBOX_GUIDANCE);
 
       await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(mcpEventSubscriptions.bindingId, f.snapshot.bindingId));
       await expect(f.broker.snapshot(f.company.id, f.agent.id, f.snapshot.bindingId)).rejects.toThrow("event subscription expired");

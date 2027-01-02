@@ -221,8 +221,8 @@ If an acceptance is pending or its outcome is unknown, Paperclip waits and
 checks again every ten seconds until the offer or subscription expires.
 It also checks before sending or retrying a queued reminder. If Runner
 rejects the acceptance, a current offer can still receive its reminder.
-On each event, Dot first calls `paperclip_dot_inbox` with `after` set to the
-event's `mailboxItemId` minus 1. It does not need a saved cursor for a new offer,
+On each event for a new offer, Dot first calls `paperclip_dot_inbox` with `after`
+set to the event's `mailboxItemId` minus 1. It does not need a saved cursor for a new offer,
 because the inbox always returns the current offer. While accepted work is open,
 Dot saves its cursor and drains from it instead. A later event can then recover
 a correction whose own callback failed. Setup gives these steps to
