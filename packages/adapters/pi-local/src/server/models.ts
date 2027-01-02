@@ -13,9 +13,13 @@ function firstNonEmptyLine(text: string): string {
   );
 }
 
-function parseModelsOutput(stdout: string): AdapterModel[] {
+function isWarningLine(line: string): boolean {
+  return line.trim().startsWith("Warning:");
+}
+
+function parseModelsOutput(stream: string): AdapterModel[] {
   const parsed: AdapterModel[] = [];
-  const lines = stdout.split(/\r?\n/);
+  const lines = stream.split(/\r?\n/).filter((line) => !isWarningLine(line));
   
   // Skip header line if present
   let startIndex = 0;
@@ -133,9 +137,9 @@ export async function discoverPiModels(input: {
     throw new Error(detail ? `\`pi --list-models\` failed: ${detail}` : "`pi --list-models` failed.");
   }
 
-  // Pi outputs model list to stderr, but fall back to stdout for older versions
-  const output = result.stderr || result.stdout;
-  return sortModels(dedupeModels(parseModelsOutput(output)));
+  const stdoutModels = parseModelsOutput(result.stdout);
+  const models = stdoutModels.length > 0 ? stdoutModels : parseModelsOutput(result.stderr);
+  return sortModels(dedupeModels(models));
 }
 
 function normalizeEnv(input: unknown): Record<string, string> {
