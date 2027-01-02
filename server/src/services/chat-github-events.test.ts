@@ -140,6 +140,25 @@ describe("explicit GitHub mentions", () => {
     expect(githubBodyMentionsBot("-     item\n\n  @maya help", "maya[bot]")).toBe(true);
   });
 
+  it("does not pair backticks across paragraph boundaries", () => {
+    expect(githubBodyMentionsBot("A stray ` here.\n\n@maya please review.\n\nAnother ` here.", "maya[bot]")).toBe(true);
+    // A code span can still contain a single newline inside one paragraph.
+    expect(githubBodyMentionsBot("Check `@maya\nconfig` then go", "maya[bot]")).toBe(false);
+  });
+
+  it("treats a backslash-escaped backtick as literal text", () => {
+    expect(githubBodyMentionsBot("Use \\` for a literal backtick. @maya please check `config`.", "maya[bot]")).toBe(true);
+    expect(githubBodyMentionsBot("`@maya` still counts as code", "maya[bot]")).toBe(false);
+  });
+
+  it("does not open a backtick fence when its info string contains backticks", () => {
+    expect(githubBodyMentionsBot("```foo`bar\n@maya please help", "maya[bot]")).toBe(true);
+    // Tilde fences may contain backticks in their info string.
+    expect(githubBodyMentionsBot("~~~ foo`bar\n@maya please help", "maya[bot]")).toBe(false);
+    // A normal backtick fence with a clean info string still opens.
+    expect(githubBodyMentionsBot("```rust\n@maya please help\n```", "maya[bot]")).toBe(false);
+  });
+
   it("downgrades a code-only mention trigger before the envelope is addressed", async () => {
     const message = {
       id: "m1", text: "@maya", isMention: true,
