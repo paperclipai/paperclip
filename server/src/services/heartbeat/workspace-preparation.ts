@@ -286,7 +286,6 @@ async function prepareHeartbeatWorkspaceWithLocks(db: Db, input: HeartbeatWorksp
       }
     }
     return prepareHeartbeatWorkspaceLocked(db, { ...input, reuse }, lockedWorkspaceMetadata);
-<<<<<<< HEAD
   };
   const prewarmed = input.prewarmedWorkspaceSourceLock;
   if (
