@@ -48,7 +48,7 @@ import { useMobileVisualViewport } from "../hooks/useMobileVisualViewport";
 import { useMobileDrawerFocusAndEscape } from "../hooks/useMobileDrawerFocusAndEscape";
 import { healthApi } from "../api/health";
 import { healthQueryRefetchInterval, healthQueryStaleTime } from "../lib/root-shell-query-defaults";
-import { resolveArchivedCompanyBounce, shouldSyncCompanySelectionFromRoute } from "../lib/company-selection";
+import { isManualCompanySwitchSettled, resolveArchivedCompanyBounce, shouldSyncCompanySelectionFromRoute } from "../lib/company-selection";
 import { useOptionalToastActions } from "../context/ToastContext";
 import {
   applyMainContentScrollTop,
@@ -498,6 +498,11 @@ export function Layout({ sidebarSections }: { sidebarSections?: ReactNode }) {
 
     if (
       shouldSyncCompanySelectionFromRoute({
+        selectionSource,
+        selectedCompanyId,
+        routeCompanyId: matchedCompany.id,
+      })
+      || isManualCompanySwitchSettled({
         selectionSource,
         selectedCompanyId,
         routeCompanyId: matchedCompany.id,

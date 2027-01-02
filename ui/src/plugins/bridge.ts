@@ -39,6 +39,7 @@ import { isTransientError } from "@/api/errors";
 import { retryDelayFor, shouldRetryRequest } from "@/lib/query-client";
 import { useToastActions, type ToastInput } from "@/context/ToastContext";
 import { useSidebar } from "@/context/SidebarContext";
+import { useOptionalCompany } from "@/context/CompanyContext";
 import { isGlobalPath, normalizeCompanyPrefix } from "@/lib/company-routes";
 import { normalizeRememberedInstanceSettingsPath } from "@/lib/instance-settings";
 import { safeExternalHttpUrl } from "@/lib/safe-url";
@@ -304,6 +305,7 @@ function isLegacyInstanceSettingsPath(pathname: string): boolean {
 export function resolveHostNavigationHref(
   to: string,
   companyPrefix: string | null | undefined,
+  knownPrefixes: readonly string[] = [],
 ): string {
   const sameOriginPath = sameOriginPathFromHref(to);
   if (sameOriginPath === null) return to;
@@ -319,7 +321,7 @@ export function resolveHostNavigationHref(
     return sameOriginPath;
   }
 
-  if (hasCompanyPrefix(pathname, companyPrefix)) {
+  if ([companyPrefix, ...knownPrefixes].some((prefix) => hasCompanyPrefix(pathname, prefix))) {
     return sameOriginPath;
   }
 
@@ -517,10 +519,12 @@ export function useHostNavigation(): HostNavigation {
   const routerNavigate = useRouterNavigate();
   const { isMobile, setSidebarOpen } = useSidebar();
   const companyPrefix = hostContext.companyPrefix;
+  const companies = useOptionalCompany()?.companies;
+  const knownPrefixes = useMemo(() => companies?.map((company) => company.issuePrefix) ?? [], [companies]);
 
   const resolveHref = useCallback(
-    (to: string) => resolveHostNavigationHref(to, companyPrefix),
-    [companyPrefix],
+    (to: string) => resolveHostNavigationHref(to, companyPrefix, knownPrefixes),
+    [companyPrefix, knownPrefixes],
   );
 
   const navigate = useCallback(
