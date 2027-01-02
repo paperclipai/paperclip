@@ -16,10 +16,12 @@ const toolFamilies = new Set([
 ]);
 
 type DotOutcome = "completed" | "pending" | "rejected" | "unknown" | "failed";
+type DotInboxAssignmentView = "ordinary" | "compact" | "compact_fallback" | "compact_reference";
 type AssignmentObservation = {
   hash?: string;
   includeAssignment?: boolean;
   inboxOffer?: "none" | "reference" | "inline";
+  inboxAssignmentView?: DotInboxAssignmentView;
   readStatus?: "offered" | "accepted";
   replyPhase?: "accept" | "report" | "finish";
 };
@@ -38,9 +40,12 @@ export function recordAuthorizedAgentMcpRun(runId: string) {
   if (observation) observation.hash ??= hashMcpTraceId(runId);
 }
 
-export function recordDotInboxOptIn(includeAssignment: boolean) {
+export function recordDotInboxOptIn(includeAssignment: boolean, view?: DotInboxAssignmentView) {
   const observation = callObservation.getStore()?.assignment;
-  if (observation) observation.includeAssignment = includeAssignment;
+  if (observation) {
+    observation.includeAssignment = includeAssignment;
+    observation.inboxAssignmentView = view;
+  }
 }
 
 function record(value: unknown): Record<string, unknown> {
@@ -129,6 +134,9 @@ export function withAgentMcpSpan<T>(phase: Phase, work: () => Promise<T>, agentI
       if (assignment?.inboxOffer && assignment.includeAssignment !== undefined) {
         span.setAttribute("paperclip.mcp.include_assignment", assignment.includeAssignment);
         span.setAttribute("paperclip.mcp.inbox_offer", assignment.inboxOffer);
+        if (runHash && assignment.inboxOffer !== "none" && assignment.inboxAssignmentView) {
+          span.setAttribute("paperclip.mcp.inbox_assignment_view", assignment.inboxAssignmentView);
+        }
       }
       if (assignment?.readStatus) span.setAttribute("paperclip.mcp.read_status", assignment.readStatus);
       if (assignment?.replyPhase) span.setAttribute("paperclip.mcp.reply_phase", assignment.replyPhase);
