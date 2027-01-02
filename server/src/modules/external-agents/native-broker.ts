@@ -20,7 +20,7 @@ import { agents, companies, issues, authUsers, companyMemberships, heartbeatRuns
   dotAgentBindings, dotRunnerOperations, grokBotRoutines, mcpEventSubscriptions, museAgentBindings, museRunnerOperations, externalAgentHolds, type Db } from "@paperclipai/db";
 import { issueReadSqlCondition } from "../../services/authorization.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "../../services/native-runtime/native-review-participant.js";
-import { conflict, forbidden } from "../../errors.js";
+import { conflict, forbidden, HttpError } from "../../errors.js";
 import { ConfigurationIncompleteFailure, dotSubscriptionExpiredConfiguration } from "../../services/configuration-incomplete.js";
 import { dotSubscriptionScope } from "./dot-subscription.js";
 import { externalOperationDigest, digestPaperclipSemanticContent, parsePaperclipQuestionSet, type ExternalProviderOperation, type ExternalProviderPort, type DotBindingSnapshot } from "../../vendor/paperclip-runner/index.js";
@@ -40,6 +40,13 @@ const STORES = {
 } as const;
 const MUSE_FEEDBACK_MESSAGE = "Read and apply each current correction before proposing completion.";
 type Provider=keyof typeof STORES;
+
+export class MissingOperationReceipt extends HttpError {
+  constructor(provider: Provider) {
+    super(409, "Operation does not exist.", provider === "muse" ? { code: "muse_operation_not_found" } : undefined);
+  }
+}
+
 type Database=Db|ExternalAdmissionTransaction;
 export { CONNECTED_RECEIPT_WAIT_MS } from "./receipt-wait.js";
 export type NativeOperationOptions = {
@@ -772,7 +779,7 @@ export function createNativeExternalBroker<S>(db:Db,provider:Provider,identity:I
     const [row]=await db.execute<Receipt>(sql`select ${receiptColumns} from ${operationTable} where assignment_id=${assignmentId}::uuid and request_id=${requestId}::uuid`);
     // Only a scoped, authenticated receipt lookup can prove the operation was absent.
     // A generic conflict is insufficient evidence for replay after a lost request.
-    if (!row) throw conflict("Operation does not exist.", provider === "muse" ? { code: "muse_operation_not_found" } : undefined);
+    if (!row) throw new MissingOperationReceipt(provider);
     if(provider==="openai_dot"&&row.outcome){const a=await assignment(db,assignmentId);const [binding]=a?await db.select({providerKind:dotAgentBindings.providerKind}).from(dotAgentBindings).where(eq(dotAgentBindings.id,a.bindingId)):[];if(binding?.providerKind==="grok_bot")await db.update(dotRunnerOperations).set({observedAt:new Date()}).where(eq(dotRunnerOperations.id,row.id));}
     if (!row.outcome) return { status: row.status, requestId };
     const current = authorized.binding.providerKind === "claude_duet"

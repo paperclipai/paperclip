@@ -4,7 +4,7 @@ import { DELIVERY_QUEUES, notifyDeliveryWork } from "../../services/delivery-wor
 import { externalAdmissionLockSql, withExternalAdmissionGuard, withExternalExecutionAdmission } from "./admission.js";
 import { connectionActivity } from "./connection-activity.js";
 import { assignmentStopRequested, fenceTerminalDotAssignments, isTerminalOrStoppingNativePhase } from "./dot-assignment-fencing.js";
-import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, type NativeOperationOptions } from "./native-broker.js";
+import { createNativeExternalBroker, CONNECTED_RECEIPT_WAIT_MS, MissingOperationReceipt, type NativeOperationOptions } from "./native-broker.js";
 import { GROK_RUNNER_RECONNECTING, type ApiDispatch } from "../../services/public-mcp/contracts.js";
 import { directTaskTools } from "./direct-task-tools.js";
 import { pendingDuetPickup, pickUpDuetRun } from "./duet-pickup.js";
@@ -2231,6 +2231,13 @@ export function createDotRunnerMcpTools(
             : await broker.operationStatus(principal, assignmentId, String(input.requestId));
           return { outcome: "completed", result };
         } catch (error) {
+          if (name === "paperclip_dot_operation_status" && error instanceof MissingOperationReceipt) {
+            return {
+              outcome: "rejected", code: "operation_not_found",
+              message: "Operation does not exist. Only this assignmentId and requestId were checked. Other steps may have run. " +
+                "Follow the original recovery instructions. If they allow a retry, repeat only the original call with the same IDs and arguments. Never retry an unknown outcome.",
+            };
+          }
           if (!(error instanceof McpOAuthError) ||
               (error.reason !== GROK_RUNNER_RECONNECTING && error.reason !== RUNNER_RECONNECTING)) throw error;
           return { outcome: "completed", result: {

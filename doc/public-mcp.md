@@ -17,6 +17,15 @@ result. A comment link opens the task at the saved comment. Retry with
 the same request ID and arguments to receive the original receipt. If an
 older receipt has no link, read the task to get its URL.
 
+For Dot, Grok Bot and Claude Duet, a managed operation status lookup can
+return `isError: true` with `structuredContent.code` set to `operation_not_found`.
+This means Paperclip authorized the lookup and found no receipt for that
+assignment and request ID at the time of the check. Other steps in a
+combined call may have run. Follow the original recovery instructions.
+If they allow retry, keep the original IDs and arguments. An access error,
+a connection failure or a generic error cannot establish absence. Stop
+and reconcile any `unknown` outcome before continuing.
+
 ## Connect an existing Claude Duet
 
 Ask your administrator to enable **Claude Duet** in experimental settings.
