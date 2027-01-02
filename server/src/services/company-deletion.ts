@@ -24,7 +24,7 @@ import { withDedicatedDbConnection } from "@paperclipai/db";
 import { conflict } from "../errors.js";
 import { logger } from "../middleware/logger.js";
 import { persistActivity, publishActivity } from "./activity-log.js";
-import { eq, inArray, sql } from "drizzle-orm";
+import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
 import { createAgentLifecycle, processAgentLifecycle } from "./agent-lifecycle.js";
 import { requestRestorePointDeletion } from "./git-restore-point-ledger.js";
 import {
@@ -121,7 +121,7 @@ async function lockCompanyAndSweepLateActivity(tx: CompanyTx, companyId: string)
   await sweepLateActivity(tx, companyId);
 }
 
-function companyDeletionPending() {
+export function companyDeletionPending() {
   return conflict("Organization deletion has started. Retry deletion to finish removing the organization.", {
     code: "company_deletion_pending",
   });
@@ -135,11 +135,16 @@ async function beginCompanyDeletion(db: Db, id: string, actorUserId?: string | n
   for (let attempt = 0; ; attempt += 1) {
     const prepared = await prepareCompanyStorageBackendDeletion(db, id);
     try {
-      const publication = await db.transaction(async (tx) => {
+      const { agentIds, publication } = await db.transaction(async (tx) => {
         const [company] = await tx.select({ status: companies.status }).from(companies)
           .where(eq(companies.id, id)).for("no key update");
         await retainCompanyStorageBackendForDeletion(tx as unknown as Db, id, prepared, { validateOnly: true });
-        if (!company || company.status === "deleting") return null;
+        const pendingAgents = await tx.select({ id: agents.id }).from(agents)
+          .where(and(eq(agents.companyId, id), notInArray(agents.lifecycleState, ["terminated", "rejected"])));
+        const agentIds = pendingAgents.map((agent) => agent.id);
+        if (!company || company.status === "deleting" || agentIds.length === 0) {
+          return { agentIds, publication: null };
+        }
         // Agent teardown can revoke credentials and remove resources in external plugins.
         // Keep that phase visible and retryable even if the final transaction rolls back.
         await tx.update(companies).set({ status: "deleting", updatedAt: new Date() })
@@ -152,10 +157,10 @@ async function beginCompanyDeletion(db: Db, id: string, actorUserId?: string | n
           entityType: "company",
           entityId: id,
         });
-        return publication;
+        return { agentIds, publication };
       });
       if (publication) publishActivity(publication);
-      return prepared;
+      return { prepared, agentIds };
     } catch (error) {
       if (error instanceof StalePreparedCompanyStorageDeletionError && attempt < 3) continue;
       throw error;
@@ -184,13 +189,13 @@ export async function deleteCompany(
     });
     if (!existing) return null;
     await preparePhotonCompanyDeletion(db, id, actorUserId);
-    let preparedStorage = await beginCompanyDeletion(db, id, actorUserId);
+    const preparation = await beginCompanyDeletion(db, id, actorUserId);
+    let preparedStorage = preparation.prepared;
     try {
       const lifecycle = createAgentLifecycle(db);
-      const companyAgents = await db.select({ id: agents.id }).from(agents).where(eq(agents.companyId, id));
-      for (const agent of companyAgents) {
-        await lifecycle.terminateAgent(agent.id);
-        await processAgentLifecycle(db, agent.id);
+      for (const agentId of preparation.agentIds) {
+        await lifecycle.terminateAgent(agentId);
+        await processAgentLifecycle(db, agentId);
       }
       let removed: typeof companies.$inferSelect | null = null;
       for (let prepAttempt = 0; ; prepAttempt += 1) {
@@ -328,8 +333,8 @@ export async function deleteCompany(
       }
       return removed;
     } catch (error) {
-      logger.warn({ err: error, companyId: id }, "Organization deletion remains pending");
-      throw Object.assign(companyDeletionPending(), { cause: error });
+      logger.warn({ err: error, companyId: id }, "Could not finish organization deletion");
+      throw error;
     }
   }));
   invalidateMembershipReadCache(db, { companyId: id });

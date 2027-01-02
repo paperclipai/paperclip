@@ -13,7 +13,7 @@ import { notifyCompanyRetentionWork } from "./retention-work-notifications.js";
 import { notifyExternalObjectRefresh } from "./external-object-refresh-notifications.js";
 import { DELIVERY_QUEUES, notifyDeliveryWork } from "./delivery-work-notifications.js";
 import { isRunnerApiResponseAsset } from "./asset-content-access.js";
-import { assertCompanyDeletionNotPending, deleteCompany, lockCompanyLifecycle } from "./company-deletion.js";
+import { assertCompanyDeletionNotPending, companyDeletionPending, deleteCompany, lockCompanyLifecycle } from "./company-deletion.js";
 import { fenceActiveCompanyAgentStopsInTransaction } from "./agent-lifecycle.js";
 import { publishAccountingActivities } from "./accounting-transaction.js";
 import { budgetServiceInTransaction, type BudgetServiceHooks } from "./budgets.js";
@@ -720,7 +720,13 @@ export function companyService(
             .where(eq(agents.companyId, id))).map((agent) => agent.id);
         },
         onRunsLocked: (runs) => { remainingRuns = runs; },
-      } : undefined);
+      } : undefined).catch(async (error) => {
+        const [remaining] = await db.select({ status: companies.status }).from(companies).where(eq(companies.id, id));
+        if (remaining?.status === "deleting") {
+          throw Object.assign(companyDeletionPending(), { cause: error });
+        }
+        throw error;
+      });
       if (!company) return null;
 
       let fileCleanup: FileCleanupStatus = "not_requested";
