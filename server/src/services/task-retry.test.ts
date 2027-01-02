@@ -49,6 +49,20 @@ describe("durable task Retry admission", () => {
       contextSnapshot: { issueId }, finishedAt: new Date() });
     return { db, companyId, issueId, actorId: "board", observedRunId: runId, idempotencyKey: randomUUID() };
   }
+  it("refuses a new Retry on backlog without persisting an intent, then accepts it after moving to todo", async () => {
+    const input = await seed();
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, input.issueId));
+    await expect(requestTaskRetry(input)).rejects.toMatchObject({ status: 409,
+      message: "Move this task to todo before retrying.", details: { code: "task_retry_backlog" } });
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, input.companyId))).toHaveLength(0);
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, input.issueId));
+    const receipt = await requestTaskRetry(input);
+    expect(receipt).toMatchObject({ accepted: true, stale: false });
+    await db.update(issues).set({ status: "backlog" }).where(eq(issues.id, input.issueId));
+    expect(await requestTaskRetry(input)).toMatchObject({ accepted: true, requestId: receipt.requestId });
+    await expect(requestTaskRetry({ ...input, idempotencyKey: randomUUID() })).rejects.toMatchObject({ status: 409 });
+    expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, input.companyId))).toHaveLength(1);
+  });
   it.each(["valid", "wrong_run", "wrong_actor", "wrong_source", "wrong_generation", "unadmitted", "missing_authorization"])(
     "dispatches a preparation Retry with no recovery-action row only from its exact admitted receipt: %s", async state => {
       const input = await seed();
