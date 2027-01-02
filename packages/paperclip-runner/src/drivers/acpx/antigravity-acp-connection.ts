@@ -36,10 +36,15 @@ export class AntigravityAcpConnection {
   #queue: Promise<void> = Promise.resolve();
   #lost: Error | null = null;
   #pendingDeliveries = new Set<(error: Error) => void>();
+  #pendingRequests = new Map<string | number, AbortController>();
   readonly #options: AntigravityAcpConnectionOptions;
   readonly exited: Promise<void>;
   onNotification: (method: string, params: Json) => void = () => {};
-  onRequest: (method: string, params: Json, context: { responseDelivery: Promise<void> }) => Promise<unknown> = async () => { throw new Error("unsupported"); };
+  onRequest: (
+    method: string,
+    params: Json,
+    context: { requestId: string | number | null; signal: AbortSignal; responseDelivery: Promise<void> },
+  ) => Promise<unknown> = async () => { throw new Error("unsupported"); };
   onLost: () => void = () => {};
 
   constructor(readonly child: ChildProcessWithoutNullStreams, options: AntigravityAcpConnectionOptions) {
@@ -96,6 +101,8 @@ export class AntigravityAcpConnection {
     this.#pending.clear();
     for (const rejectDelivery of this.#pendingDeliveries) rejectDelivery(error);
     this.#pendingDeliveries.clear();
+    for (const controller of this.#pendingRequests.values()) controller.abort(error);
+    this.#pendingRequests.clear();
     this.onLost();
   }
 
@@ -104,7 +111,30 @@ export class AntigravityAcpConnection {
     try { message = jsonRecord(JSON.parse(line)); } catch { return; }
     const { id, method } = message;
     if (typeof method === "string") {
-      if (id === undefined) { this.onNotification(method, jsonRecord(message.params)); return; }
+      if (id === undefined) {
+        const params = jsonRecord(message.params);
+        if (method === "$/cancelRequest") {
+          const cancelId = params.id;
+          if (typeof cancelId === "string" || typeof cancelId === "number") {
+            const controller = this.#pendingRequests.get(cancelId);
+            if (controller) {
+              this.#pendingRequests.delete(cancelId);
+              controller.abort(new Error("Antigravity cancelled the request"));
+            }
+          }
+          return;
+        }
+        this.onNotification(method, params);
+        return;
+      }
+      const requestId = typeof id === "string" || typeof id === "number" ? id : null;
+      const requestController = new AbortController();
+      if (requestId !== null) this.#pendingRequests.set(requestId, requestController);
+      const clearPendingRequest = () => {
+        if (requestId !== null && this.#pendingRequests.get(requestId) === requestController) {
+          this.#pendingRequests.delete(requestId);
+        }
+      };
       let deliverySettled = false;
       let resolveDelivery!: () => void;
       let rejectDelivery!: (error: Error) => void;
@@ -124,9 +154,17 @@ export class AntigravityAcpConnection {
       });
       responseDelivery.catch(() => undefined);
       this.#pendingDeliveries.add(rejectDelivery);
-      void this.onRequest(method, jsonRecord(message.params), { responseDelivery }).then(
-        result => this.#writeDelivered({ jsonrpc: "2.0", id, result }, resolveDelivery, rejectDelivery),
+      void this.onRequest(method, jsonRecord(message.params), {
+        requestId,
+        signal: requestController.signal,
+        responseDelivery,
+      }).then(
+        result => {
+          clearPendingRequest();
+          this.#writeDelivered({ jsonrpc: "2.0", id, result }, resolveDelivery, rejectDelivery);
+        },
         error => {
+          clearPendingRequest();
           rejectDelivery(error instanceof Error ? error : new Error("Antigravity request handler failed"));
           this.#write({ jsonrpc: "2.0", id, error: { code: -32601, message: "Not supported by Paperclip" } });
         },

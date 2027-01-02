@@ -387,6 +387,7 @@ async function dispatch(
         workingDirectory: params.workingDirectory,
         agent: params.agent,
         clientCapabilities: acpxProfileClientCapabilities(params.agent),
+        elicitationModes: ["form"],
         model: params.model,
         permissionMode: params.permissionMode,
         mode: params.mode,

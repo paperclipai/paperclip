@@ -30,6 +30,7 @@ import { antigravityLocalLinkEvents } from "./antigravity-local-links.js";
 import { antigravityRouteChangeRefusal, antigravitySwarmArguments, antigravitySwarmBinding, antigravitySwarmLaunchEnvironment, type AntigravitySwarmChannel, antigravitySwarmTools, antigravitySwarmRouteRefusal, antigravitySwarmStateDirectory, isAntigravitySwarmRoute, verifyAntigravitySwarmInstallation } from "./antigravity-swarm-route.js";
 
 import type {
+  AcpElicitationMode,
   AcpRuntimeOptions,
   AcpRuntimeEvent,
   AcpRuntimeTurnResult,
@@ -222,6 +223,7 @@ export interface AcpxRuntimePortOpenOptions {
   resumeIdentity?: AcpxRuntimePortIdentity;
   /** Ephemeral provider extension metadata; mandatory ACP caps remain host-owned. */
   clientCapabilities?: Record<string, unknown>;
+  elicitationModes?: readonly AcpElicitationMode[];
   command: VerifiedAcpxCommandLease;
   /** Replace a consumed launch snapshot after an ephemeral control session. */
   refreshConsumedCommand?: () => Promise<void>;
@@ -312,6 +314,7 @@ export interface OpenAcpxRuntimeHostOptions {
   providerPolicy?: AcpxProviderRuntimePolicy;
   /** Never persisted as session options or recovery identity. */
   clientCapabilities?: Record<string, unknown>;
+  elicitationModes?: readonly AcpElicitationMode[];
   runtimeDirectory: string;
   harnessStateDirectory?: string;
   normalizedSessionId: string;
@@ -920,6 +923,9 @@ export class AcpxRuntimeHost {
           return dependencies.openRuntime({
             ...(options.clientCapabilities === undefined ? {} : {
               clientCapabilities: structuredClone(options.clientCapabilities),
+            }),
+            ...(options.elicitationModes === undefined ? {} : {
+              elicitationModes: [...options.elicitationModes],
             }),
             command: command!,
             refreshConsumedCommand: commandOwner.refreshConsumedCommand,
