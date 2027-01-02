@@ -4475,6 +4475,39 @@ describe("personal Muse control plane",()=>{
     } finally { await f.detach(); }
   });
 
+  it.each(["missing", "known worker", "provider", "binding", "generation", "assignment", "run", "uncertain effects", "lost checkout"] as const)(
+    "skips a blocked Muse correction (%s) and keeps earlier input eligible", async change => {
+      const f = await active(await oauthFixture(true));
+      const offer = offerControls(f);
+      try {
+        await offer.identify();
+        await offer.pickup();
+        expect(await offer.accept()).toMatchObject({ status: "accepted" });
+        const [input] = await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id,
+          bindingGeneration: f.binding.generation, assignmentId: f.assignment.id, kind: "input_available",
+          sourceEventId: randomUUID(), references: {} }).returning();
+        const correction = await offer.followUp();
+        const mine = and(eq(externalAgentHolds.companyId, f.company.id), eq(externalAgentHolds.assignmentId, f.assignment.id));
+        if (change === "missing") {
+          await db.delete(externalAgentHolds).where(mine);
+        } else if (change === "lost checkout") {
+          await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, f.issue.id));
+        } else {
+          await db.update(externalAgentHolds).set({
+            "known worker": { workerUnknown: false }, provider: { provider: "openai_dot" as const },
+            binding: { bindingId: randomUUID() }, generation: { bindingGeneration: f.binding.generation + 1 },
+            assignment: { assignmentId: randomUUID() }, run: { runId: randomUUID() },
+            "uncertain effects": { nativeEffectsUnknown: true },
+          }[change]).where(mine);
+        }
+        expect(await offer.signal()).toEqual(offer.expectedSignal(input.sourceEventId));
+        expect(await offer.signal()).toEqual(offer.expectedSignal(input.sourceEventId));
+        await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: input.id });
+        expect((await offer.signal()).signal).toBeNull();
+        expect(await db.select().from(mailbox).where(eq(mailbox.id, correction.id))).toMatchObject([{ signalAttempt: 0 }]);
+      } finally { await f.detach(); }
+    });
+
   it("locates the Muse offer by assignment across retained mailbox history", async () => {
     const connection = await oauthFixture(true);
     const prior = await active(connection);
