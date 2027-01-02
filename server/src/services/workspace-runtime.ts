@@ -1170,6 +1170,9 @@ async function fetchExistingBranchFromRemote(
     }
     return { fetched: true };
   } catch (error) {
+    // A busy or unreadable repository is transient: preserve it so the
+    // caller keeps the automatic retry instead of failing validation.
+    throwIfRepositoryUnavailable(error);
     const message = error instanceof Error ? error.message : String(error);
     return {
       fetched: false,
