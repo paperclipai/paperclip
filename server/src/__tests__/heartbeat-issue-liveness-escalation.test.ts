@@ -1565,6 +1565,61 @@ describeEmbeddedPostgres("heartbeat resolved dependency wake reconciliation", ()
     expect(result.selfBlockedSkipped).toBe(1);
   });
 
+  it.each([
+    ["active", 0, 1],
+    ["escalated", 0, 1],
+    ["resolved", 1, 0],
+    ["cancelled", 1, 0],
+  ] as const)("respects a disposition repair board escalation that is %s", async (status, healed, skipped) => {
+    const { companyId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: blockedIssueId,
+      kind: "deliberate_wait_without_target",
+      status,
+      ownerType: "board",
+      cause: "deliberate_wait_without_target",
+      fingerprint: `disposition:${blockedIssueId}`,
+      nextAction: "Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
+      wakePolicy: { type: "board_escalation", reason: "unchanged_source_state_exhausted", preservesSourceAssignee: true },
+      ...(status === "resolved" ? { outcome: "restored", resolvedAt: new Date() } : {}),
+    });
+
+    const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+
+    expect(result.healed).toBe(healed);
+    expect(result.boardEscalationSkipped).toBe(skipped);
+  });
+
+  it("keeps a board escalation held across sweeps and releases it once the agent owns the repair again", async () => {
+    const { companyId, agentId, blockedIssueId } =
+      await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
+    const [action] = await db.insert(issueRecoveryActions).values({
+      companyId,
+      sourceIssueId: blockedIssueId,
+      kind: "deliberate_wait_without_target",
+      status: "active",
+      ownerType: "board",
+      cause: "deliberate_wait_without_target",
+      fingerprint: `disposition:${blockedIssueId}`,
+      nextAction: "Mark the task done if it is, or press Retry to let the agent continue from the saved work.",
+      wakePolicy: { type: "board_escalation", reason: "unchanged_source_state_exhausted", preservesSourceAssignee: true },
+    }).returning();
+
+    for (let sweep = 0; sweep < 3; sweep += 1) {
+      const result = await heartbeatService(db).reconcileResolvedDependencyWakes();
+      expect(result).toMatchObject({ healed: 0, boardEscalationSkipped: 1, failedWakeBackoffSkipped: 0 });
+    }
+
+    await db.update(issueRecoveryActions)
+      .set({ ownerType: "agent", ownerAgentId: agentId, wakePolicy: { type: "wake_owner" } })
+      .where(eq(issueRecoveryActions.id, action!.id));
+    const handedBack = await heartbeatService(db).reconcileResolvedDependencyWakes();
+    expect(handedBack.boardEscalationSkipped).toBe(0);
+    expect(handedBack.healed).toBe(1);
+  });
+
   it("heals a self-blocked issue after a later board edit in the same blocked cycle", async () => {
     const { companyId, agentId, blockedIssueId } =
       await seedResolvedDependencyBackstopFixture({ workspaceState: "none" });
