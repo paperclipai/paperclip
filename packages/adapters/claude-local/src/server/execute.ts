@@ -113,7 +113,7 @@ import {
   createClaudeAcpExecutor,
   resolveClaudeExecutionEngineForRun,
 } from "./acp.js";
-import { resolveManagedApiKeyBilling } from "./acp-billing.js";
+import { hasAnthropicApiAuth, resolveManagedApiKeyBilling } from "./acp-billing.js";
 
 const __moduleDir = path.dirname(fileURLToPath(import.meta.url));
 const executeClaudeAcp = createClaudeAcpExecutor();
@@ -180,9 +180,10 @@ function isBedrockAuth(env: Record<string, string>): boolean {
   );
 }
 
-function resolveClaudeBillingType(env: Record<string, string>): "api" | "subscription" | "metered_api" {
+export function resolveClaudeBillingType(env: Record<string, string>): "api" | "subscription" | "metered_api" {
   if (isBedrockAuth(env)) return "metered_api";
-  return hasNonEmptyEnvValue(env, "ANTHROPIC_API_KEY") ? "api" : "subscription";
+  const readEnvValue = (key: string) => (hasNonEmptyEnvValue(env, key) ? env[key]!.trim() : "");
+  return hasAnthropicApiAuth(readEnvValue) ? "api" : "subscription";
 }
 
 async function buildClaudeRuntimeConfig(input: ClaudeExecutionInput): Promise<ClaudeRuntimeConfig> {
@@ -525,8 +526,8 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
   const model = resolveClaudeModel(config.model, modelEnv);
   const managedBilling = resolveManagedApiKeyBilling(config);
   const billingProvider = managedBilling?.provider ?? "anthropic";
-  const billingBiller = managedBilling?.biller ?? (isBedrockAuth(effectiveEnv) ? "aws_bedrock" : "anthropic");
-  const billingType = managedBilling?.billingType ?? resolveClaudeBillingType(effectiveEnv);
+  const billingBiller = managedBilling?.biller ?? (isBedrockAuth(modelEnv) ? "aws_bedrock" : "anthropic");
+  const billingType = managedBilling?.billingType ?? resolveClaudeBillingType(modelEnv);
   const claudeSkillEntries = await readPaperclipRuntimeSkillEntries(config, __moduleDir);
   const desiredSkillNames = new Set(resolveClaudeDesiredSkillNames(config, claudeSkillEntries));
   // Keep per-run working-copy paths out of the content-addressed system prompt.
