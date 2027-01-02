@@ -7587,6 +7587,27 @@
       "reviewedAt": "2026-12-31",
       "liveProof": "protocol-only-probe: Verified live https://api.x.com/mcp accepts Bearer header authentication per RFC 9728 PRM (bearer_methods_supported: [\"header\"]). Account-bound Bearer Token tools/list not run (requires funded X Developer App on pay-per-use credits); reviewedTools.quarantineNewEntries=true gates all discovered tools until reviewed.",
       "keyPermissions": "Copy the App-only Bearer Token from your X Developer App in console.x.com. Supports public read and search endpoints only."
+    },
+    {
+      "app": "webshare",
+      "method": "mcp-oauth",
+      "auth": "oauth",
+      "policy": "explicit",
+      "requestedScopes": [
+        "account:read",
+        "billing:read",
+        "catalog:read",
+        "proxy:read"
+      ],
+      "capability": "read",
+      "supportedActions": "List residential, ISP, and datacenter proxies, inspect bandwidth and error statistics, view billing/plan status, and retrieve proxy endpoints through Webshare's official hosted MCP server.",
+      "evidence": [
+        "https://apidocs.webshare.io/",
+        "https://mcp.webshare.io/.well-known/oauth-protected-resource",
+        "https://proxy.webshare.io/.well-known/oauth-authorization-server"
+      ],
+      "reviewedAt": "2027-01-02",
+      "liveProof": "protocol-only-probe: Verified live POST https://mcp.webshare.io/ returns 401 with RFC 9728 WWW-Authenticate pointing to https://mcp.webshare.io/.well-known/oauth-protected-resource (HTTP 200, authorization_servers: [\"https://proxy.webshare.io\"]) and RFC 8414 AS metadata at https://proxy.webshare.io/.well-known/oauth-authorization-server (HTTP 200, PKCE S256, DCR registration_endpoint https://proxy.webshare.io/oauth/register/, scopes_supported: [\"account:read\", \"billing:read\", \"catalog:read\", \"proxy:read\"]). Account-bound OAuth sign-in and post-auth tools/list not run (requires Webshare account owner login); reviewedTools.quarantineNewEntries=true + Ask-first defaults gate all discovered tools until reviewed."
     }
   ]
 }

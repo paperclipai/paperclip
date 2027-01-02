@@ -2261,6 +2261,12 @@
       "provider": "ZeroBounce",
       "catalogVisible": true,
       "localAsset": "/brands/apps/zerobounce.png"
+    },
+    {
+      "slug": "webshare",
+      "provider": "Webshare",
+      "catalogVisible": true,
+      "localAsset": "/brands/apps/webshare.png"
     }
   ]
 }

@@ -66,6 +66,21 @@ describe("quarantinedReviewMutation", () => {
     });
   });
 
+  it("applies recommended Ask-first defaults when enabling quarantined write/destructive actions for Webshare", () => {
+    expect(quarantinedReviewMutation({
+      quarantined,
+      allowedIds: ["gen-video", "del-asset", "list-info"],
+      enabledIds: new Set(["existing"]),
+      askFirstIds: new Set(),
+      appSlug: "webshare",
+      methodKey: "mcp-oauth",
+    })).toEqual({
+      enabled: new Set(["existing", "gen-video", "del-asset", "list-info"]),
+      askFirst: new Set(["gen-video", "del-asset"]),
+      reviewed: new Set(["gen-video", "del-asset", "list-info"]),
+    });
+  });
+
   it("leaves Ask-first empty when the connector has no recommended Ask-first risk levels", () => {
     expect(quarantinedReviewMutation({
       quarantined,

@@ -934,6 +934,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "higgsfield" ||
           app.slug === "greptile" ||
           app.slug === "x" ||
+          app.slug === "webshare" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1037,7 +1038,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(338);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6908,4 +6909,35 @@ it("includes X as a hosted MCP connector with Customer OAuth and Bearer Token me
     unlisted: "write",
   });
   expect(app!.agentInstructions?.id).toBe("x-default-v1");
+});
+
+it("includes Webshare as a hosted MCP OAuth DCR connector", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "webshare");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["data", "developer"]);
+  expect(app!.branding?.logoUrl).toBe("/brands/apps/webshare.png");
+  expect(getAppDefinitionForUrl("https://mcp.webshare.io/")?.slug).toBe("webshare");
+  expect(app!.methods).toHaveLength(1);
+  expect(app!.methods[0]).toMatchObject({
+    key: "mcp-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    oauthClientRegistration: "dcr",
+    ownershipModes: ["dcr"],
+    grantKinds: ["organization", "user"],
+    riskTier: "S4",
+    defaults: {
+      serverUrl: "https://mcp.webshare.io/",
+      discoveryUrl: "https://mcp.webshare.io/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://proxy.webshare.io/oauth/authorize/",
+      tokenEndpoint: "https://proxy.webshare.io/oauth/token/",
+      metadataUrl: "https://proxy.webshare.io/.well-known/oauth-authorization-server",
+      scopesHint: ["account:read", "billing:read", "catalog:read", "proxy:read"],
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("webshare-default-v1");
 });
