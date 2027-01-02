@@ -410,6 +410,26 @@ describePostgres("heartbeat retry module database wiring", () => {
     return { companyId, agent, issue, run };
   }
 
+  it("waits for a stopped sandbox worker once the fast retries are spent", async () => {
+    const { run, agent } = await fixture();
+    const environmentProvider = { environmentId: randomUUID(), environmentName: "Daytona" };
+    const fail = async (attempt: number, resultJson: Record<string, unknown>) => (await db.update(heartbeatRuns).set({
+      errorCode: "plugin_worker_unavailable", scheduledRetryReason: attempt ? "transient_failure" : null, scheduledRetryAttempt: attempt,
+      resultJson: { ...run.resultJson, ...resultJson },
+    }).where(eq(heartbeatRuns.id, run.id)).returning())[0]!;
+    const { retries } = boundRetries();
+    const successors = () => db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, run.id));
+
+    // Without the environment that refused the lease there is nothing to wait for.
+    expect(await retries.scheduleBoundedRetryForRun(await fail(2, {}), agent, { now })).toMatchObject({ outcome: "retry_exhausted" });
+    expect(await successors()).toEqual([]);
+
+    expect(await retries.scheduleBoundedRetryForRun(await fail(2, { environmentProvider }), agent, { now })).toMatchObject({ outcome: "scheduled" });
+    expect(await successors()).toMatchObject([{ status: "scheduled_retry", scheduledRetryReason: "environment_provider_wait",
+      scheduledRetryAt: new Date(now.getTime() + 60_000),
+      contextSnapshot: { environmentProviderWait: { ...environmentProvider, waitingSince: now.toISOString() } } }]);
+  });
+
   it.each([false, true])("records a workspace wait only for the deferral's workspace (task moved after cancel: %s)", async (moved) => {
     const { run, agent, issue, companyId } = await fixture();
     const [project] = await db.insert(projects).values({ companyId, name: "Shared" }).returning();

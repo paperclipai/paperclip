@@ -3171,7 +3171,10 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
     expect(failed).toMatchObject({
       status: "failed",
       errorCode: "plugin_worker_unavailable",
-      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        environmentProvider: { environmentId: environment.id, environmentName: "Cold Wake Plugin Env" },
+      },
     });
     expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
       expect.objectContaining({ id: f.run.id, errorCode: "plugin_worker_unavailable" }),
