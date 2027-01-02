@@ -493,7 +493,7 @@ describeEmbeddedPostgres("costService.byAgent parity and aggregation plan", () =
 
       await planDb.$client.unsafe("SET work_mem = '2MB'");
       try {
-        rawPlan = await explainGenericPlanTree(planDb, queries[1]!);
+        rawPlan = await explainGenericPlanTree(planDb, queries.find((query) => query.query.includes("subscription_run_count"))!);
       } finally {
         await planDb.$client.unsafe("RESET work_mem").catch(() => {});
       }

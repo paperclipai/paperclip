@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { activityLog, agents, companies, costEvents, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { apiEquivalentByAgent } from "../services/api-equivalent-costs.ts";
 import { costService } from "../services/costs.ts";
+import { meterDatabaseStatements } from "./helpers/database-statement-meter.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
@@ -229,6 +230,23 @@ describeEmbeddedPostgres("API-equivalent cost", () => {
     await expect(costs.byAgent(companyId)).resolves.toBeDefined();
     await expect(costs.byProject(companyId)).resolves.toBeDefined();
     await expect(costs.issueTreeSummary(companyId, issueId)).resolves.toBeDefined();
+  });
+
+  it.each(["summary", "byAgent", "byProject"] as const)("reads the spend and the figure of %s together", async (report) => {
+    const { companyId, agentId } = await seed();
+    await db.insert(costEvents).values(event(companyId, agentId, { outputTokens: MTOK }));
+    const meteredDb = createDb(tempDb!.connectionString);
+    const meter = meterDatabaseStatements(meteredDb, tempDb!.connectionString);
+    try {
+      meter.startLog();
+      await costService(meteredDb)[report](companyId);
+      const reads = meter.stopLog().filter((statement) => statement.inTransaction && statement.sql.includes("cost_events"));
+      expect(reads).toHaveLength(2);
+      expect(new Set(reads.map((read) => read.waitIndex)).size).toBe(1);
+    } finally {
+      meter.uninstall();
+      await meteredDb.$client.end();
+    }
   });
 
   it("adds the figure to a task's cost summary, including its sub-tasks", async () => {

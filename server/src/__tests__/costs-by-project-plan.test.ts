@@ -19,10 +19,19 @@ import {
   startEmbeddedPostgresTestDatabase,
 } from "./helpers/embedded-postgres.js";
 import { seedByProjectCompanyFixture } from "./helpers/costs-by-project-fixture.js";
-import { captureClientQueries, captureTransactionQueries, explainGenericPlanTree, flattenRawPlan } from "./helpers/query-plan.js";
+import { captureClientQueries, captureTransactionQueries, explainGenericPlanTree, flattenRawPlan, type CapturedQuery } from "./helpers/query-plan.js";
 
 const embeddedPostgresSupport = await getEmbeddedPostgresTestSupport();
 const describeEmbeddedPostgres = embeddedPostgresSupport.supported ? describe : describe.skip;
+
+// The two report queries go out together, so their order is not fixed.
+function projectRowsQuery(queries: CapturedQuery[]) {
+  return queries.find((query) => query.query.includes("project_rollup"))!;
+}
+
+function apiEquivalentQuery(queries: CapturedQuery[]) {
+  return queries.find((query) => query.query.includes("cost_events") && !query.query.includes("project_rollup"))!;
+}
 
 function withoutApiEquivalent<T extends { apiEquivalent?: unknown }>(rows: T[]) {
   return rows.map(({ apiEquivalent: _apiEquivalent, ...row }) => row);
@@ -399,7 +408,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
         },
       ]);
 
-      const planTree = await explainGenericPlanTree(planDb, capture.queries[1]!);
+      const planTree = await explainGenericPlanTree(planDb, projectRowsQuery(capture.queries));
       const nodes = flattenRawPlan(planTree);
       expect(nodes.some((n) => n["Node Type"] === "Limit")).toBe(false);
 
@@ -511,7 +520,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(capture.queries).toHaveLength(3);
       expect(capture.result).toHaveLength(2);
 
-      const planTree = await explainGenericPlanTree(planDb, capture.queries[1]!);
+      const planTree = await explainGenericPlanTree(planDb, projectRowsQuery(capture.queries));
       const nodes = flattenRawPlan(planTree);
       expect(
         nodes.some((n) => n["Node Type"] === "Result" && typeof n["One-Time Filter"] === "string"),
@@ -523,7 +532,7 @@ describeEmbeddedPostgres("costService.byProject generic plan and parity", () => 
       expect(issueNodes.length).toBeGreaterThan(0);
       expect(issueNodes.every((n) => Number(n["Actual Loops"] ?? 0) === 0)).toBe(true);
 
-      const apiNodes = flattenRawPlan(await explainGenericPlanTree(planDb, capture.queries[2]!));
+      const apiNodes = flattenRawPlan(await explainGenericPlanTree(planDb, apiEquivalentQuery(capture.queries)));
       for (const relation of ["activity_log", "issues"]) {
         const reads = apiNodes.filter((n) => n["Relation Name"] === relation);
         expect(reads.length).toBeGreaterThan(0);

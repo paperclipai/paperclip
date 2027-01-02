@@ -166,7 +166,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ? sql`and coalesce(${heartbeatRuns.finishedAt}, ${heartbeatRuns.createdAt}) <= ${resolvedRange.to.toISOString()}::timestamptz`
         : sql``;
 
-      const rows = await db.execute<{
+      const rowsQuery = db.execute<{
         budgetMonthlyCents: number;
         eventCount: number;
         estimatedEventCount: number;
@@ -216,6 +216,10 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         cross join pending_runs p
       `);
 
+      const [rows, apiEquivalents] = await Promise.all([
+        rowsQuery,
+        apiEquivalentByAgent(db, companyId, resolvedRange),
+      ]);
       const row = Array.from(rows)[0];
       if (!row) throw notFound("Company not found");
 
@@ -243,7 +247,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         spendCentsExact: normalizeCents(row.totalExact),
         budgetCents,
         utilizationPercent: Number(utilization.toFixed(2)),
-        apiEquivalent: sumApiEquivalents((await apiEquivalentByAgent(db, companyId, resolvedRange)).values()),
+        apiEquivalent: sumApiEquivalents(apiEquivalents.values()),
       };
     }),
 
@@ -601,7 +605,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
       const costCentsExpr = sql<number>`${agg.costCentsNumeric}::double precision`;
 
-      const rows = await db
+      const rowsQuery = db
         .select({
           agentId: agg.agentId,
           agentName: agents.name,
@@ -628,7 +632,10 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         )
         .leftJoin(agents, eq(agg.agentId, agents.id))
         .orderBy(desc(costCentsExpr));
-      const apiEquivalents = await apiEquivalentByAgent(db, companyId, range);
+      const [rows, apiEquivalents] = await Promise.all([
+        rowsQuery,
+        apiEquivalentByAgent(db, companyId, range),
+      ]);
       return rows.map(row => {
         const appearance = row.agentId ? resolveAgentAppearance(row.agentAppearance, row.agentId) : null;
         return { ...row, agentAppearance: appearance, avatarUrl: appearance ? agentAvatarUrl(appearance, 512) : undefined,
@@ -855,7 +862,7 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
 
       const hasLegacyRunsInitPlanGuard = sql`EXISTS (SELECT 1 FROM legacy_run_ids)`;
 
-      const rows = await db.execute<{
+      const rowsQuery = db.execute<{
         projectId: string | null;
         projectName: string | null;
         eventCount: number;
@@ -961,7 +968,10 @@ export function costService(db: Db, _budgetHooks: BudgetServiceHooks = {}) {
         ORDER BY coalesce(sum(pr.cost_cents_numeric), 0)::double precision DESC
       `);
 
-      const apiEquivalents = await apiEquivalentByProject(db, companyId, resolvedRange);
+      const [rows, apiEquivalents] = await Promise.all([
+        rowsQuery,
+        apiEquivalentByProject(db, companyId, resolvedRange),
+      ]);
       return Array.from(rows).map((row) => ({
         projectId: row.projectId ?? null,
         projectName: row.projectName ?? null,
