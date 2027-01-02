@@ -3,7 +3,7 @@ import express from "express";
 import request from "supertest";
 import { and, eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { activityLog, agents, channels, companies, createDb, heartbeatRuns, issues, projects } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { issueRoutes } from "../routes/issues.js";
 import { errorHandler } from "../middleware/index.js";
@@ -20,9 +20,12 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
   const engineerAgentId = randomUUID();
   const foreignAgentId = randomUUID();
   const sourceId = randomUUID();
+  const sourceProjectId = randomUUID();
+  const otherProjectId = randomUUID();
   const conversationId = randomUUID();
   const privateSourceId = randomUUID();
   const protectedSourceId = randomUUID();
+  const projectlessParentId = randomUUID();
   const foreignSourceId = randomUUID();
   const runOnSource = randomUUID();
   const runOnConversation = randomUUID();
@@ -43,11 +46,16 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
       { id: engineerAgentId, companyId, name: "Engineer", role: "engineer", adapterType: "codex_local", status: "active" },
       { id: foreignAgentId, companyId: otherCompanyId, name: "Other QA", role: "qa", adapterType: "codex_local", status: "active" },
     ]);
+    await db.insert(projects).values([
+      { id: sourceProjectId, companyId, name: "Source project", status: "in_progress" },
+      { id: otherProjectId, companyId, name: "Other project", status: "in_progress" },
+    ]);
     await db.insert(issues).values([
-      { id: sourceId, companyId, title: "Verify Tailscale fix", identifier: "PAP-168", issueNumber: 168, status: "in_progress", assigneeAgentId: qaAgentId, createdByAgentId: engineerAgentId },
+      { id: sourceId, companyId, projectId: sourceProjectId, title: "Verify Tailscale fix", identifier: "PAP-168", issueNumber: 168, status: "in_progress", assigneeAgentId: qaAgentId, createdByAgentId: engineerAgentId },
       { id: conversationId, companyId, title: "Chat with QA", identifier: "PAP-170", issueNumber: 170, status: "in_review", assigneeAgentId: qaAgentId, conversationAgentId: qaAgentId, conversationUserId: "board-user", conversationState: "waiting" },
       { id: privateSourceId, companyId, title: "Private finding", identifier: "PAP-171", issueNumber: 171, status: "in_progress", visibility: "private", privacyRootIssueId: privateSourceId, assigneeAgentId: qaAgentId },
       { id: protectedSourceId, companyId, title: "Protected task", identifier: "PAP-172", issueNumber: 172, status: "in_progress", assigneeAgentId: qaAgentId, executionPolicy: { authorizationPolicy: { assignmentPolicy: { mode: "protected" } } } },
+      { id: projectlessParentId, companyId, title: "Projectless parent", identifier: "PAP-173", issueNumber: 173, status: "todo" },
       { id: foreignSourceId, companyId: otherCompanyId, title: "Foreign source", identifier: "OTH-1", issueNumber: 1 },
     ]);
     await db.insert(heartbeatRuns).values([
@@ -213,5 +221,102 @@ describePostgres("agent-created follow-ups: parent links and creation source", (
     const asParticipant = await request(app(agentActor(qaAgentId))).get(`/api/issues/${fromPrivateId}`);
     expect(asParticipant.status).toBe(200);
     expect(asParticipant.body.createdFrom).toMatchObject({ issue: { id: privateSourceId, identifier: "PAP-171" } });
+  });
+
+  it("keeps an explicit top-level agent follow-up in the source task's project", async () => {
+    const created = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Top-level QA follow-up", parentId: null });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.parentId).toBeNull();
+    expect(created.body.projectId).toBe(sourceProjectId);
+  });
+
+  it("rejects an agent-created task in a project outside the source task's project", async () => {
+    const before = await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId));
+    const denied = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "QA follow-up in the wrong project", parentId: null, projectId: otherProjectId });
+    expect(denied.status, JSON.stringify(denied.body)).toBe(422);
+    expect(denied.body.details).toMatchObject({
+      code: "agent_task_project_mismatch",
+      sourceIssueId: sourceId,
+      sourceIssueIdentifier: "PAP-168",
+      projectId: sourceProjectId,
+      requestedProjectId: otherProjectId,
+      allowedProjectIds: [sourceProjectId],
+    });
+    const after = await db.select({ id: issues.id }).from(issues).where(eq(issues.companyId, companyId));
+    expect(after).toHaveLength(before.length);
+  });
+
+  it("rejects an agent-created child in a project outside its parent's project", async () => {
+    const denied = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/issues/${sourceId}/children`)
+      .send({ title: "Child in the wrong project", projectId: otherProjectId });
+    expect(denied.status, JSON.stringify(denied.body)).toBe(422);
+    expect(denied.body.details).toMatchObject({
+      code: "agent_task_project_mismatch",
+      sourceIssueId: sourceId,
+      projectId: sourceProjectId,
+      requestedProjectId: otherProjectId,
+    });
+  });
+
+  it("does not create a channel for a rejected child project", async () => {
+    const denied = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/issues/${sourceId}/children`)
+      .send({
+        title: "Child with a conflicting project and a new channel",
+        projectId: otherProjectId,
+        channel: "review/no-orphan",
+      });
+    expect(denied.status, JSON.stringify(denied.body)).toBe(422);
+    const created = await db.select({ id: channels.id }).from(channels).where(and(
+      eq(channels.companyId, companyId),
+      eq(channels.path, "review/no-orphan"),
+    ));
+    expect(created).toHaveLength(0);
+  });
+
+  it("allows an agent to create a child under a task in another project", async () => {
+    const [otherParent] = await db.insert(issues).values({
+      companyId,
+      projectId: otherProjectId,
+      title: "Other project parent",
+      status: "todo",
+    }).returning();
+    const created = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Cross-project child", parentId: otherParent!.id });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.parentId).toBe(otherParent!.id);
+    expect(created.body.projectId).toBe(otherProjectId);
+  });
+
+  it("keeps a child under a projectless task projectless when created from the company route", async () => {
+    const created = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Projectless child", parentId: projectlessParentId });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.parentId).toBe(projectlessParentId);
+    expect(created.body.projectId).toBeNull();
+  });
+
+  it("keeps a child under a projectless task projectless when created from the children route", async () => {
+    const created = await request(app(agentActor(qaAgentId, runOnSource)))
+      .post(`/api/issues/${projectlessParentId}/children`)
+      .send({ title: "Projectless child from children route" });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.parentId).toBe(projectlessParentId);
+    expect(created.body.projectId).toBeNull();
+  });
+
+  it("does not constrain board users to the source task's project", async () => {
+    const created = await request(app(boardActor))
+      .post(`/api/companies/${companyId}/issues`)
+      .send({ title: "Board task in another project", projectId: otherProjectId });
+    expect(created.status, JSON.stringify(created.body)).toBe(201);
+    expect(created.body.projectId).toBe(otherProjectId);
   });
 });

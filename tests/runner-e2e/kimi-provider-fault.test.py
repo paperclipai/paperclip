@@ -360,7 +360,7 @@ class PidfdTests(unittest.TestCase):
                 shutil.copyfile(node, path)
                 path.chmod(0o500)
             ready = workspace / 'ready.json'
-            (distribution / fault.ENTRY).write_text('import fs from "node:fs";process.title="kimi-code";fs.writeFileSync(' + json.dumps(str(ready)) + ',JSON.stringify({pid:process.pid}));setInterval(()=>{},1000);')
+            (distribution / fault.ENTRY).write_text('import fs from "node:fs";const publish=(f,v)=>{const t=f+".tmp";fs.writeFileSync(t,JSON.stringify(v));fs.renameSync(t,f)};process.title="kimi-code";publish(' + json.dumps(str(ready)) + ',{pid:process.pid});setInterval(()=>{},1000);')
             entries = [{'path': name, 'sha256': fault.digest((distribution / name).read_bytes()), 'size': (distribution / name).stat().st_size, 'executable': name == fault.NODE} for name in sorted([fault.NODE, fault.ENTRY])]
             closure = pack / 'provider-assets/kimi/linux-x64/native-closure.json'
             closure.parent.mkdir(parents=True)
