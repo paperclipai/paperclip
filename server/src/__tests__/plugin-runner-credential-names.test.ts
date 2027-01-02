@@ -112,31 +112,42 @@ describe("plugin Runner provider credential names", () => {
     }
   });
 
-  it("forwards OpenCode model context and output limits from source without inheriting process.env", () => {
-    for (const name of ["PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW", "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT"] as const) {
+  it("forwards OpenCode model limits and capabilities from source without inheriting process.env", () => {
+    for (const name of [
+      "PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW",
+      "PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT",
+      "PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES",
+    ] as const) {
       expect(OPEN_CODE_RUNNER_ENVIRONMENT_KEYS.has(name), `${name} in OPEN_CODE_RUNNER_ENVIRONMENT_KEYS`).toBe(true);
       expect(rustOpenCodeNames, `${name} in Rust OPENCODE_PROVIDER_ENVIRONMENT_KEYS`).toContain(name);
     }
     const prevWindow = process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW;
     const prevOutput = process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT;
+    const prevCapabilities = process.env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES;
     process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = "999999";
     process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = "88888";
+    process.env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES = '{"attachment":true}';
     try {
       const inherited = createSanitizedOpenCodeRunnerEnvironment({});
       expect(inherited.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBeUndefined();
       expect(inherited.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBeUndefined();
+      expect(inherited.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES).toBeUndefined();
 
       const explicit = createSanitizedOpenCodeRunnerEnvironment({
         PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW: "1048576",
         PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT: "65536",
+        PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES: '{"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}',
       });
       expect(explicit.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW).toBe("1048576");
       expect(explicit.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT).toBe("65536");
+      expect(explicit.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES).toBe('{"attachment":true,"modalities":{"input":["text","image"],"output":["text"]}}');
     } finally {
       if (prevWindow === undefined) delete process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW;
       else process.env.PAPERCLIP_AI_PROVIDER_CONTEXT_WINDOW = prevWindow;
       if (prevOutput === undefined) delete process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT;
       else process.env.PAPERCLIP_AI_PROVIDER_OUTPUT_LIMIT = prevOutput;
+      if (prevCapabilities === undefined) delete process.env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES;
+      else process.env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES = prevCapabilities;
     }
   });
 

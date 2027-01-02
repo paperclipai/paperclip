@@ -7,6 +7,22 @@ import {
 
 const DEFAULT_OPENCODE_CUSTOM_CONTEXT_WINDOW = 128_000;
 
+function openCodeModelCapabilities(
+  route: AiProviderRouting,
+  provider: string,
+  id: string,
+  model: string,
+): { attachment?: boolean; modalities?: AiProviderRouting["models"][number]["modalities"] } | undefined {
+  const entry = route.models?.find((candidate) =>
+    candidate.id === id || candidate.id === model || candidate.id === `${provider}/${id}`,
+  );
+  if (!entry) return undefined;
+  const capabilities: { attachment?: boolean; modalities?: AiProviderRouting["models"][number]["modalities"] } = {};
+  if (entry.attachment !== undefined) capabilities.attachment = entry.attachment;
+  if (entry.modalities !== undefined) capabilities.modalities = entry.modalities;
+  return Object.keys(capabilities).length > 0 ? capabilities : undefined;
+}
+
 function openCodeCustomModelLimit(
   contextWindow?: number,
   outputLimit?: number,
@@ -140,6 +156,12 @@ export function managedProviderRouting(
         : provider === "paperclip"
           ? openCodeCustomModelLimit()
           : undefined;
+    const modelCapabilities = id
+      ? openCodeModelCapabilities(route, provider, id, model)
+      : undefined;
+    if (modelCapabilities) {
+      env.PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES = JSON.stringify(modelCapabilities);
+    }
     env.OPENCODE_CONFIG_CONTENT = JSON.stringify({
       provider: {
         [provider]: {
@@ -147,7 +169,15 @@ export function managedProviderRouting(
             ? { npm: "@ai-sdk/openai-compatible", name: "Paperclip connection" }
             : {}),
           options: { baseURL: baseUrl, apiKey: credential, ...(openrouter ? { headers: OPENROUTER_ATTRIBUTION_HEADERS } : {}) },
-          models: id ? { [id]: { name: id, ...(modelLimit ? { limit: modelLimit } : {}) } } : {},
+          models: id
+            ? {
+                [id]: {
+                  name: id,
+                  ...(modelCapabilities ?? {}),
+                  ...(modelLimit ? { limit: modelLimit } : {}),
+                },
+              }
+            : {},
         },
       },
       enabled_providers: [provider],

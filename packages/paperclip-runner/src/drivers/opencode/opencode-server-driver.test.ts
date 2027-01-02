@@ -50,6 +50,7 @@ import {
   OpenCodeServerDriver,
   openCodeServerDriverInternals,
   openCodeSessionNewestTurnPage,
+  resolveOpenCodeModelCapabilities,
   resolvePinnedOpenCodeCommand,
 } from "./opencode-server-driver.js";
 import { harnessStateSessionDirectoryName } from "../harness-state-directory.js";
@@ -4590,6 +4591,56 @@ describe("OpenCodeServerDriver", () => {
     } finally {
       await fallbackSession.close({ reason: "test complete" });
     }
+  });
+
+  it("forwards validated model capabilities into the OpenCode provider config", async () => {
+    await chmod(fixture, 0o755);
+    const root = await mkdtemp(join(tmpdir(), "paperclip-opencode-capabilities-"));
+    const workspace = await mkdtemp(join(tmpdir(), "paperclip-opencode-capabilities-workspace-"));
+    roots.push(root, workspace);
+    const driver = new OpenCodeServerDriver({
+      model: "paperclip/deepseek-flash",
+      runtimeDirectory: root,
+      command: fixture,
+      environment: {
+        PATH: process.env.PATH,
+        PAPERCLIP_AI_PROVIDER_URL: "https://api.deepseek.com",
+        PAPERCLIP_AI_PROVIDER_KEY: "fixture-key",
+        PAPERCLIP_AI_PROVIDER_MODEL_CAPABILITIES: JSON.stringify({
+          attachment: true,
+          modalities: { input: ["text", "image"], output: ["text"] },
+          ignored: "value",
+        }),
+      },
+    });
+    const session = await driver.openSession({
+      runId: "capabilities-run",
+      normalizedSessionId: "capabilities-session",
+      workingDirectory: workspace,
+    });
+    try {
+      const sessionDirs = await readdir(root);
+      const config = JSON.parse(
+        await readFile(join(root, sessionDirs[0]!, "config", "opencode", "opencode.json"), "utf8"),
+      ) as { provider: { paperclip: { models: Record<string, Record<string, unknown>> } } };
+      expect(config.provider.paperclip.models["deepseek-flash"]).toMatchObject({
+        name: "deepseek-flash",
+        attachment: true,
+        modalities: { input: ["text", "image"], output: ["text"] },
+      });
+      expect(config.provider.paperclip.models["deepseek-flash"]).not.toHaveProperty("ignored");
+    } finally {
+      await session.close({ reason: "test complete" });
+    }
+  });
+
+  it("ignores malformed or unrecognized model capability metadata", () => {
+    expect(resolveOpenCodeModelCapabilities(undefined)).toEqual({});
+    expect(resolveOpenCodeModelCapabilities("not json")).toEqual({});
+    expect(resolveOpenCodeModelCapabilities(JSON.stringify({
+      attachment: "yes",
+      modalities: { input: ["text", "hologram"], output: ["text"], extra: ["image"] },
+    }))).toEqual({ modalities: { output: ["text"] } });
   });
 
   it("fails the running turn with the exit cause when OpenCode stops mid-turn", async () => {

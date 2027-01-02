@@ -53,6 +53,15 @@ export const YOUCOM_API_ORIGIN = "https://api.you.com";
 
 const AWS_REGION_PATTERN = /^[a-z]{2}(?:-[a-z]+)+-\d$/;
 
+export const AI_PROVIDER_MODEL_MODALITIES = ["text", "audio", "image", "video", "pdf"] as const;
+export const aiProviderModelModalitiesSchema = z
+  .object({
+    input: z.array(z.enum(AI_PROVIDER_MODEL_MODALITIES)).max(5).optional(),
+    output: z.array(z.enum(AI_PROVIDER_MODEL_MODALITIES)).max(5).optional(),
+  })
+  .strict();
+export type AiProviderModelModalities = z.infer<typeof aiProviderModelModalitiesSchema>;
+
 /** Value-free routing stored on the connection, never supplied by an agent binding. */
 export const aiProviderRoutingSchema = z
   .object({
@@ -88,6 +97,8 @@ export const aiProviderRoutingSchema = z
           .object({
             id: z.string().trim().min(1).max(256),
             label: z.string().trim().max(160).optional(),
+            attachment: z.boolean().optional(),
+            modalities: aiProviderModelModalitiesSchema.optional(),
           })
           .strict(),
       )
