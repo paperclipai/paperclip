@@ -96,10 +96,19 @@ describe("personal Muse control plane",()=>{
   }
   registerMusePickupCases(async () => ({ db, ...await oauthFixture(true) }), oauthOrigin);
 
-  it.each(["10", "11"] as const)("returns the first queued offer on the returning v%s detector request", async clientVersion => {
+  it.each([
+    ["10", false], ["11", false], ["10", true],
+  ] as const)("returns the first queued offer on the returning v%s detector request (old correction: %s)", async (clientVersion, oldCorrection) => {
     const f = await oauthFixture(true);
     const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
     await f.broker.inspect(f.subject, { version: 1, query: "identify", clientVersion });
+    if (oldCorrection) {
+      const prior = await active(f);
+      await prior.detach();
+      await offerControls(prior).followUp();
+      await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, prior.runId));
+      await db.update(assignments).set({ status: "settled" }).where(eq(assignments.id, prior.assignment.id));
+    }
     await db.update(agents).set({ status: "idle" }).where(eq(agents.id, agentId));
     await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 686_000) }).where(eq(bindings.id, bindingId));
     const [issue] = await db.insert(issues).values({ companyId, assigneeAgentId: agentId, responsibleUserId: f.operatorId,
@@ -139,8 +148,10 @@ describe("personal Muse control plane",()=>{
       expect(await db.select().from(museReceiverContactBuckets).where(eq(museReceiverContactBuckets.bindingId, bindingId)))
         .toMatchObject([{ contacts: 1 }]);
       expect((await poll()).body).toEqual(first.body);
-      expect(await db.select().from(assignments).where(eq(assignments.agentId, agentId)))
+      expect(await db.select().from(assignments).where(and(eq(assignments.agentId, agentId), eq(assignments.status, "offered"))))
         .toMatchObject([{ runId: queued!.id, status: "offered", claimedAt: null, nativeAcceptedAt: null }]);
+      if (oldCorrection) expect(await db.select().from(mailbox).where(and(eq(mailbox.bindingId, bindingId),
+        eq(mailbox.kind, "follow_up")))).toMatchObject([{ signalAttempt: 0 }]);
       expect(execute).toHaveBeenCalledTimes(1);
       expect(errors).toEqual([]);
     } finally {
@@ -156,7 +167,8 @@ describe("personal Muse control plane",()=>{
       const f = await oauthFixture(true);
       const companyId = f.company.id, agentId = f.agent.id, bindingId = f.binding.id;
       const scope = { companyId, bindingId, bindingGeneration: f.binding.generation };
-      await db.update(bindings).set({ clientVersion: "11", receiverContactAt: new Date(Date.now() - 341_000) })
+      const gap = change === "hidden task" || change === "stopping" ? 686_000 : 341_000;
+      await db.update(bindings).set({ clientVersion: "11", receiverContactAt: new Date(Date.now() - gap) })
         .where(eq(bindings.id, bindingId));
       if (change === "other run stopped") await db.insert(heartbeatRuns).values({
         companyId, agentId, status: "queued", resultJson: { operatorInterrupted: true } });
@@ -232,6 +244,11 @@ describe("personal Muse control plane",()=>{
         expect(observe).toHaveBeenCalledTimes(1);
         expect(release).toHaveBeenCalledTimes(1);
         if (change === "delayed" || signaled) expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual(expected);
+        else if (change !== "revoked" && change !== "binding revoked") {
+          for (let repeat = 0; repeat < 2; repeat++) {
+            expect(await museReceiver(db).signal(bindingId, oauthResource)).toEqual({ version: 1, signal: null });
+          }
+        }
         const items = await db.select().from(mailbox).where(eq(mailbox.bindingId, bindingId)).orderBy(mailbox.id);
         expect(items.map(i => i.signalAttempt)).toEqual([0, signaled || change === "delayed" ? 1 : 0]);
       } finally { observe.mockRestore(); unsubscribe(); }
@@ -4385,6 +4402,112 @@ describe("personal Muse control plane",()=>{
     };
   }
 
+  it.each(["10", "11"] as const)("rechecks an unread v%s offer before repeating or rearming its signal", async version => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    try {
+      await offer.identify(version);
+      const first = await offer.signal();
+      expect(first.signal).not.toBeNull();
+      await db.update(issues).set({ hiddenAt: new Date() }).where(eq(issues.id, f.issue.id));
+      expect((await offer.signal()).signal).toBeNull();
+      await offer.rewindSignal();
+      await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 341_000) }).where(eq(bindings.id, f.binding.id));
+      expect((await offer.signal()).signal).toBeNull();
+      expect(await db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignment.id)))
+        .toMatchObject([{ signalAttempt: 1 }]);
+      await db.update(issues).set({ hiddenAt: null }).where(eq(issues.id, f.issue.id));
+      const restored = await offer.signal();
+      expect(restored.signal).not.toBeNull();
+      expect(restored).not.toEqual(first);
+      expect(await offer.signal()).toEqual(restored);
+    } finally { await f.detach(); }
+  });
+
+  it("keeps an unread Stop visible behind a newer offer that lost checkout", async () => {
+    const connection = await oauthFixture(true);
+    const prior = await active(connection);
+    const stop = randomUUID();
+    try {
+      await prior.port.dispatch({ sourceEventId: stop, payload: { kind: "authority_revoked", binding: prior.ref } });
+      await db.update(heartbeatRuns).set({ status: "cancelled", finishedAt: new Date() }).where(eq(heartbeatRuns.id, prior.runId));
+    } finally { await prior.detach(); }
+    const f = await active(connection);
+    const offer = offerControls(f);
+    try {
+      await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, f.issue.id));
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stop));
+      const [control] = await db.select().from(mailbox).where(eq(mailbox.sourceEventId, stop));
+      await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: control.id });
+      expect((await offer.signal()).signal).toBeNull();
+      expect(await db.select().from(mailbox).where(eq(mailbox.assignmentId, f.assignment.id))).toMatchObject([{ signalAttempt: 0 }]);
+    } finally { await f.detach(); }
+  });
+
+  it.each(["Stop", "uncertain effects", "other hold"])("rechecks an accepted Muse correction after a long gap and %s", async change => {
+    const f = await active(await oauthFixture(true));
+    const offer = offerControls(f);
+    try {
+      await offer.identify();
+      await offer.pickup();
+      expect(await offer.accept()).toMatchObject({ status: "accepted" });
+      await db.update(assignments).set({ acceptBy: new Date(Date.now() - 86_000) }).where(eq(assignments.id, f.assignment.id));
+      await db.update(bindings).set({ receiverContactAt: new Date(Date.now() - 686_000) }).where(eq(bindings.id, f.binding.id));
+      const correction = await offer.followUp();
+      expect(await offer.signal()).toEqual(offer.expectedSignal(correction.sourceEventId));
+      if (change === "Stop") {
+        await db.update(heartbeatRuns).set({ resultJson: { operatorInterrupted: true } }).where(eq(heartbeatRuns.id, f.runId));
+      } else if (change === "uncertain effects") {
+        await db.update(externalAgentHolds).set({ nativeEffectsUnknown: true }).where(eq(externalAgentHolds.assignmentId, f.assignment.id));
+      } else {
+        await db.insert(externalAgentHolds).values({ companyId: f.company.id, agentId: f.agent.id, provider: "muse",
+          bindingId: randomUUID(), bindingGeneration: 1, assignmentId: randomUUID(), runId: randomUUID() });
+      }
+      await offer.rewindSignal();
+      expect((await offer.signal()).signal).toBeNull();
+      expect((await offer.signal()).signal).toBeNull();
+      expect(await db.select().from(mailbox).where(eq(mailbox.id, correction.id))).toMatchObject([{ signalAttempt: 1 }]);
+      const stop = randomUUID();
+      await f.port.dispatch({ sourceEventId: stop, payload: { kind: "authority_revoked", binding: f.ref } });
+      await offer.followUp();
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stop));
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stop));
+    } finally { await f.detach(); }
+  });
+
+  it.each(["missing", "known worker", "provider", "binding", "generation", "assignment", "run", "uncertain effects", "lost checkout"] as const)(
+    "skips a blocked Muse correction (%s) and keeps earlier input eligible", async change => {
+      const f = await active(await oauthFixture(true));
+      const offer = offerControls(f);
+      try {
+        await offer.identify();
+        await offer.pickup();
+        expect(await offer.accept()).toMatchObject({ status: "accepted" });
+        const [input] = await db.insert(mailbox).values({ companyId: f.company.id, bindingId: f.binding.id,
+          bindingGeneration: f.binding.generation, assignmentId: f.assignment.id, kind: "input_available",
+          sourceEventId: randomUUID(), references: {} }).returning();
+        const correction = await offer.followUp();
+        const mine = and(eq(externalAgentHolds.companyId, f.company.id), eq(externalAgentHolds.assignmentId, f.assignment.id));
+        if (change === "missing") {
+          await db.delete(externalAgentHolds).where(mine);
+        } else if (change === "lost checkout") {
+          await db.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, f.issue.id));
+        } else {
+          await db.update(externalAgentHolds).set({
+            "known worker": { workerUnknown: false }, provider: { provider: "openai_dot" as const },
+            binding: { bindingId: randomUUID() }, generation: { bindingGeneration: f.binding.generation + 1 },
+            assignment: { assignmentId: randomUUID() }, run: { runId: randomUUID() },
+            "uncertain effects": { nativeEffectsUnknown: true },
+          }[change]).where(mine);
+        }
+        expect(await offer.signal()).toEqual(offer.expectedSignal(input.sourceEventId));
+        expect(await offer.signal()).toEqual(offer.expectedSignal(input.sourceEventId));
+        await f.broker.inspect(f.subject, { version: 1, query: "mailbox", after: input.id });
+        expect((await offer.signal()).signal).toBeNull();
+        expect(await db.select().from(mailbox).where(eq(mailbox.id, correction.id))).toMatchObject([{ signalAttempt: 0 }]);
+      } finally { await f.detach(); }
+    });
+
   it("locates the Muse offer by assignment across retained mailbox history", async () => {
     const connection = await oauthFixture(true);
     const prior = await active(connection);
@@ -4700,6 +4823,8 @@ describe("personal Muse control plane",()=>{
       expect((await offer.signal()).signal).toBeNull();
       const stopEventId = randomUUID();
       await f.port.dispatch({ sourceEventId: stopEventId, payload: { kind: "authority_revoked", binding: f.ref } });
+      await offer.followUp();
+      expect(await offer.signal()).toEqual(offer.expectedSignal(stopEventId));
       expect(await offer.signal()).toEqual(offer.expectedSignal(stopEventId));
     } finally { await f.detach(); }
   });
@@ -4993,7 +5118,7 @@ describe("personal Muse control plane",()=>{
       const [operationResult]=await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
         kind:"operation_result",sourceEventId:randomUUID(),references:{}}).returning();
       const [followUp]=await db.insert(mailbox).values({companyId:f.company.id,bindingId:f.binding.id,bindingGeneration:f.binding.generation,
-        kind:"follow_up",sourceEventId:randomUUID(),references:{}}).returning();
+        assignmentId:f.assignment.id,kind:"follow_up",sourceEventId:randomUUID(),references:{assignmentId:f.assignment.id}}).returning();
       const expected={version:1 as const,signal:{reference:"sha256:"+createHash("sha256").update(`${f.binding.id}:${f.binding.generation}:${followUp.sourceEventId}:1`).digest("hex")}};
 
       expect(followUp.id).toBeGreaterThan(operationResult.id);

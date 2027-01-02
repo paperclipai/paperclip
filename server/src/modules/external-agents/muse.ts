@@ -2,7 +2,7 @@ import { budgetServiceInTransaction } from "../../services/budgets.js";
 import { museReadReconciliation } from "./muse-read-reconciliation.js";
 import { renderAgentChatDirective } from "../../services/agent-conversations.js";
 import { recordMuseHandoff } from "../../services/muse-handoff-timing.js";
-import { hasUnreadMuseOffer, museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
+import { canSignalMuseAssignment, museDetectorCheckOverdue, museStopHold, notifyWaitingMuseRuns } from "./muse-dispatch.js";
 import { fitsMuseOfferResponse, heldMuseOffer, oversizedMuseOffer, previousMuseOffer, publishMuseOfferChange, repeatedMuseRead, tracksMusePresentation } from "./muse-offer-delivery.js";
 import { pendingMuseTerminalAssignmentCondition, releaseCommittedMuseResult, releaseSettledMuseWorker } from "./muse-terminal-settlement.js";
 import { DIRECT_CHAT_INSTRUCTIONS, isDirectOperatorChatMessage } from "./direct-chat.js";
@@ -403,13 +403,13 @@ function createMuseBroker(db:Db, publicOrigin?: LiveOrigin<string | undefined>) 
     stoppedReads: museReadReconciliation(db),
     connectionResource,
     enabled:identity.enabled,
-    async canSignalReturningOffer(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, item: typeof mailbox.$inferSelect) {
-      if ((item.kind !== "assignment" && item.kind !== "follow_up") || !item.assignmentId ||
+    async canSignalWork(tx: ExternalAdmissionTransaction, b: typeof bindings.$inferSelect, item: typeof mailbox.$inferSelect) {
+      if (item.id <= b.workerCursor || (item.kind !== "assignment" && item.kind !== "follow_up") || !item.assignmentId ||
           item.references.assignmentId !== item.assignmentId) return false;
       const reader = { companyId: b.companyId, agentId: b.agentId, authorizingUserId: b.operatorId };
       try {
         const { a } = await checkAssignment(tx, b, reader, item.assignmentId, "operation");
-        return hasUnreadMuseOffer(tx, b, item, a);
+        return canSignalMuseAssignment(tx, b, item, a);
       } catch (error) {
         if (error instanceof HttpError && [403, 404].includes(error.status)) return false;
         throw error;
