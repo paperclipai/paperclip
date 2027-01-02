@@ -58,11 +58,14 @@ export function dotRunnerRoutes(db: Db, resourceUrl?: LiveOrigin<string | undefi
     const config = resolvedResourceUrl ? null : publicMcpConfig(process.env);
     const bindingId = agent.adapterConfig.dotBindingId;
     const canConfigureConnection = canConfigureAgentConnection(agent);
-    const viewer = typeof bindingId === "string" && canConfigureConnection
+    // The adapter binding ID is only installed after consent. Pending codes
+    // still need a current operator, while connected actions require both.
+    const viewer = canConfigureConnection
       && req.actor.userId && ["session", "cloud_tenant"].includes(req.actor.source ?? "")
       && !isCloudSupportSession(req.actor)
       && req.actor.memberships?.find(m => m.companyId === input.companyId)?.membershipRole !== "viewer"
-      ? { operatorId: req.actor.userId, bindingId, agentReady: agent.lifecycleState === "ready", idle: agent.status === "idle" } : undefined;
+      ? { operatorId: req.actor.userId, bindingId: typeof bindingId === "string" ? bindingId : undefined,
+        agentReady: agent.lifecycleState === "ready", idle: agent.status === "idle" } : undefined;
     const binding = await broker.bindingForAgent(input.companyId, input.agentId, viewer);
     res.set("Cache-Control", "no-store").json({
       agentStatus: agent.status,

@@ -1,5 +1,6 @@
 import { uiStyle } from "@/lib/ui-refresh";
 import { UserPlus, Lightbulb, ShieldAlert, ShieldCheck } from "lucide-react";
+import { extractToolActionApprovalMetadata } from "@paperclipai/shared";
 import { MarkdownBody } from "./MarkdownBody";
 import { formatCents } from "../lib/utils";
 import { ANALYTICS_MASK_CLASS } from "@/lib/analytics/privacy";
@@ -22,6 +23,12 @@ function firstNonEmptyString(...values: unknown[]): string | null {
 }
 
 export function approvalSubject(payload?: Record<string, unknown> | null): string | null {
+  const toolMeta = extractToolActionApprovalMetadata(payload);
+  if (toolMeta) {
+    return toolMeta.targetLabel
+      ? `${toolMeta.actionDisplayName} — ${toolMeta.targetLabel}`
+      : toolMeta.actionDisplayName;
+  }
   return firstNonEmptyString(
     payload?.title,
     payload?.name,
@@ -32,6 +39,12 @@ export function approvalSubject(payload?: Record<string, unknown> | null): strin
 
 /** Build a contextual label for an approval, e.g. "Hire Agent: Designer" */
 export function approvalLabel(type: string, payload?: Record<string, unknown> | null): string {
+  const toolMeta = extractToolActionApprovalMetadata(payload);
+  if (toolMeta) {
+    return toolMeta.targetLabel
+      ? `${toolMeta.appDisplayName}: ${toolMeta.actionDisplayName} — ${toolMeta.targetLabel}`
+      : `${toolMeta.appDisplayName}: ${toolMeta.actionDisplayName}`;
+  }
   const base = typeLabel[type] ?? type;
   const subject = approvalSubject(payload);
   if (subject) {

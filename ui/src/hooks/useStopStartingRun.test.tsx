@@ -4,12 +4,14 @@ import { createRoot } from "react-dom/client";
 import { QueryClient } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Agent, Issue } from "@paperclipai/shared";
+import type { RunForIssue } from "@/api/activity";
 import { grokBotApi } from "@/api/grokBot";
 import { heartbeatsApi, type LiveRunForIssue } from "@/api/heartbeats";
 import { queryKeys } from "@/lib/queryKeys";
 import {
   readIssueRunStateFromCache,
   resolveInterruptibleIssueRun,
+  scheduledRetryStopTarget,
   STARTING_RUN_NOT_FOUND_MESSAGE,
   useStopStartingRun,
 } from "./useStopStartingRun";
@@ -34,6 +36,34 @@ function makeLiveRun(overrides: Partial<LiveRunForIssue> = {}): LiveRunForIssue 
 describe("useStopStartingRun", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("requires the current retry owner and respects cancellation or promotion in either history", () => {
+    const retry = { runId: "retry", agentId: "agent", status: "scheduled_retry", startedAt: null,
+      execution: { phase: "retry_scheduled", canStop: true } } as RunForIssue;
+    const target = (id: string | null, scheduled: Issue["scheduledRetry"] = null) =>
+      scheduledRetryStopTarget(id, retry.agentId, scheduled, [retry], undefined);
+    const scheduled: NonNullable<Issue["scheduledRetry"]> = {
+      runId: retry.runId, agentId: retry.agentId, status: "scheduled_retry", agentName: "Agent",
+      retryOfRunId: "old", scheduledRetryAt: null, scheduledRetryAttempt: 1, scheduledRetryReason: "transient_failure",
+    };
+    expect(target(retry.runId)).toEqual({ id: retry.runId, agentId: retry.agentId });
+    expect(target(retry.runId, scheduled)).toEqual({ id: retry.runId, agentId: retry.agentId });
+    expect(target(retry.runId, { ...scheduled, runId: "old" })).toBeNull();
+    expect(target(retry.runId, { ...scheduled, agentId: "other" })).toBeNull();
+    expect(target(retry.runId, { ...scheduled, status: "queued" })).toBeNull();
+    expect(target(null)).toBeNull();
+    expect(target("old")).toBeNull();
+    expect(scheduledRetryStopTarget(retry.runId, "other", null, [retry], undefined)).toBeNull();
+    expect(scheduledRetryStopTarget(retry.runId, retry.agentId, null, [{ ...retry, execution: null }], undefined)).toBeNull();
+    for (const status of ["queued", "running", "cancelled", "failed"]) {
+      const changed = { ...retry, status };
+      expect(scheduledRetryStopTarget(retry.runId, retry.agentId, null, [retry], [changed])).toBeNull();
+      expect(scheduledRetryStopTarget(retry.runId, retry.agentId, null, [retry], {
+        runs: [], omittedRecentRuns: [changed], hasEarlierRuns: true,
+      })).toBeNull();
+      expect(scheduledRetryStopTarget(retry.runId, retry.agentId, null, [changed], [retry])).toBeNull();
+    }
   });
 
   it("keeps a running turn ahead of queued work during a partial live refresh", () => {

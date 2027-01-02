@@ -55,6 +55,13 @@ Grok can accept a trigger without running the routine. [Grok routine triggers](h
 authenticated reply before choosing **Done**. This creates no task. Use
 **Save & exit** to preserve unfinished setup.
 
+Only **Copy routine instructions** supplies text for the saved webhook routine.
+**Copy connection instructions** and **Copy tool refresh prompt** are separate
+one-time chat requests. In Grok Desktop **Activity**, long paragraphs in the
+saved routine can appear cut off. If a sentence looks incomplete, compare it
+with the full routine prompt in Paperclip. A shortened preview does not tell
+you which instructions Grok ran.
+
 Manage the Bot from its agent's **Runtime** settings. This shows connection
 health, routine configuration, and verification. Model selection, local paths,
 and runtime tests are managed outside Paperclip. **Verify connection** starts a
@@ -93,19 +100,26 @@ while Grok is working on it. If the daily run limit holds the correction,
 Paperclip keeps the question with it and waits to publish the corrected answer
 until the hold clears. You don’t need to repeat the question.
 
-In personal chat, **Check Grok Bot connection** opens Runtime when a turn stays
-queued without a specific reason. A queue behind other work shows a place in line.
-In task or personal chat, **Waiting for Grok Bot** without a place in line means
-Paperclip offered the assignment and Grok has yet to accept it. A prolonged
-pickup wait adds **View Grok Bot connection**, which also opens Runtime.
+In task and personal chats, **Check Grok Bot setup** opens Runtime as soon
+as Paperclip reports that setup is pending or needs attention. If a turn
+stays queued for 30 seconds without a specific reason, use **Check Grok Bot
+connection**. A queue behind other work shows a place in line. If Paperclip
+is still preparing the run or confirming execution after 30 seconds,
+**View run details** opens that attempt.
+
+**Waiting for Grok Bot** without a place in line means Paperclip offered
+the assignment and Grok has yet to accept it. The timer shows the age of
+the offer. After 30 seconds on the current turn, **View Grok Bot connection**
+opens Runtime. An offer that arrives late does not restart the wait for help.
 Runtime shows the last connection check, mailbox update or revocation notice
 separately from the current assignment. Acknowledging a mailbox update confirms
 that the bot checked in. It can still be waiting to accept the assignment.
 Check the chat for the saved answer.
 
 Refreshing the chat restores the wait from the saved offer. Acceptance clears
-the pickup status. If the run is still **Working** a minute after it started,
-Paperclip shows the connection link. Personal chats and turns with a queued
+the pickup status. If the turn is still **Working** after 30 seconds,
+Paperclip shows the connection link. A correction that starts a new turn
+or a new attempt starts its own clock. Personal chats and turns with a queued
 message also remind you that you don’t need to resend it. Both survive a reload.
 The reminder and the link disappear when you stop that run or see its
 answer in a task or personal chat. The chat footer suggests checking
@@ -240,6 +254,9 @@ For a mailbox wake, set `includeAssignment` to true when the tool supports it
 to request an inline offer. A verified direct message from the pairing operator
 can include a compact offer even when this field is omitted. Set it to false
 to request a receipt without the offer. The webhook carries only references.
+If the run loses the task or starts stopping during the inbox lookup, the
+acknowledgment can succeed with `offerAvailable: false`. Stop without starting
+work, even if an earlier response included the assignment.
 If only the ID is returned, use `paperclip_grok_read`. Accept offered work
 with `paperclip_grok_accept` unless the offer explicitly supports accepting
 and answering together. When the Runner is connected,
@@ -289,8 +306,12 @@ fill in `arguments.summary` with the exact answer. Sending `satisfiedContract`
 claims the objective and every criterion for that revision are satisfied,
 with no remaining work, evidence or verification. Use this only when true.
 The supplied request ID is for finish. Paperclip derives stable acceptance
-and report IDs and checks the claim against the current offer. Clients can
-still send the full report and three IDs.
+and report IDs and checks the claim against the current offer. For new
+short replies, changing only the letter case of either UUID keeps the
+same operations. Always copy the original IDs on retry. Older releases
+used the UUID spelling to derive the operation IDs, so recovering an
+older reply can require the original spelling. Clients can still send
+the full report and three IDs.
 
 If the combined call returns `pending`, use `paperclip_grok_operation_status`
 with the assignment ID and the `requestId` from that receipt. Acceptance
@@ -300,8 +321,10 @@ call to continue. Stop when the finish succeeds. If an operation returns
 `unknown`, stop and reconcile that operation using its returned `requestId`.
 Do not replay an unknown operation.
 
-After a lost response, check the finish ID first. If no finish exists,
-repeat the identical call. A repeat of the short form without a feedback
+After a lost response, check the finish ID first. If operation status returns
+`operation_not_found` for that ID, repeat the identical call, including any
+correction and feedback receipt. A generic error cannot establish that the
+finish is missing. A repeat of the short form without a feedback
 receipt or cursor can also recover the recorded finish after settlement
 when all three operations match. After a definitive report rejection,
 use the separately accepted report flow with a new report ID. Never
@@ -468,7 +491,10 @@ tab. Retry does not clear a hold or verify the routine.
 
 New assignments remain in the durable queue while the Grok connection is
 unverified, revoked, or held for recovery. Readiness is checked before claiming
-a new run or allocating its Runner. Already-admitted session reconciliation
+a new run or allocating its Runner. If a recovery hold starts during preparation,
+Paperclip also blocks the new offer before it reaches the waiting Grok conversation,
+even when that conversation requested the work and needs no webhook.
+Already-admitted session reconciliation
 keeps its recorded authority; it does not gain permission to start new work.
 A configured AI connection pool selects its own provider. Its native tasks use
 the pool's normal admission checks and do not require an unused Grok connection.

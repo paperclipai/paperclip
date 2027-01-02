@@ -30,6 +30,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import {
   agents,
   companies,
+  completionContracts,
+  nativeRunResults,
+  workAssessments,
   createDb,
   environmentLeases,
   subscribeDatabaseWork,
@@ -48,6 +51,9 @@ import {
   getEmbeddedPostgresTestSupport,
   startEmbeddedPostgresTestDatabase,
 } from "../../__tests__/helpers/embedded-postgres.js";
+import { commitNativeStatusDecision } from "./status-decision-committer.js";
+import { NATIVE_STATUS_ARBITER_POLICY_VERSION } from "./status-arbiter.js";
+import { projectCommittedRun } from "./native-run-projection.js";
 import { invalidateNativeReplacementDiscovery, reconcileSafeNativeReplacements } from "./native-safe-replacement.js";
 import { reconcileAbandonedExecutionControl } from "../execution-control-reconciliation.js";
 const externalDatabaseUrl = process.env.PAPERCLIP_TEST_DATABASE_URL;
@@ -226,6 +232,90 @@ const support = externalDatabaseUrl
         }
       },
     );
+    it.each(["denied", "allowed", "unrelated", "uncommitted"] as const)(
+      "checks for a completed task retry before a late replacement decision (%s)", async mode => {
+        const source = await seed();
+        const finishedAt = new Date(Date.now() - 60_000);
+        await db.update(heartbeatRuns).set({ finishedAt, errorCode: "provider_transport_failed" })
+          .where(eq(heartbeatRuns.id, source.runId));
+        await db.update(nativeRunFinalizations).set({ failureCode: "provider_transport_failed", failureDetail: {} })
+          .where(eq(nativeRunFinalizations.runId, source.runId));
+        if (mode !== "allowed") await db.insert(environmentLeases).values({ companyId: source.companyId,
+          issueId: source.issueId, heartbeatRunId: source.runId, provider: "fake-sandbox", providerLeaseId: "sandbox-1",
+          status: "released", releasedAt: finishedAt, cleanupStatus: "success" });
+        const retryId = randomUUID();
+        const retire = vi.fn(() => true);
+        // The retry completes after discovery, before the sweeper locks the task.
+        const verifyStoppedSession = async () => {
+          await db.insert(heartbeatRuns).values({ id: retryId, companyId: source.companyId, agentId: source.agentId,
+            nativeIssueId: source.issueId, runtimeMode: "native", status: "succeeded",
+            nativePhase: mode === "uncommitted" ? "applied" : "committed",
+            startedAt: new Date(finishedAt.getTime() + 1000), finishedAt: new Date(),
+            contextSnapshot: { issueId: source.issueId, taskRetryRequestId: randomUUID(),
+              previousRunId: mode === "unrelated" ? randomUUID() : source.runId } });
+          return mode === "allowed" ? { evidence: {}, retire } : null;
+        };
+        invalidateNativeReplacementDiscovery(db);
+        await reconcileSafeNativeReplacements(db, new Date(), { verifyStoppedSession });
+        const [decision] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
+        if (mode === "unrelated" || mode === "uncommitted") {
+          expect(decision!.failureDetail?.replacementDenied).toBe("provider_failure_meaning_unverified");
+          expect(await getExecutionBlocker(db, source.companyId, source.issueId)).not.toBeNull();
+          return;
+        }
+        expect(decision!.failureDetail).toMatchObject({ successorRunId: retryId, reason: "completed_explicit_retry" });
+        invalidateNativeReplacementDiscovery(db);
+        await reconcileSafeNativeReplacements(db);
+        expect(retire).not.toHaveBeenCalled();
+        expect(await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.retryOfRunId, source.runId))).toHaveLength(0);
+        expect(await getExecutionBlocker(db, source.companyId, source.issueId)).toBeNull();
+      },
+    );
+    it.each(["running", "failed"] as const)("waits for a %s retry between its task decision and run projection before a late replacement", async status => {
+      const source = await seed();
+      const { companyId, issueId, agentId } = source;
+      const finishedAt = new Date(Date.now() - 60_000);
+      await db.update(heartbeatRuns).set({ finishedAt, errorCode: "provider_transport_failed" })
+        .where(eq(heartbeatRuns.id, source.runId));
+      await db.update(nativeRunFinalizations).set({ failureCode: "provider_transport_failed", failureDetail: {} })
+        .where(eq(nativeRunFinalizations.runId, source.runId));
+      await db.insert(environmentLeases).values({ companyId, issueId, heartbeatRunId: source.runId,
+        provider: "fake-sandbox", providerLeaseId: "sandbox-1", status: "released", releasedAt: finishedAt, cleanupStatus: "success" });
+      const runId = randomUUID(), contractId = randomUUID(), resultId = randomUUID(), assessmentId = randomUUID();
+      await db.insert(completionContracts).values({ id: contractId, companyId, issueId, revision: 1,
+        schemaVersion: "paperclip.completion-contract.v1", policyVersion: "test", risk: "standard",
+        completionAuthority: "server_arbiter", incompleteCriteriaPolicy: "preserve_non_terminal",
+        contractJson: {}, canonicalSha256: "contract", createdByActorType: "system", createdByActorId: "test" });
+      const [retry] = await db.insert(heartbeatRuns).values({ id: runId, companyId, agentId, nativeIssueId: issueId,
+        runtimeMode: "native", status, startedAt: new Date(), completionContractId: contractId,
+        completionContractSha256: "contract", contextSnapshot: { issueId, taskRetryRequestId: randomUUID(),
+          previousRunId: source.runId } }).returning();
+      await db.insert(nativeRunResults).values({ id: resultId, companyId, issueId, runId, completionContractId: contractId,
+        schemaStatus: "accepted", serverFingerprint: "result", canonicalSha256: "result",
+        resultJson: { terminal: { runTerminalState: "succeeded", turnTerminalState: "completed" } } });
+      const [task] = await db.select().from(issues).where(eq(issues.id, issueId));
+      await db.insert(workAssessments).values({ id: assessmentId, companyId, issueId, runId, contractId, resultId,
+        triggerKind: "native_result", triggerActorCompanyId: companyId, priorIssueStatus: "in_progress",
+        priorStatusVersion: task!.statusVersion, policyVersion: "test", assessmentJson: {}, inputDigest: "assessment" });
+      await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "arbitrating", resultId });
+      await commitNativeStatusDecision({ db, companyId, issueId, runId, assessmentId, priorStatus: "in_progress",
+        priorStatusVersion: task!.statusVersion, priorDecisionId: task!.lastStatusDecisionId,
+        decision: { policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION, statusAction: "in_review", toStatus: "in_review",
+          reasonCode: "retry_review_test", unblockDescriptor: null, effects: [] } });
+      // Stop at native.finalize.after_decision_before_projection.
+      expect((await db.select().from(issues).where(eq(issues.id, issueId)))[0]?.status).toBe("in_review");
+      invalidateNativeReplacementDiscovery(db);
+      await reconcileSafeNativeReplacements(db);
+      expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+      const [pending] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
+      expect(pending!.failureDetail?.successorRunId).toBeUndefined();
+      await projectCommittedRun({ db, run: retry!, coordinator: { issueId, resultId } });
+      invalidateNativeReplacementDiscovery(db);
+      await reconcileSafeNativeReplacements(db);
+      const [decision] = await db.select().from(nativeRunFinalizations).where(eq(nativeRunFinalizations.runId, source.runId));
+      expect(decision!.failureDetail?.successorRunId).toBe(runId);
+      expect(await getExecutionBlocker(db, companyId, issueId)).toBeNull();
+    });
     it.each(["remote_sandbox", "remote_unconfirmed_action", "remote_completed_action", "remote_started_only_action",
       "remote_failed_exit_action", "local_codex", "unknown_provider"] as const)(
       "continues a transport failure whose stop can never be proven locally without waiting for a person (%s)",

@@ -42,6 +42,7 @@ import {
   hydrateCompanyRecordDetailInTx,
   loadActiveColumnsForDatabase,
 } from "./records-hydrate.js";
+import { isGenerationCurrent } from "./records-generation.js";
 import {
   flushCoordinationUnblocksAfterRecordTx,
   onRecordPatchedInTx,
@@ -355,7 +356,7 @@ export async function assertCanUploadToRecord(params: {
 
   if (
     expectedGeneration !== undefined &&
-    recordRow.generation !== expectedGeneration
+    !(await isGenerationCurrent(db, recordRow, expectedGeneration))
   ) {
     const currentDetail = await hydrateCompanyRecordDetailInTx({
       tx: db,
@@ -424,7 +425,7 @@ export async function attachUploadedAssetToRecord(params: {
 
     if (
       expectedGeneration !== undefined &&
-      recordRow.generation !== expectedGeneration
+      !(await isGenerationCurrent(tx, recordRow, expectedGeneration))
     ) {
       const currentDetail = await hydrateCompanyRecordDetailInTx({
         tx,
@@ -785,7 +786,7 @@ export async function removeAttachmentFromRecord(params: {
 
     if (
       expectedGeneration !== undefined &&
-      recordRow.generation !== expectedGeneration
+      !(await isGenerationCurrent(tx, recordRow, expectedGeneration))
     ) {
       const currentDetail = await hydrateCompanyRecordDetailInTx({
         tx,

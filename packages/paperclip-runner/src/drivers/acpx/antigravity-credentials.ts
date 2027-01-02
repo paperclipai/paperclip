@@ -35,7 +35,8 @@ export async function stageManagedAntigravityCredential(input: {
   retainRefresh?: () => boolean;
 }): Promise<AcpxProviderLifetimeLease> {
   const source = input.environment ?? {};
-  const inline = source[ANTIGRAVITY_AUTH_ENV];
+  const rawInline = source[ANTIGRAVITY_AUTH_ENV];
+  const inline = typeof rawInline === "string" && rawInline.trim().length > 0 ? rawInline : undefined;
   const key = source.GEMINI_API_KEY?.trim();
   if (Boolean(inline) === Boolean(key)) throw new Error("Antigravity requires exactly one selected runtime credential");
   const canonical = inline ? sanitizeAntigravityCredential(inline) : undefined;

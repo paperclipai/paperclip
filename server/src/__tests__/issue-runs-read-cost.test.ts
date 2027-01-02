@@ -1,12 +1,26 @@
 import { randomUUID } from "node:crypto";
 import express from "express";
 import request from "supertest";
-import { sql } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { activityLog, agents, applyPendingMigrations, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import {
+  activityLog,
+  agents,
+  applyPendingMigrations,
+  companies,
+  createDb,
+  heartbeatRunEvents,
+  heartbeatRuns,
+  issues,
+} from "@paperclipai/db";
 import { errorHandler } from "../middleware/index.js";
 import { activityRoutes } from "../routes/activity.js";
 import { activityService } from "../services/activity.js";
+import {
+  queryWorkPreviewsForRuns,
+  runWorkPreview,
+  type WorkMark,
+} from "../services/heartbeat/run-work-preview.js";
 import { resolveExternalTestDatabaseUrl } from "./helpers/external-test-database.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 
@@ -16,6 +30,9 @@ type Plan = {
   "Node Type"?: string;
   "Relation Name"?: string;
   "Index Name"?: string;
+  "Function Name"?: string;
+  "One-Time Filter"?: string;
+  Alias?: string;
   "Actual Rows": number;
   "Actual Loops": number;
   "Shared Hit Blocks"?: number;
@@ -707,6 +724,211 @@ describe.skipIf(!support.supported)("issue runs read cost", () => {
         ).toBe(false);
         expect(totalBuffers, `${label} (${mode}) buffers=${totalBuffers}`).toBeLessThan(maxBuffers);
       }
+    }
+  }, 60_000);
+
+  async function explainWorkPreviewPlan(query: string, parameters: unknown[], mode: "auto" | "force_generic_plan"): Promise<Plan> {
+    return await db.$client.begin(async (tx) => {
+      await tx.unsafe(`SET LOCAL plan_cache_mode = ${mode}`);
+      if (mode === "force_generic_plan") {
+        const stmtName = `plan_${randomUUID().replace(/-/g, "").slice(0, 12)}`;
+        try {
+          await tx.unsafe(`PREPARE ${stmtName} AS ${query}`);
+          const [meta] = await tx`select parameter_types::text[] as parameter_types from pg_prepared_statements where name = ${stmtName}`;
+          const paramTypes = (meta?.parameter_types as string[] | undefined) ?? [];
+          const argsSql = parameters.map((val, idx) => {
+            const typ = paramTypes[idx] ?? "text";
+            if (val === null || val === undefined) return `NULL::${typ}`;
+            if (val instanceof Date) return `'${val.toISOString()}'::${typ}`;
+            if (Array.isArray(val)) return `ARRAY[${val.map((v) => `'${String(v).replace(/'/g, "''")}'`).join(",")}]::${typ}`;
+            return `'${String(val).replace(/'/g, "''")}'::${typ}`;
+          }).join(", ");
+          const execSql = parameters.length > 0 ? `EXECUTE ${stmtName}(${argsSql})` : `EXECUTE ${stmtName}`;
+          const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${execSql}`);
+          return (Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: Plan }>)[0]!.Plan;
+        } finally {
+          await tx.unsafe(`DEALLOCATE ${stmtName}`).catch(() => {});
+        }
+      }
+      const rows = await tx.unsafe(`EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ${query}`, parameters as never[]);
+      return (Object.values(rows[0] as Record<string, unknown>)[0] as Array<{ Plan: Plan }>)[0]!.Plan;
+    });
+  }
+
+  async function seedBulkWorkPreviewEvents(input: {
+    companyId: string; agentId: string; bulkRunIds: readonly string[]; eventsPerRun: number; largeOutputBlob: string;
+  }) {
+    const { companyId, agentId, bulkRunIds, eventsPerRun, largeOutputBlob } = input;
+    await db.execute(sql`
+      insert into heartbeat_run_events (company_id, run_id, agent_id, seq, event_type, payload)
+      select ${companyId}::uuid, r.run_id, ${agentId}::uuid, g,
+        case when g % 3 = 1 then 'tool.execution.started' when g % 3 = 2 then 'tool.execution.completed' else 'item.completed' end,
+        case
+          when g % 3 = 1 then jsonb_build_object('prpEvent', jsonb_build_object(
+            'schema', 'paperclip.prp.event.v1', 'schemaVersion', 1, 'runId', r.run_id::text,
+            'emittedAt', '2026-06-01T00:00:01.000Z', 'eventType', 'tool.execution.started',
+            'payload', jsonb_build_object('schema', 'paperclip.tool.execution.v1', 'executionId', 'exec-' || g::text, 'transport', 'process', 'operation', 'read', 'target', 'src/index.ts')
+          ))
+          when g % 3 = 2 then jsonb_build_object('prpEvent', jsonb_build_object(
+            'schema', 'paperclip.prp.event.v1', 'schemaVersion', 1, 'runId', r.run_id::text,
+            'emittedAt', '2026-06-01T00:00:02.000Z', 'eventType', 'tool.execution.completed',
+            'payload', jsonb_build_object('schema', 'paperclip.tool.execution.v1', 'executionId', 'exec-' || (g - 1)::text, 'transport', 'process', 'operation', 'read', 'target', 'src/index.ts', 'output', ${largeOutputBlob}::text)
+          ))
+          else jsonb_build_object('prpEvent', jsonb_build_object(
+            'schema', 'paperclip.prp.event.v1', 'schemaVersion', 1, 'runId', r.run_id::text,
+            'emittedAt', '2026-06-01T00:00:03.000Z', 'eventType', 'item.completed',
+            'payload', jsonb_build_object('item', jsonb_build_object('type', 'tool_result', 'tool_use_id', 'tu-' || g::text, 'name', 'Grep', 'text', ${largeOutputBlob}::text))
+          ))
+        end
+      from unnest(${sql.param([...bulkRunIds])}::uuid[]) as r(run_id)
+      cross join generate_series(1, ${eventsPerRun}) g
+    `);
+  }
+
+  async function seedParityWorkPreviewEvents(
+    companyId: string, agentId: string, parityRunId: string,
+  ): Promise<{ expectedMarks: WorkMark[]; itemObjectEventCount: number }> {
+    const mkEv = (seq: number, eventType: string, emittedAt: string, payload: Record<string, unknown>, itemId?: string) => ({
+      companyId, runId: parityRunId, agentId, seq, eventType,
+      payload: { prpEvent: { schema: "paperclip.prp.event.v1", schemaVersion: 1, runId: parityRunId, emittedAt, ...(itemId ? { itemId } : {}), eventType, payload } },
+    });
+    await db.insert(heartbeatRunEvents).values([
+      mkEv(1, "research.started", "2026-06-01T01:00:01.000Z", { schema: "paperclip.research.v1", researchId: "r-1" }),
+      mkEv(2, "research.completed", "2026-06-01T01:00:02.000Z", { schema: "paperclip.research.v1", researchId: "r-1" }),
+      mkEv(3, "terminal.input.sent", "2026-06-01T01:00:03.000Z", { schema: "paperclip.terminal.input_sent.v1", executionId: "term-1" }),
+      mkEv(4, "memory.citation.referenced", "2026-06-01T01:00:04.000Z", { schema: "paperclip.memory.citation.v1", citationId: "cit-1" }),
+      mkEv(5, "plan.updated", "2026-06-01T01:00:05.000Z", { schema: "paperclip.plan.updated.v1", planId: "plan-1" }),
+      mkEv(6, "plan.updated", "2026-06-01T01:00:06.000Z", { schema: "paperclip.plan.updated.v1", planId: "" }),
+      mkEv(7, "verification.recorded", "2026-06-01T01:00:07.000Z", { name: "pnpm test" }, "ver-1"),
+      mkEv(8, "item.completed", "2026-06-01T01:00:08.000Z", { kind: "verification", id: "ver-2", name: "typecheck" }),
+      mkEv(9, "item.completed", "2026-06-01T01:00:09.000Z", { kind: "reasoning", id: "reas-empty", text: "   " }),
+      mkEv(10, "item.completed", "2026-06-01T01:00:10.000Z", { kind: "reasoning", id: "reas-ok", text: "Thinking through plan" }),
+      mkEv(11, "item.completed", "2026-06-01T01:00:11.000Z", { channel: "commentary", item: { id: "comm-ok", name: "Update", text: "Checking logs" } }),
+      mkEv(12, "tool.execution.started", "2026-06-01T01:00:12.000Z", { schema: "paperclip.tool.execution.v1", executionId: "p-list", transport: "process", operation: "list", target: "src" }),
+      mkEv(13, "tool.execution.started", "2026-06-01T01:00:13.000Z", { schema: "paperclip.tool.execution.v1", executionId: "p-bash", transport: "process", operation: "read", target: "" }),
+      mkEv(14, "item.started", "2026-06-01T01:00:14.000Z", { item: { type: "tool_use", id: "fin-1", name: "paperclip_finish" } }),
+    ]);
+
+    return {
+      itemObjectEventCount: 2,
+      expectedMarks: [
+        { at: "2026-06-01T01:00:01.000Z", kind: "progress", name: "research" },
+        { at: "2026-06-01T01:00:03.000Z", kind: "tool", name: "terminal" },
+        { at: "2026-06-01T01:00:04.000Z", kind: "tool", name: "memory" },
+        { at: "2026-06-01T01:00:05.000Z", kind: "progress", name: "plan" },
+        { at: "2026-06-01T01:00:07.000Z", kind: "check", name: "pnpm test" },
+        { at: "2026-06-01T01:00:08.000Z", kind: "check", name: "typecheck" },
+        { at: "2026-06-01T01:00:10.000Z", kind: "progress", name: null },
+        { at: "2026-06-01T01:00:11.000Z", kind: "progress", name: "Update" },
+        { at: "2026-06-01T01:00:12.000Z", kind: "tool", name: "Glob" },
+        { at: "2026-06-01T01:00:13.000Z", kind: "tool", name: "Bash" },
+      ],
+    };
+  }
+
+  it("eliminates foldable-activity Values Scan loops and gates item/activity extraction in queryWorkPreviewsForRuns and runWorkPreview", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    await db.insert(companies).values({ id: companyId, name: "WorkPreviewPerfCo", issuePrefix: "WPP" });
+    await db.insert(agents).values({
+      id: agentId,
+      companyId,
+      name: "PreviewAgent",
+      role: "engineer",
+      status: "active",
+      adapterType: "codex_local",
+      adapterConfig: {},
+      runtimeConfig: {},
+      permissions: {},
+    });
+    const [task] = await db.insert(issues).values({
+      companyId,
+      title: "Task with 60 runs and large tool_result / output payloads",
+      status: "in_progress",
+      assigneeAgentId: agentId,
+    }).returning();
+
+    const totalRuns = 60;
+    const bulkRunCount = totalRuns - 1;
+    const eventsPerBulkRun = 15;
+    const itemObjectEventsPerBulkRun = eventsPerBulkRun / 3;
+
+    const runRows = await db.insert(heartbeatRuns).values(
+      Array.from({ length: totalRuns }, (_, idx) => ({
+        companyId,
+        agentId,
+        issueId: task!.id,
+        nativeIssueId: task!.id,
+        runtimeMode: "native" as const,
+        status: "succeeded",
+        createdAt: new Date(Date.UTC(2026, 5, 1, 0, idx, 0)),
+      })),
+    ).returning({ id: heartbeatRuns.id });
+    const runIds = runRows.map((r) => r.id);
+    const bulkRunIds = runIds.slice(0, bulkRunCount);
+    const parityRunId = runIds[bulkRunCount]!;
+
+    await seedBulkWorkPreviewEvents({
+      companyId,
+      agentId,
+      bulkRunIds,
+      eventsPerRun: eventsPerBulkRun,
+      largeOutputBlob: makeIncompressibleBlob(16),
+    });
+    const { expectedMarks, itemObjectEventCount } = await seedParityWorkPreviewEvents(
+      companyId,
+      agentId,
+      parityRunId,
+    );
+    const expectedMaxItemRecordScans = bulkRunCount * itemObjectEventsPerBulkRun + itemObjectEventCount;
+    const totalPreviewEvents = bulkRunCount * eventsPerBulkRun + 14;
+
+    await db.execute(sql`analyze heartbeat_runs, heartbeat_run_events`);
+
+    queries.length = 0;
+    capture = true;
+    const batchPreviews = await queryWorkPreviewsForRuns(db, companyId, runIds);
+    capture = false;
+
+    const previewQueries = queries.filter((q) => /from heartbeat_run_events/i.test(q.query));
+    expect(previewQueries).toHaveLength(1);
+
+    const [inlineRow] = await db
+      .select({ preview: runWorkPreview })
+      .from(heartbeatRuns)
+      .where(eq(heartbeatRuns.id, parityRunId));
+    expect(batchPreviews.get(parityRunId)).toEqual(expectedMarks);
+    expect(inlineRow?.preview).toEqual(expectedMarks);
+
+    for (const mode of ["auto", "force_generic_plan"] as const) {
+      const plan = await explainWorkPreviewPlan(
+        previewQueries[0]!.query,
+        previewQueries[0]!.parameters,
+        mode,
+      );
+      const nodes = collectPlanNodes(plan);
+      expect(
+        nodes.some((node) => node["Node Type"] === "Values Scan"),
+        `unexpected Values Scan in queryWorkPreviewsForRuns under ${mode}`,
+      ).toBe(false);
+
+      // The gated item `jsonb_to_record` Function Scan lives under a Result node with a One-Time Filter,
+      // so its loop count is bounded by the fixture's `item`-object events (297), well below totalPreviewEvents (899).
+      const gatedResultNodes = nodes.filter(
+        (node) =>
+          node["Node Type"] === "Result" &&
+          typeof node["One-Time Filter"] === "string" &&
+          node["One-Time Filter"].includes("item"),
+      );
+      expect(gatedResultNodes.length, `expected Result One-Time Filter on item lateral under ${mode}`).toBeGreaterThan(0);
+      const gatedFnScans = gatedResultNodes.flatMap((resultNode) =>
+        collectPlanNodes(resultNode).filter(
+          (child) => child["Node Type"] === "Function Scan" && child["Function Name"] === "jsonb_to_record",
+        ),
+      );
+      expect(gatedFnScans.length, `expected jsonb_to_record Function Scan under gated Result under ${mode}`).toBe(1);
+      expect(gatedFnScans[0]!["Actual Loops"]).toBeLessThanOrEqual(expectedMaxItemRecordScans);
+      expect(expectedMaxItemRecordScans).toBeLessThan(totalPreviewEvents / 2);
     }
   }, 60_000);
 });

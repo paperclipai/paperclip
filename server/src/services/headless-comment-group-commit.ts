@@ -28,6 +28,7 @@ import {
   createAdaptiveCompanyBatcher,
   type PendingEntry,
 } from "./adaptive-company-batcher.js";
+import { prepareIssueCommentInsert } from "./issue-comment-writes.js";
 import { forEachPostCommitSafely } from "./headless-board-events-write.js";
 import {
   appendBoardEvents,
@@ -87,10 +88,11 @@ async function runCoalescedCommentsBatch(
         new Set(entries.map((e) => e.item.targetIssue.id)),
       ).sort();
 
+      const issueFields = { id: issues.id, kvLabels: issues.kvLabels, xid: sql<string>`pg_current_xact_id()::text` };
       const lockedIssues =
         distinctIssueIds.length === 1
           ? await tx
-              .select({ id: issues.id, kvLabels: issues.kvLabels })
+              .select(issueFields)
               .from(issues)
               .where(
                 and(
@@ -100,7 +102,7 @@ async function runCoalescedCommentsBatch(
               )
               .for("no key update")
           : await tx
-              .select({ id: issues.id, kvLabels: issues.kvLabels })
+              .select(issueFields)
               .from(issues)
               .where(
                 and(
@@ -189,8 +191,10 @@ async function runCoalescedCommentsBatch(
           );
       }
 
-      const insertedRows = await tx
-        .insert(issueComments)
+      const firstXid = lockedIssues[0]?.xid;
+      if (firstXid) primeDatabaseWorkTransactionId(tx, firstXid);
+      const insertComments = await prepareIssueCommentInsert(tx, companyId);
+      const insertedRows = await insertComments
         .values(
           plannedComments.map(({ entry: { item }, commentId, createdAt }) => ({
             id: commentId,
@@ -221,7 +225,6 @@ async function runCoalescedCommentsBatch(
           schemaBlocks: issueComments.schemaBlocks,
           noSync: issueComments.noSync,
           createdAt: issueComments.createdAt,
-          xid: sql<string>`pg_current_xact_id()::text`,
         });
 
       // A person's first message in a chat counts as the chat starting. The
@@ -244,11 +247,6 @@ async function runCoalescedCommentsBatch(
       }
 
       const insertedById = new Map(insertedRows.map((row) => [row.id, row]));
-      const firstXid = insertedRows[0]?.xid;
-      if (firstXid) {
-        primeDatabaseWorkTransactionId(tx, firstXid);
-      }
-
       await touchChannelsLastActivity(
         tx,
         plannedComments.map((p) => p.entry.item.targetIssue.channelId),

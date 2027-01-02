@@ -477,6 +477,16 @@ export async function selectPriorityCandidatePage(
             MAX(priority_rank)::int AS max_rank
           FROM seed_top
         ),
+        other_priority_meta AS MATERIALIZED (
+          SELECT EXISTS (
+            SELECT 1
+            FROM ${issues}
+            WHERE (SELECT seed_cnt FROM boundary_meta) < ${pageWindowSql}
+              AND ${whereClause}
+              AND ${OTHER_PRIORITY_BUCKET_CONDITION}
+            LIMIT 1
+          ) AS has_other_priority
+        ),
         cutoff AS MATERIALIZED (
           SELECT MIN(canonical_at) AS t_cutoff
           FROM seed_top
@@ -698,6 +708,7 @@ export async function selectPriorityCandidatePage(
         (SELECT logs_complete FROM overflow_flags) AS logs_complete,
         (SELECT comment_watermark_us FROM overflow_flags) AS comment_watermark_us,
         (SELECT log_watermark_us FROM overflow_flags) AS log_watermark_us,
+        (SELECT has_other_priority FROM other_priority_meta) AS has_other_priority,
         s.priority_rank,
         s.id,
         s.updated_at_us,
@@ -716,6 +727,7 @@ export async function selectPriorityCandidatePage(
         true AS logs_complete,
         null::bigint AS comment_watermark_us,
         null::bigint AS log_watermark_us,
+        false AS has_other_priority,
         e.priority_rank,
         e.id,
         e.updated_at_us,
@@ -734,6 +746,7 @@ export async function selectPriorityCandidatePage(
         (SELECT logs_complete FROM overflow_flags) AS logs_complete,
         (SELECT comment_watermark_us FROM overflow_flags) AS comment_watermark_us,
         (SELECT log_watermark_us FROM overflow_flags) AS log_watermark_us,
+        false AS has_other_priority,
         o.priority_rank,
         o.id,
         o.updated_at_us,
@@ -742,13 +755,35 @@ export async function selectPriorityCandidatePage(
         o.latest_comment_at,
         o.latest_log_at
       FROM overflow_extra_in_bucket o
+      UNION ALL
+      SELECT
+        'meta'::text AS row_kind,
+        0::int AS seed_cnt,
+        null::int AS max_rank,
+        0::int AS remaining_cnt,
+        true AS comments_complete,
+        true AS logs_complete,
+        null::bigint AS comment_watermark_us,
+        null::bigint AS log_watermark_us,
+        (SELECT has_other_priority FROM other_priority_meta) AS has_other_priority,
+        0::int AS priority_rank,
+        ''::text AS id,
+        0::bigint AS updated_at_us,
+        0::bigint AS canonical_at_us,
+        '1970-01-01T00:00:00Z'::text AS canonical_at_iso,
+        null::timestamptz AS latest_comment_at,
+        null::timestamptz AS latest_log_at
+      WHERE (SELECT seed_cnt FROM boundary_meta) = 0
     `),
   );
 
   const seedRows: PriorityRankedRow[] = [];
   const inlineExtraRows: PriorityRankedRow[] = [];
   const overflowExtraRows: PriorityRankedRow[] = [];
+  let hasOtherPriority = false;
   for (const row of rawRows) {
+    if (row.has_other_priority) hasOtherPriority = true;
+    if (row.row_kind === "meta") continue;
     const ranked: PriorityRankedRow = {
       priorityRank: Number(row.priority_rank),
       ...toRankedRow(row),
@@ -764,27 +799,29 @@ export async function selectPriorityCandidatePage(
 
   if (seedRows.length < pageWindow) {
     seedRows.sort(comparePriorityCandidate);
-    const seenIds = new Set(seedRows.map((row) => row.id));
-    const remaining = pageWindow - seedRows.length;
-    const excludeCollected = seenIds.size > 0
-      ? [sql`NOT (${issues.id} = ANY(${sql.param([...seenIds])}::uuid[]))`]
-      : [];
-    const otherRows = await selectUpdatedCandidatePage(db, {
-      companyId,
-      baseConditions: [...baseConditions, OTHER_PRIORITY_BUCKET_CONDITION, ...excludeCollected],
-      limit: remaining,
-      offset: 0,
-      hasNarrowFilter: true,
-    });
     const combined: IssueUpdatedCandidate[] = seedRows.map((row) => ({
       id: row.id,
       latestCommentAt: row.latestCommentAt,
       latestLogAt: row.latestLogAt,
     }));
-    for (const row of otherRows) {
-      if (seenIds.has(row.id)) continue;
-      seenIds.add(row.id);
-      combined.push(row);
+    if (hasOtherPriority) {
+      const seenIds = new Set(seedRows.map((row) => row.id));
+      const remaining = pageWindow - seedRows.length;
+      const excludeCollected = seenIds.size > 0
+        ? [sql`NOT (${issues.id} = ANY(${sql.param([...seenIds])}::uuid[]))`]
+        : [];
+      const otherRows = await selectUpdatedCandidatePage(db, {
+        companyId,
+        baseConditions: [...baseConditions, OTHER_PRIORITY_BUCKET_CONDITION, ...excludeCollected],
+        limit: remaining,
+        offset: 0,
+        hasNarrowFilter: true,
+      });
+      for (const row of otherRows) {
+        if (seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
+        combined.push(row);
+      }
     }
     return combined.slice(offset, offset + limit);
   }

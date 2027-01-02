@@ -3,6 +3,8 @@ import { useProjectChatLaneSlot } from "@/components/project-chat/project-chat-f
 import { useProjectChatRecipient } from "@/components/project-chat/project-chat-room";
 import { isReplyResult } from "@/lib/reply-result";
 import { DuetRunPickup } from "./DuetRunPickup";
+import { ProviderStopGuidance, providerStopCause } from "./ProviderStopGuidance";
+import { grokChatWait } from "./task-chat/grok-chat-wait";
 import { DotChatApprovalHint, DotRunPickup } from "./DotRunPickup";
 import { MuseRunPickup } from "./MuseRunPickup";
 import { compactWorkLabel } from "./task-chat/TaskChatRunnerTimeline";
@@ -239,6 +241,7 @@ import { Button } from "@/components/ui/button";
 import { useIssuePlanDocument } from "@/hooks/useIssuePlanDocument";
 import { isRedundantAiRecoveryNotice, latestSameRunHandoffTimestamp } from "@/lib/issue-chat-messages";
 import { isLiveIssueRun, isTerminalIssueStatus } from "@/lib/liveIssueIds";
+import { musePickupPauseReason } from "@/lib/muse-offer";
 import {
   resolveTaskChatBlockers,
   resolveTaskChatLiveWork,
@@ -524,6 +527,7 @@ function resolvedWithoutUserFacingResponse(value: unknown): boolean {
 }
 
 export type TaskChatThreadProps = ComponentProps<typeof IssueChatThread> & {
+  onStopScheduledRetry?: () => Promise<void>;
   issueReviewPolicy?: Issue["reviewPolicy"];
   issueUpdatedAt?: Date | string;
   conversationMode?: boolean;
@@ -853,6 +857,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     currentUserId,
     onAdd,
     onCancelRun,
+    onStopScheduledRetry,
     stopPending,
     stopScope,
     issueWorkMode = "standard",
@@ -2395,7 +2400,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
       if (sourceHasLegacyStop) {
         settledRunIds.add(source.id);
         const code = meta?.errorCode ?? "native_runner_process_exited";
-        const retryDetail = meta?.scheduledRetryAt
+        const retryDetail = props.scheduledRetry?.status === "scheduled_retry" && props.scheduledRetry.retryOfRunId === source.id
           ? "Retry scheduled automatically."
           : canRetryFailedRun
             ? "You can retry this message now."
@@ -2944,6 +2949,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     props.interruption,
     statusRelevance,
     canRetryFailedRun,
+    props.scheduledRetry,
     interactions,
     runs,
     liveRun,
@@ -3226,19 +3232,19 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const musePickupClosed = waitingForProvider
     && (liveRun?.execution?.cause === "muse_offer_expiring" || liveRun?.execution?.cause === "muse_claimed");
   const delayedExternalPickup = waitingForProvider && !!externalProvider && !musePickupClosed;
-  const museOfferHeld = delayedExternalPickup && externalProvider === "muse" && liveRun?.execution?.cause === "muse_offer_held";
-  const museOfferPresented = liveRun?.execution?.cause === "muse_offer_presented";
+  const musePause = musePickupPauseReason(liveRun?.execution?.cause);
   const workingGrok = externalProvider === "grok_bot" && tailStatus === "running" && liveRun?.execution?.phase === "working";
+  const grokWait = externalProvider === "grok_bot" && tailAgent && liveRun?.agentId === tailAgent.id
+    ? grokChatWait(liveRun, agentRouteRef(tailAgent), tailSegmentStartMs ?? null) : null;
   const usesConnectionRouter = !!externalProvider && aiConnectionRouterBindingSchema.safeParse(tailAgent?.runtimeConfig?.aiConnection).success;
   const workingDot = externalProvider === "openai_dot" && conversationMode && tailStatus === "running"
     && liveRun?.adapterType === "paperclip_runner" && liveRun.execution?.phase === "working"
     && connectionStatus === "online" && !usesConnectionRouter;
   const queuedMuseConnection = tailStatus === "queued" && externalProvider === "muse"
     && (liveRun?.execution?.cause === "muse_receiver_wait" || liveRun?.execution?.cause === "muse_stop_wait");
-  const queuedExternalChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection
-    && (externalProvider === "grok_bot" || externalProvider === "muse");
+  const queuedMuseChat = conversationMode && tailStatus === "queued" && !queuedMuseConnection && externalProvider === "muse";
   const providerLabel = externalProvider && PICKUP_PROVIDER_NAMES[externalProvider];
-  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedExternalChat || workingGrok)
+  const externalWaitAction = tailAgent && (delayedExternalPickup || queuedMuseConnection || queuedMuseChat || grokWait)
     && !usesConnectionRouter
     ? <>
         {workingGrok && (conversationMode || queuedMessageQueue) && (
@@ -3249,7 +3255,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
               : null}
           </span>
         )}
-        {externalProvider === "muse" && queuedExternalChat && (
+        {queuedMuseChat && (
           <span className="text-xs text-muted-foreground">Paperclip queued your message. No need to resend it.</span>
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && (
@@ -3259,28 +3265,28 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         )}
         {queuedMuseConnection && liveRun?.execution?.cause === "muse_receiver_wait" && liveRun.execution.museDetectorOverdue
           && liveRun.execution.phase === "queued" && liveRun.status === "queued" && !liveRun.startedAt
-          && !conversationMode && issueStatus === "todo" && !stoppingTail
+          && (conversationMode || issueStatus === "todo") && !stoppingTail
           && connectionStatus === "online" && companyId && issueId && currentUserId
-          && (!liveRun.issueId || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
+          && (liveRun.issueId == null || liveRun.issueId === issueId) && liveRun.agentId === tailAgent.id
           && issueAssigneeAgentId === tailAgent.id && tailAgent.companyId === companyId && (
           <MuseRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id}
             agentName={tailAgent.name} runId={liveRun.id} userId={currentUserId}
             agentStatus={tailAgent.status} agentUpdatedAtMs={toMs(tailAgent.updatedAt)}
-            issueUpdatedAtMs={toMs(props.issueUpdatedAt)} />
+            issueUpdatedAtMs={toMs(props.issueUpdatedAt)} conversationMode={conversationMode} />
         )}
         {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
           <span className="text-xs text-muted-foreground">
-            {museOfferHeld ? "Check the notice in " : museOfferPresented
-              ? "Automatic pickup is paused. Paperclip can’t confirm delivery. Check "
+            {musePause === "held" ? "Check the notice in " : musePause === "presented"
+              ? "Paperclip can’t confirm delivery. Don’t repeat pickup. Check "
               : "Muse has not accepted this assignment yet. Check "}
             <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
               Muse’s main chat
             </a>
-            {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : museOfferPresented
-              ? " for the original request or a review notice. If the response was lost, ask Muse to inspect the original offer without accepting it. If unsure, use Stop."
+            {musePause === "held" ? ". To cancel this assignment, use Stop in Paperclip." : musePause === "presented"
+              ? " for the request or a review notice. If needed, ask Muse to inspect the original offer without accepting it. If the saved offer is missing or you’re unsure, use Stop."
               : " for a request or safety notice."}
-            {!museOfferHeld && liveRun?.execution?.cause === "muse_receiver_wait" && !conversationMode
-              && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this task before accepting.</>}
+            {liveRun?.execution?.cause === "muse_receiver_wait"
+              && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this {conversationMode ? "message" : "task"} before accepting.</>}
           </span>
         )}
         {externalProvider === "openai_dot" && delayedExternalPickup && conversationMode && connectionStatus === "online"
@@ -3288,8 +3294,9 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           && tailAgent.companyId === companyId && liveRun.adapterType === "paperclip_runner" && (
           <DotRunPickup companyId={companyId} issueId={issueId} agentId={tailAgent.id} runId={liveRun.id} userId={currentUserId} />
         )}
-        <Link to={agentDetailHref(agentRouteRef(tailAgent), "runtime")} className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
-          {queuedExternalChat && externalProvider === "grok_bot" ? "Check Grok Bot connection" : `View ${providerLabel} connection`}
+        <Link to={grokWait?.href ?? agentDetailHref(agentRouteRef(tailAgent), "runtime")}
+          className="text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+          {grokWait?.label ?? `View ${providerLabel} connection`}
         </Link>
       </>
     : null;
@@ -3695,7 +3702,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
           item.optimistic === "pending",
       ));
   const showLiveRunPill = tailRunSource?.adapterType !== "paperclip_runner" && !optimisticRunnerStartup
-    && liveRun?.execution?.cause !== "muse_stopping" && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
+    && !providerStopCause(liveRun?.execution) && !musePickupClosed && !(waitingForProvider && externalProvider === "muse");
   const renderRunnerTurn = tailRunSource?.adapterType === "paperclip_runner" ||
     optimisticRunnerStartup ||
     (tailOpening && tailItems.some(item => item.kind === "message" && item.channel === "final" && item.text.trim()));
@@ -3718,6 +3725,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const dismissChatWait = (externalProvider === "openai_dot" || externalProvider === "grok_bot")
     && (tailHasFinal || stoppingTail);
   const waitAction = dismissChatWait ? null : workingDot ? <DotChatApprovalHint /> : externalWaitAction;
+  const waitActionAtMs = grokWait?.atMs;
   const tailOpeningHeaderValue = useMemo(() => {
     if (!tailOpeningId || tailHasFinal || (!tailRunId && !optimisticRunnerStartup)) return null;
     return {
@@ -3737,6 +3745,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
             execution={liveRun?.id === tailRunId ? liveRun.execution : null}
             preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
             waitAction={waitAction}
+            waitActionAtMs={waitActionAtMs}
             startedAtMs={tailStartedAtMs}
             turnStartedAtMs={turnStartedAtMs}
             finishedAtMs={tailFinishedAtMs}
@@ -3765,6 +3774,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
     liveRun,
     submissionTakingLonger,
     waitAction,
+    waitActionAtMs,
     tailStartedAtMs,
     turnStartedAtMs,
     tailFinishedAtMs,
@@ -3776,13 +3786,14 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
   const awaitsFirstSign = conversationMode === true && (Boolean(liveRun) || optimisticRunnerStartup)
     && !showsOwnChatProgress(tailAgent) && (tailMessagedTasks.length === 0 || tailTimelineAnchors.length > 0);
   const handleCancelRun = useMemo(() => {
-    if (!onCancelRun || liveRun?.execution?.canStop === false || (!liveRun && !optimisticRunnerStartup)) return undefined;
+    if (!liveRun && !optimisticRunnerStartup) return isTerminalIssueStatus(issueStatus) ? undefined : onStopScheduledRetry;
+    if (!onCancelRun || liveRun?.execution?.canStop === false) return undefined;
     return async () => {
       const targetedAttemptId = submissionAttemptId;
       await onCancelRun();
       cancelSubmission(targetedAttemptId);
     };
-  }, [cancelSubmission, liveRun, onCancelRun, optimisticRunnerStartup, submissionAttemptId]);
+  }, [cancelSubmission, issueStatus, liveRun, onCancelRun, onStopScheduledRetry, optimisticRunnerStartup, submissionAttemptId]);
 
   // Feedback votes keyed by the comment they target (targetType
   // "issue_comment"), mirroring IssueChatThread — the redesign attaches the
@@ -4619,6 +4630,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                     execution={liveRun?.id === tailRunId ? liveRun.execution : null}
                                     preparationLabel={optimisticRunnerStartup && submissionTakingLonger ? "Taking longer than usual…" : undefined}
                                     waitAction={waitAction}
+                                    waitActionAtMs={waitActionAtMs}
                                     startedAtMs={tailStartedAtMs}
                                     turnStartedAtMs={turnStartedAtMs}
                                     finishedAtMs={tailFinishedAtMs}
@@ -4691,6 +4703,7 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
                                   </TaskChatShimmerScope>
                                 </div>
                               ) : null}
+                              {liveRun && <ProviderStopGuidance run={liveRun} agentMap={agentMap} />}
                               {liveRun && <DuetRunPickup activeRun={liveRun} liveRuns={liveRuns} agentMap={agentMap} stoppingRunId={stoppingRunId} />}
                               {tailStartedTasks.length || tailMessagedTasks.length
                                 ? <StartedTaskRows tasks={tailStartedTasks} messaged={tailMessagedTasks} /> : null}

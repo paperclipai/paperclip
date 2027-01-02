@@ -186,7 +186,7 @@ export function listAttentionExhaustedRuns(
   const runRowTaskId = runTaskIdSql({
     issueId: sql`"run_rows"."issue_id"`,
     nativeIssueId: sql`"run_rows"."native_issue_id"`,
-    contextSnapshot: sql`"run_rows"."raw_context_snapshot"`,
+    contextSnapshot: sql`"run_rows"."context_snapshot"`,
   });
 
   const runRowProviderResumed = providerWorkResumedSql({

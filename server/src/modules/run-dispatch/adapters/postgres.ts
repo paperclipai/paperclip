@@ -8,7 +8,8 @@ import { executionRecoveryWait } from "../../../services/deferred-execution-wait
 import { isAgentDirectoryPreparationWait } from "../../../services/pre-dispatch-execution-evidence.js";
 import { isUserCommentContinuationReason } from "../../../services/explicit-native-continuation.js";
 import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInRunContext, withQueuedCommentIdsInWakePayload } from "../../../lib/queued-comment-context.js";
-import { notifyExternalAgentSettlement } from "../../external-agents/index.js";
+import { EXTERNAL_CHAT_RETRY_CHANGED, externalChatRetryIsCurrent, notifyExternalAgentSettlement } from "../../external-agents/index.js";
+import { INTERACTION_DELIVERY_DENIED } from "../../../services/agent-interaction-delivery.js";
 import { notifyUnsafeWorkspaceExportRecovery } from "../../../services/unsafe-workspace-export-notifications.js";
 import { notifyCancelledWorkspacePreservation } from "../../../services/cancelled-workspace-preservation-notifications.js";
 import { notifyInstructionCollection } from "../../../services/instruction-collection-notifications.js";
@@ -266,7 +267,7 @@ function statusEffect(run: HeartbeatRun, previousStatus: string | null): PostCom
 
 export function createPostgresRunDispatchAdapter(
   db: Db,
-): ScheduledRetryReader & RunDispatchWriter & { canClaimLockedAssignment(run: HeartbeatRun): Promise<boolean> } {
+): ScheduledRetryReader & RunDispatchWriter & { canClaimLockedSelection(run: HeartbeatRun, source: "assignment" | "on_demand"): Promise<boolean> } {
   const budgets = budgetService(db);
   const treeControlSvc = issueTreeControlService(db);
   const issuesSvc = issueService(db);
@@ -1180,6 +1181,19 @@ export function createPostgresRunDispatchAdapter(
       }
       if (await parkEnvironmentProviderWaitInTx(tx, run, now)) {
         return { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
+      }
+
+      if (run.runnerProfileJson?.externalChatRetry !== undefined && !await externalChatRetryIsCurrent(db, tx, run)) {
+        const cancelled = await cancelSuppressedRetryInTx(tx, {
+          runId: run.id, companyId: run.companyId, now, issueId,
+          reason: EXTERNAL_CHAT_RETRY_CHANGED, errorCode: INTERACTION_DELIVERY_DENIED, details: {},
+        });
+        return cancelled.applied
+          ? {
+              outcome: { outcome: "gate_suppressed", reason: EXTERNAL_CHAT_RETRY_CHANGED, errorCode: INTERACTION_DELIVERY_DENIED } as const,
+              telemetryRun: cancelled.run,
+            }
+          : { outcome: { outcome: "not_promoted" as const }, telemetryRun: null };
       }
 
       const promoted = await promoteDueRetryInTx(tx as unknown as Db, {
@@ -2135,10 +2149,11 @@ export function createPostgresRunDispatchAdapter(
     nextScheduledRetryAt,
     listDueRetries,
     cancelStaleQueuedRun,
-    async canClaimLockedAssignment(run) {
-      if (run.status !== "queued" || run.invocationSource !== "assignment" || run.contextSnapshot?.workspaceReconstructionActionId) return false;
+    async canClaimLockedSelection(run, source) {
+      if (run.status !== "queued" || run.invocationSource !== source || run.contextSnapshot?.workspaceReconstructionActionId) return false;
       const { facts, decision } = await decideCurrentRunStaleness(db, run, new Date());
-      return !!facts && !facts.isInteractionWake && !decision.stale;
+      return !!facts && !decision.stale && facts.isInteractionWake === (source === "on_demand") &&
+        facts.issueAssigneeAgentId === run.agentId;
     },
     dispatchResolvedInteractionIfCurrent,
     promoteOrCancelDueRetry,

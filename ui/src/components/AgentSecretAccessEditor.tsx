@@ -21,7 +21,11 @@ import {
   SECRET_ALIAS_RE,
   deliveryModeDescription,
 } from "../lib/secret-delivery";
-import { envKeyFromSecretName, secretNameFromKey } from "./environment-variables-editor/model";
+import {
+  envKeyFromSecretName,
+  secretNameFromKey,
+  suggestEnvKeyForSecret,
+} from "./environment-variables-editor/model";
 import {
   DeliveryBadge as ProposalDeliveryBadge,
   ProposalActions,
@@ -308,6 +312,7 @@ export function AgentSecretAccessEditor({
     }
     return counts;
   }, [rows]);
+  const occupiedAliases = useMemo(() => new Set(aliasCounts.keys()), [aliasCounts]);
 
   const hasBindings = summaries.length > 0;
 
@@ -539,16 +544,16 @@ export function AgentSecretAccessEditor({
                             <SecretPicker
                               secretId={row.secretId}
                               secrets={secrets}
-                              onSelect={(secretId) =>
+                              onSelect={(secretId) => {
+                                const suggested = secretId
+                                  ? suggestEnvKeyForSecret(row.alias, secretById.get(secretId)?.name, occupiedAliases)
+                                  : null;
                                 patchRow(row.id, {
                                   secretId,
                                   version: "latest",
-                                  alias:
-                                    !row.alias.trim() && secretId
-                                      ? envKeyFromSecretName(secretName(secretId))
-                                      : row.alias,
-                                })
-                              }
+                                  ...(suggested ? { alias: suggested } : {}),
+                                });
+                              }}
                               onCreateNew={onCreateSecret
                                 ? (query) => {
                                     window.setTimeout(() => {
@@ -585,28 +590,31 @@ export function AgentSecretAccessEditor({
                               onCancel={() => setCreateRequest(null)}
                               onSubmit={async (name, value) => {
                                 const created = await onCreateSecret(name, value);
+                                const suggested = suggestEnvKeyForSecret(row.alias, created.name, occupiedAliases);
                                 patchRow(row.id, {
                                   secretId: created.id,
                                   version: "latest",
-                                  alias: row.alias.trim() || envKeyFromSecretName(created.name),
+                                  ...(suggested ? { alias: suggested } : {}),
                                 });
                                 setCreateRequest(null);
                               }}
                               onSelectExisting={(existing) => {
+                                const suggested = suggestEnvKeyForSecret(row.alias, existing.name, occupiedAliases);
                                 patchRow(row.id, {
                                   secretId: existing.id,
                                   version: "latest",
-                                  alias: row.alias.trim() || envKeyFromSecretName(existing.name),
+                                  ...(suggested ? { alias: suggested } : {}),
                                 });
                                 setCreateRequest(null);
                               }}
                               onRotateExisting={onRotateSecret
                                 ? async (existing, value) => {
                                     const rotated = await onRotateSecret(existing.id, value);
+                                    const suggested = suggestEnvKeyForSecret(row.alias, rotated.name, occupiedAliases);
                                     patchRow(row.id, {
                                       secretId: rotated.id,
                                       version: "latest",
-                                      alias: row.alias.trim() || envKeyFromSecretName(rotated.name),
+                                      ...(suggested ? { alias: suggested } : {}),
                                     });
                                     setCreateRequest(null);
                                   }

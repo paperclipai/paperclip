@@ -17,6 +17,12 @@ grade the result. An **intake task** records a new request for the agent itself
 to do managed work. A **receipt** records the outcome of one operation so the
 caller can recover it after a lost response.
 
+For Dot, Grok Bot and Claude Duet, retry delegated work with its original
+request UUID and inputs. Uppercase and lowercase spellings of the same
+UUID identify one request on that connection. Use a new UUID for new work.
+If Paperclip finds multiple older tasks or receipts for that UUID, inspect
+the existing tasks and runs before continuing.
+
 | Request in the agent's conversation | Route | What to verify in Paperclip |
 | --- | --- | --- |
 | “Who owns ENG-42 and what did they say last?” | Read the current task and comments directly. | The answer reflects the latest visible data. No new task, run or workspace. |
@@ -55,7 +61,7 @@ design target. Discover the connected account's actual tools and test them.
 | --- | --- | --- |
 | [Grok Bot](grok-bot-agent.md#asking-grok-about-paperclip) | Agent MCP can search and read tasks, read a document, list agents, people and projects, and create, comment on or update tasks. | A verified routine webhook wakes Grok. Grok calls back on `/mcp/runner` to acknowledge and retrieve the offer. |
 | [Dot](openai-dot-runner.md#using-paperclip-from-a-dot-conversation) | Agent MCP can list assigned tasks, search and read visible tasks and documents, find people, agents and projects, and create, comment on or update tasks. | A signed MCP Event prompts Dot to check its mailbox on `/mcp/runner`. |
-| [Claude Duet](#claude-duet) | The named agent can read visible tasks and documents, find people, agents and projects, and create, comment on or edit tasks. | Manual pickup. The operator asks Duet to check its Paperclip inbox. Only a request from the authorized connector releases that run to Runner. |
+| [Claude Duet](#claude-duet) | The named agent can read visible tasks and documents, find people, agents and projects, and create, comment on or edit tasks. | Manual pickup. The operator sends Duet the selected run's pickup prompt. Only a request from the authorized connector releases that run to Runner. |
 | [Muse](muse-personal-agent.md) | The authenticated receiver supports task list, search, details, history, document reads, unassigned task creation and comments. | A detector signals available work. The authenticated worker retrieves the mailbox and accepts work. |
 
 Keep provider discovery, wake verification, credentials and payloads in the
@@ -76,10 +82,12 @@ pairing code bind the grant to one company, agent and operator. Enter the
 code only on Paperclip's consent page. Other conversations with access to
 the same connector on the Claude account can act as this agent.
 
-The tab that creates a pairing code shows it and renews it when it expires.
-If you reopen the invitation, continue in the original tab or choose
-**Create new code** to invalidate the previous code. If you revoked access,
-choose **Reconnect Claude Duet** and approve the connection again.
+Only the tab that creates a pairing code shows it and renews it at expiry.
+The operator who started setup can reopen the invitation and choose
+**Create new code** to invalidate the previous code. Other editors should
+ask that operator to finish setup. If you need to start over, revoke the
+pending setup in Runtime settings, then choose **Reconnect Claude Duet**
+and approve the connection again.
 
 Check `paperclip_duet_capabilities` against the invitation, then pass the
 invited `companyId` and `agentId` to `paperclip_duet_connect`. A mismatch
@@ -124,6 +132,9 @@ If the offer expires, changes or stays pending, refresh Paperclip. Copy a
 prompt again only if the original turn still shows **Copy pickup prompt**.
 If you see **Claude Duet offer expired**, wait for the run to end or use
 **Stop**. The offer can no longer be accepted.
+If the run loses the task or review, **Claude Duet assignment unavailable**
+replaces the pickup prompt. Use **View run** to check the original run.
+Wait for it to end or use **Stop**.
 Do not substitute a different queued turn. Stop in the composer targets the
 current turn. Once Paperclip records Stop, the turn loses its pickup
 prompt and shows **Stopping in Paperclip** while cancellation settles.
@@ -131,13 +142,26 @@ Check Claude separately for work that may continue. Other queued turns
 keep their own prompts. A `/new` sent after Stop can start a new session
 even if the previous run finishes stopping later.
 
-The prompt asks Duet to check
-`paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
-`paperclip_duet_pick_up` with the exact queued run ID. An existing offer
-can be read and accepted directly. Retry with the same IDs. A pickup receipt
+The prompt checks the agent, readiness and current assignment with
+`paperclip_duet_capabilities`. If another run is active, wait. If no assignment
+is active, use `paperclip_duet_pick_up` directly with the selected run ID.
+Use `paperclip_duet_inbox` for discovery only when no run was specified and
+no assignment is active. Read the matching assignment with `paperclip_duet_read`
+and use `paperclip_duet_accept` only if it is still offered. Check for corrections
+before finishing. Retry with the same IDs. Paperclip returns
+the stored run UUID in lowercase. Changing the case of the UUID on a retry
+reuses the same pickup receipt. A pickup receipt
 belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
+
+Use separate stable request IDs for the report and the finish. If a response
+is lost or an operation is `pending`, `reserved` or `admitted`, check
+`paperclip_duet_operation_status` with that step's original `assignmentId`
+and `requestId`. Repeat only that check while the operation is unresolved.
+The outer MCP outcome describes the call. Once the report succeeds with
+`result.accepted` true, pass the exact `result.completionReport` as
+`result` to `paperclip_duet_finish`. Only a completed finish ends the turn.
 
 During a controller restart, **Reconnecting** means Paperclip is checking
 the original assignment. Dot, Claude Duet and Grok can receive `pending`
@@ -190,6 +214,23 @@ authorize the replacement connection.
 5. Use [Runner](RUNNER-INTEGRATION-PLAYBOOK.md) for delegated work. Reuse
    the admitted assignment across calls. Honor Stop and revocation before
    late effects. Record exactly which remote actions can still be running.
+
+When a sandbox plugin is recovering from a startup timeout, a new lease
+request waits for the plugin to be ready and its worker to be running.
+It uses the normal worker startup window (five seconds by default).
+This wait does not spend an additional chat retry.
+
+If the sandbox plugin worker is unavailable before dispatch, Paperclip can
+retry setup for a single direct chat message to Dot, Muse or Claude Duet.
+The usual limit is two retries. Paperclip must confirm the original message
+and connection are current and that no provider work began. The retry
+remains automated. Paperclip checks the original sender again for a
+direct reply, including after a correction. During the countdown, use Stop
+in the chat composer to cancel the pending retry and keep the message.
+Stop targets one run. If that attempt ended before Stop arrived, check
+the current attempt and use Stop again. Claude Duet still requires
+pickup of the new run. A scheduled retry does not mean the provider
+received a request.
 
 See [Grok's direct operations](../server/src/modules/external-agents/grok-direct.ts),
 [tool selection](../server/src/modules/external-agents/dot.ts),

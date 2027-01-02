@@ -404,7 +404,9 @@ impl AcpxSidecarTransport {
         {
             keys.extend_from_slice(&["PAPERCLIP_RUNNER_PREPARED_HARNESS_HOME", "USER", "LOGNAME"]);
         }
-        if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV).is_some_and(|value| !value.is_empty()) {
+        if std::env::var_os(ACPX_AUTH_JSON_FILE_ENV)
+            .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        {
             let conflicting: &[&str] = match agent {
                 "codex" => &[
                     "PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET",
@@ -422,17 +424,19 @@ impl AcpxSidecarTransport {
                     ))
                 }
             };
-            if conflicting
-                .iter()
-                .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
-            {
+            if conflicting.iter().any(|name| {
+                std::env::var_os(name)
+                    .is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+            }) {
                 return Err(LocalRunnerError::invalid(
                     "Managed credential file source is ambiguous",
                 ));
             }
             keys.push(ACPX_AUTH_JSON_FILE_ENV);
         }
-        keys.extend_from_slice(credential_keys);
+        keys.extend(credential_keys.iter().copied().filter(|name| {
+            std::env::var_os(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty())
+        }));
         // Pi owns a native distribution copy, including a pending refresh at
         // suspension. Allow its bounded cleanup to settle before group KILL;
         // the ordinary two-second grace can cut off deletion mid-tree.

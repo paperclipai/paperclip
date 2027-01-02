@@ -13,6 +13,13 @@ import { ANALYTICS_NO_CAPTURE_CLASS } from "@/lib/analytics/privacy";
 export interface AgentSetupPromptProps {
   /** The complete text to preview and copy; never truncated on the clipboard. */
   prompt: string;
+  copyLabels?: {
+    preview: string;
+    button: string;
+    failed: string;
+    helper: string;
+    copiedAnnouncement: string;
+  };
   title?: string;
   description?: string;
   label?: string;
@@ -69,6 +76,7 @@ function readLogoPositions(group: HTMLSpanElement | null) {
 /** A small handoff to the user's agent, with an inspectable prompt and local copy feedback. */
 export function AgentSetupPrompt({
   prompt,
+  copyLabels,
   title = "Agent setup",
   description = "Paste this into your agent to take care of setup.",
   label = "Set up with an agent",
@@ -84,6 +92,7 @@ export function AgentSetupPrompt({
 }: AgentSetupPromptProps) {
   const agents = agent ? [agent] : defaultAgents;
   const recipient = agent ? `your ${agent.name}` : "your agent";
+  const previewLabel = copyLabels?.preview ?? "Setup prompt";
   const id = useId();
   const reducedMotion = usePrefersReducedMotion();
   const [open, setOpen] = useState(false);
@@ -250,26 +259,26 @@ export function AgentSetupPrompt({
             </Button>
           </div>
 
-          <div className="agent-setup-preview-wrap relative pt-2">
+          <div className={cn("relative pt-2", !checkingPrompt && "agent-setup-preview-wrap")}>
             <div className="agent-setup-preview-logos absolute right-3 top-0 z-10"><AgentLogos agents={agents} ref={previewLogos} hidden={Boolean(flight)} /></div>
             {checkingPrompt ? (
               <p role="status" className="text-sm text-muted-foreground">Checking prompt availability…</p>
             ) : status === "failed" ? (
               <Textarea
-                aria-label="Setup prompt"
+                aria-label={previewLabel}
                 readOnly
                 value={prompt}
                 onFocus={(event) => event.currentTarget.select()}
-                className="agent-setup-preview resize-none rounded-lg bg-muted/50 p-3 pt-5 font-mono text-xs leading-relaxed"
+                className={cn("agent-setup-preview resize-none rounded-lg bg-muted/50 p-3 pt-5 font-mono text-xs leading-relaxed", ANALYTICS_NO_CAPTURE_CLASS)}
               />
             ) : (
-              <pre tabIndex={0} aria-label="Setup prompt" className={cn("agent-setup-preview m-0 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-muted/50 p-3 pt-5 font-mono text-xs leading-relaxed text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}>{prompt}</pre>
+              <pre tabIndex={0} aria-label={previewLabel} className={cn("agent-setup-preview m-0 overflow-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-muted/50 p-3 pt-5 font-mono text-xs leading-relaxed text-muted-foreground", ANALYTICS_NO_CAPTURE_CLASS)}>{prompt}</pre>
             )}
           </div>
 
           <div className="flex flex-col gap-2">
             {status === "failed" && !checkingPrompt && (
-              <p role="alert" className="text-xs text-destructive">Could not copy automatically. Select and copy the prompt above, or try again.</p>
+              <p role="alert" className="text-xs text-destructive">{copyLabels?.failed ?? "Could not copy automatically. Select and copy the prompt above, or try again."}</p>
             )}
             <Button
               ref={copyButton}
@@ -281,15 +290,15 @@ export function AgentSetupPrompt({
               onClick={() => { if (prompt.trim()) void copyPrompt(); }}
             >
               {status === "copied" ? <Check className="agent-setup-check size-4" /> : <Copy className="size-4" />}
-              {checkingPrompt ? "Checking…" : status === "copied" ? "Copied to clipboard" : status === "copying" ? "Copying…" : status === "failed" ? "Try copying again" : "Copy prompt"}
+              {checkingPrompt ? "Checking…" : status === "copied" ? "Copied to clipboard" : status === "copying" ? "Copying…" : status === "failed" ? "Try copying again" : (copyLabels?.button ?? "Copy prompt")}
             </Button>
             <p className="text-center text-xs text-muted-foreground">
-              {status === "copied" ? `Ready to paste into ${recipient}.` : agent ? `Give this prompt to ${recipient}.` : "Works with Codex, ChatGPT, Claude, and more."}
+              {copyLabels?.helper ?? (status === "copied" ? `Ready to paste into ${recipient}.` : agent ? `Give this prompt to ${recipient}.` : "Works with Codex, ChatGPT, Claude, and more.")}
             </p>
           </div>
         </PopoverContent>
       </Popover>
-      <span role="status" className="sr-only">{status === "copied" ? `Setup prompt copied. Ready to paste into ${recipient}.` : ""}</span>
+      <span role="status" className="sr-only">{status === "copied" ? (copyLabels?.copiedAnnouncement ?? `Setup prompt copied. Ready to paste into ${recipient}.`) : ""}</span>
       {flight && createPortal(
         <span ref={flyingLogos} className="agent-setup-flight-layer" aria-hidden="true">
           {agents.map((agent, index) => (

@@ -1,17 +1,31 @@
 import { randomUUID } from "node:crypto";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, companies, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, heartbeatRunEvents, heartbeatRuns, issues, nativeRunFinalizations, projects, projectWorkspaces } from "@paperclipai/db";
-import { and, eq } from "drizzle-orm";
+import {
+  activityLog, agents, agentWakeupRequests, authUsers, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments,
+  EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, executionWorkspaces, externalAgentHolds, heartbeatRunEvents, heartbeatRuns,
+  issueComments, issues, mcpEventSubscriptions, mcpOauthClients, mcpOauthGrants, mcpOauthTokens, museAgentBindings, museRunnerAssignments, museRunnerOperations, nativeRunFinalizations,
+  principalPermissionGrants, projects, projectWorkspaces,
+} from "@paperclipai/db";
+import { and, eq, sql } from "drizzle-orm";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { writePaperclipSkillSyncPreference } from "@paperclipai/adapter-utils/server-utils";
 import { environmentTaskErrorCodeData, JsonRpcCallError, PluginEnvironmentTaskError } from "@paperclipai/plugin-sdk";
 import { HttpError } from "../../errors.js";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
+import { queuedCommentIdsFromWakePayload, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
+import { isDirectOperatorChatMessage, readDirectOperatorChatMessage } from "../../modules/external-agents/direct-chat.js";
+import { externalChatRetryIsCurrent, museExternalAgents } from "../../modules/external-agents/index.js";
+import { collectedDuetRuns, pendingDuetPickup } from "../../modules/external-agents/duet-pickup.js";
 import { createRunDispatch, isResolvedInteractionContinuationWakeContext, type PostCommitEffect } from "../../modules/run-dispatch/index.js";
+import { acknowledgeExternalChatFeedback } from "../dot-assignment-follow-up.js";
+import { instanceSettingsService } from "../instance-settings.js";
+import { accessService } from "../access.js";
 import { createAgentIdentityRedactor } from "../agent-identity-redaction.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { legacyControllerBootId } from "../legacy-controller-lease.js";
 import * as legacy from "../heartbeat.js";
+import { recordLegacyPreparationSettlement } from "./legacy-process-settlement.js";
 import { createHeartbeatRunCompletion, type HeartbeatRunCompletionDependencies } from "./run-completion.js";
 import { createHeartbeatLifecycle, type HeartbeatLifecycleDependencies } from "./run-lifecycle.js";
 import { createHeartbeatRunPreparation } from "./run-preparation.js";
@@ -365,6 +379,7 @@ describePostgres("heartbeat retry module database wiring", () => {
     await db.delete(heartbeatRunEvents);
     await db.delete(heartbeatRuns);
     await db.delete(agentWakeupRequests);
+    await db.delete(companyMemberships);
     await db.delete(agents);
     await db.delete(companies);
   });
@@ -625,6 +640,302 @@ describePostgres("heartbeat retry module database wiring", () => {
       });
     },
   );
+
+  describe("external chat sandbox preparation", () => {
+    const operatorId = "retry-user";
+    const clientId = randomUUID();
+
+    let publicOrigin = "https://example.test";
+
+    beforeAll(async () => {
+      museExternalAgents(db, { publicOrigin: () => publicOrigin });
+      await instanceSettingsService(db).updateExperimental({ enableMuse: true, enableNativeRunner: true });
+      await db.insert(authUsers).values({ id: operatorId, name: "Retry operator",
+        email: "retry-user@example.test", createdAt: now, updatedAt: now });
+      await db.insert(mcpOauthClients).values({ id: clientId, name: "Chat client", redirectUris: ["https://example.test/callback"] });
+    });
+
+    afterAll(async () => {
+      await db.delete(mcpOauthClients).where(eq(mcpOauthClients.id, clientId));
+      await db.delete(authUsers).where(eq(authUsers.id, operatorId));
+    });
+
+    async function failedChat(provider: "muse" | "openai_dot" | "claude_duet") {
+      const { companyId, agent, issue, run } = await fixture();
+      const agentId = agent.id, issueId = issue.id, bindingId = randomUUID(), commentId = randomUUID();
+      const failedAt = new Date(), startedAt = new Date(failedAt.getTime() - 100);
+      const sent = new Date(startedAt.getTime() - 100);
+      const [grant] = await db.insert(mcpOauthGrants).values({
+        companyId, agentId, userId: operatorId, clientId, purpose: "agent", scopes: ["paperclip:agent", "offline_access"],
+        resource: provider === "muse" ? "https://example.test/api/muse/v1" : "https://example.test/mcp/runner", createdAt: sent,
+      }).returning();
+      const binding = { id: bindingId, companyId, agentId, operatorId, grantId: grant.id, status: "ready" as const, createdAt: sent };
+      await db.insert(companyMemberships).values([
+        { companyId, principalType: "user", principalId: operatorId, membershipRole: "owner", status: "active" },
+        { companyId, principalType: "agent", principalId: agentId, membershipRole: "member", status: "active" },
+      ]);
+      const expiresAt = new Date(Date.now() + 3_600_000);
+      if (provider === "muse") {
+        await db.insert(museAgentBindings).values({ ...binding, pairedAt: sent, workerActivityAt: sent, receiverContactAt: sent, verifiedReplyAt: sent });
+        await db.insert(mcpOauthTokens).values({ grantId: grant.id, kind: "refresh", tokenHash: randomUUID(), expiresAt });
+      } else {
+        await db.insert(dotAgentBindings).values({ ...binding, providerKind: provider, readyAt: sent });
+        if (provider === "openai_dot") await db.insert(mcpEventSubscriptions).values({
+          id: randomUUID(), companyId, bindingId, grantId: grant.id, name: "paperclip.dot.mailbox_updated",
+          arguments: {}, deliveryMaterial: {}, verifiedAt: sent, startsAt: sent, expiresAt,
+        });
+      }
+      const key = provider === "muse" ? "museBindingId" : provider === "openai_dot" ? "dotBindingId" : "externalBindingId";
+      const [externalAgent] = await db.update(agents).set({
+        adapterType: "paperclip_runner", adapterConfig: { provider, [key]: bindingId }, status: "running",
+      }).where(eq(agents.id, agentId)).returning();
+      await db.update(issues).set({
+        conversationAgentId: agentId, conversationUserId: operatorId, conversationState: "active",
+        responsibleUserId: operatorId, createdByUserId: operatorId,
+      }).where(eq(issues.id, issueId));
+      const sentAt = sql`${startedAt.toISOString()}::timestamptz + interval '100 microseconds'`;
+      await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorUserId: operatorId,
+        body: "Answer in this chat", createdAt: sentAt, updatedAt: sentAt });
+      const [wake] = await db.insert(agentWakeupRequests).values({
+        companyId, agentId, runId: run.id, source: "on_demand", triggerDetail: "manual", reason: "issue_commented",
+        idempotencyKey: `conversation-comment:${commentId}`, requestedByActorType: "user", requestedByActorId: operatorId,
+        payload: withQueuedCommentIdsInWakePayload({ issueId, commentId }, [commentId]),
+        status: "failed", requestedAt: sent, claimedAt: startedAt, finishedAt: failedAt,
+      }).returning();
+      const [failed] = await db.update(heartbeatRuns).set({
+        invocationSource: "on_demand", triggerDetail: "manual", responsibleUserId: operatorId, wakeupRequestId: wake.id,
+        executionStage: "preparing", createdAt: sentAt, startedAt: sql`${sentAt} + interval '200 microseconds'`,
+        finishedAt: failedAt, controllerBootId: legacyControllerBootId,
+        controllerLeaseExpiresAt: new Date(failedAt.getTime() + 60_000), errorCode: "plugin_worker_unavailable",
+        resultJson: { ...run.resultJson, autoRetryDecisionPending: true },
+        runnerProfileJson: { adapterDispatch: { adapterType: "paperclip_runner" } },
+        contextSnapshot: { source: "issue.comment", issueId, commentId, wakeCommentId: commentId, wakeCommentIds: [commentId],
+          conversationMode: true, conversationSessionGeneration: 0 },
+      }).where(eq(heartbeatRuns.id, run.id)).returning();
+      const schedule = (source = failed) => boundRetries().retries.scheduleBoundedRetryForRun(source, externalAgent, { now: failedAt });
+      const children = () => db.select().from(heartbeatRuns).where(and(
+        eq(heartbeatRuns.companyId, companyId), eq(heartbeatRuns.retryOfRunId, run.id)));
+      return { companyId, agentId, issueId, bindingId, grantId: grant.id, commentId, failed, schedule, children };
+    }
+
+    it.each(["muse", "openai_dot", "claude_duet"] as const)("schedules one automatic %s retry for the original message", async provider => {
+      const { schedule, children, issueId, failed, commentId } = await failedChat(provider);
+      const results = await Promise.all([schedule(), schedule()]);
+      const successors = await children();
+      expect(successors).toMatchObject([{ status: "scheduled_retry", issueId, invocationSource: "automation",
+        triggerDetail: "system", responsibleUserId: operatorId, scheduledRetryReason: "transient_failure",
+        scheduledRetryAttempt: 1, startedAt: null, contextSnapshot: { wakeCommentIds: [commentId], retryOfRunId: failed.id } }]);
+      for (const result of results) expect(result).toMatchObject({ outcome: "scheduled", run: { id: successors[0].id } });
+      const wakes = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.runId, successors[0].id));
+      expect(wakes).toMatchObject([{ status: "queued", source: "automation", requestedByActorType: "system",
+        requestedByActorId: null, payload: { issueId, retryOfRunId: failed.id, commentId } }]);
+      expect(queuedCommentIdsFromWakePayload(wakes[0].payload)).toEqual([commentId]);
+    });
+
+    it("rechecks the configured live Muse resource before promotion", async () => {
+      const { schedule, children } = await failedChat("muse");
+      expect(await schedule()).toMatchObject({ outcome: "scheduled" });
+      const [retry] = await children();
+      try {
+        publicOrigin = "https://changed.example.test";
+        expect((await boundRetries().retries.promoteDueScheduledRetries(retry.scheduledRetryAt!)).runIds).toEqual([]);
+        expect(await children()).toMatchObject([{ status: "cancelled", startedAt: null, errorCode: "agent_interaction_delivery_denied" }]);
+      } finally {
+        publicOrigin = "https://example.test";
+      }
+    });
+
+    it("refuses an extra wake linked to the retry before promotion", async () => {
+      const { companyId, agentId, issueId, commentId, schedule, children } = await failedChat("openai_dot");
+      expect(await schedule()).toMatchObject({ outcome: "scheduled" });
+      const [retry] = await children();
+      await db.insert(agentWakeupRequests).values({ companyId, agentId, runId: retry.id, source: "on_demand",
+        triggerDetail: "manual", status: "coalesced", finishedAt: new Date(), payload: { issueId, commentId } });
+      expect((await boundRetries().retries.promoteDueScheduledRetries(retry.scheduledRetryAt!)).runIds).toEqual([]);
+      expect(await children()).toMatchObject([{ status: "cancelled", startedAt: null, errorCode: "agent_interaction_delivery_denied" }]);
+    });
+
+    it("requires a new manual Duet pickup after promoting a failed chat's retry", async () => {
+      const { companyId, agentId, bindingId, failed, schedule, children } = await failedChat("claude_duet");
+      const [binding] = await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, bindingId));
+      try {
+        await accessService(db).setPrincipalPermission(companyId, "user", operatorId, "agents:create", true, operatorId);
+        await db.insert(dotMailboxItems).values({ companyId, bindingId, bindingGeneration: binding.generation,
+          kind: "pickup", sourceEventId: `duet-pickup:${failed.id}`, references: { runId: failed.id } });
+        expect(await schedule()).toMatchObject({ outcome: "scheduled" });
+        const [retry] = await children();
+        expect(await pendingDuetPickup(db, binding)).toBeNull();
+        const { retries, deps } = boundRetries();
+        expect(await retries.promoteDueScheduledRetries(retry.scheduledRetryAt!)).toEqual({ promoted: 1, runIds: [retry.id] });
+        expect(await pendingDuetPickup(db, binding)).toEqual({ runId: retry.id });
+        expect(await collectedDuetRuns(db, companyId, agentId, bindingId, [failed.id, retry.id])).toEqual(new Set([failed.id]));
+        expect(await children()).toMatchObject([{ id: retry.id, status: "queued", startedAt: null }]);
+        expect(await deps.getRun(failed.id)).toMatchObject({ status: "failed", errorCode: "plugin_worker_unavailable" });
+      } finally {
+        await db.delete(principalPermissionGrants).where(eq(principalPermissionGrants.companyId, companyId));
+        await db.delete(companyMemberships).where(eq(companyMemberships.companyId, companyId));
+      }
+    });
+
+    async function nativeChatRetry(provider: Parameters<typeof failedChat>[0]) {
+      const chat = await failedChat(provider);
+      expect(await chat.schedule()).toMatchObject({ outcome: "scheduled" });
+      const [child] = await chat.children();
+      expect(child.runnerProfileJson?.externalChatRetry).toBeDefined();
+      const startedAt = child.scheduledRetryAt!;
+      await db.update(heartbeatRuns).set({
+        status: "running", runtimeMode: "native", nativeIssueId: chat.issueId, nativeSessionId: randomUUID(), startedAt,
+        driverKind: provider === "muse" ? "muse_external" : provider === "openai_dot" ? "openai_dot_mcp" : "claude_duet_mcp",
+      }).where(eq(heartbeatRuns.id, child.id));
+      await db.update(agentWakeupRequests).set({ status: "claimed", claimedAt: startedAt })
+        .where(eq(agentWakeupRequests.runId, child.id));
+      async function attribution() {
+        const [run] = await chat.children();
+        const [issue] = await db.select().from(issues).where(eq(issues.id, chat.issueId));
+        const [binding] = provider === "muse"
+          ? await db.select().from(museAgentBindings).where(eq(museAgentBindings.id, chat.bindingId))
+          : await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, chat.bindingId));
+        return {
+          direct: await isDirectOperatorChatMessage(db, binding, issue, run),
+          message: await readDirectOperatorChatMessage(db, binding, issue, run),
+        };
+      }
+      return { ...chat, child, attribution };
+    }
+
+    it.each(["muse", "openai_dot", "claude_duet"] as const)(
+      "attributes the native %s automation retry to the original operator message", async provider => {
+        const { attribution, commentId } = await nativeChatRetry(provider);
+        expect(await attribution()).toEqual({ direct: true, message: { id: commentId, plainText: true } });
+      },
+    );
+
+    it("retains the original Dot sender after acknowledging a separate correction", async () => {
+      const { companyId, agentId, bindingId, issueId, child, attribution, commentId } = await nativeChatRetry("openai_dot");
+      const [binding] = await db.select().from(dotAgentBindings).where(eq(dotAgentBindings.id, bindingId));
+      const [assignment] = await db.insert(dotRunnerAssignments).values({ companyId, agentId, runId: child.id, bindingId,
+        bindingGeneration: binding.generation, normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
+        status: "accepted", catalogDigest: "test", projection: {}, acceptedAt: new Date(), acceptBy: new Date(),
+        expiresAt: new Date(Date.now() + 60_000) }).returning();
+      const [correction] = await db.insert(issueComments).values({ companyId, issueId, authorUserId: operatorId, body: "Use blue." }).returning();
+      const [wake] = await db.insert(agentWakeupRequests).values({ companyId, agentId, source: "on_demand", triggerDetail: "manual",
+        requestedByActorType: "user", requestedByActorId: operatorId, reason: "issue_commented", status: "deferred_issue_execution",
+        payload: withQueuedCommentIdsInWakePayload({ issueId, dotAssignmentFollowUp: assignment.id }, [correction.id]) }).returning();
+      expect((await attribution()).direct).toBe(true);
+      await db.transaction(tx => acknowledgeExternalChatFeedback(tx, binding, assignment, [correction.id]));
+      expect(await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, wake.id)))
+        .toMatchObject([{ status: "coalesced", runId: child.id }]);
+      expect(await externalChatRetryIsCurrent(db, db, child, { binding, issueId })).toBe(true);
+      expect(await attribution()).toEqual({ direct: true, message: { id: commentId, plainText: true } });
+    });
+
+    it.each(["expired subscription", "expired refresh", "removed operator"] as const)("refuses setup after %s", async change => {
+      const { companyId, bindingId, grantId, schedule } = await failedChat(change === "expired subscription" ? "openai_dot" : "muse");
+      if (change === "expired subscription") await db.update(mcpEventSubscriptions).set({ expiresAt: new Date(0) })
+        .where(eq(mcpEventSubscriptions.bindingId, bindingId));
+      if (change === "expired refresh") await db.update(mcpOauthTokens).set({ expiresAt: new Date(0) }).where(eq(mcpOauthTokens.grantId, grantId));
+      if (change === "removed operator") await db.delete(companyMemberships).where(and(
+        eq(companyMemberships.companyId, companyId), eq(companyMemberships.principalId, operatorId)));
+      expect(await schedule()).toMatchObject({ outcome: "not_scheduled" });
+    });
+
+    it.each(["cancelled user wake", "changed sender", "revoked grant", "replacement grant", "binding generation",
+      "new session", "edited message", "grouped messages", "coalesced retry", "missing proof", "forged context", "Stop"] as const)(
+      "withholds direct chat attribution from a native retry after %s", async change => {
+        const { child, failed, bindingId, grantId, issueId, commentId, attribution } = await nativeChatRetry("muse");
+        const originalWake = eq(agentWakeupRequests.runId, failed.id);
+        const update = (patch: Partial<Run>) => db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, child.id));
+        if (change === "cancelled user wake") await db.update(agentWakeupRequests).set({ status: "cancelled" }).where(originalWake);
+        if (change === "changed sender") await db.update(agentWakeupRequests).set({ requestedByActorId: "someone-else" }).where(originalWake);
+        if (change === "revoked grant") await db.update(mcpOauthGrants).set({ revokedAt: new Date() }).where(eq(mcpOauthGrants.id, grantId));
+        if (change === "replacement grant") {
+          const [grant] = await db.select().from(mcpOauthGrants).where(eq(mcpOauthGrants.id, grantId));
+          const [replacement] = await db.insert(mcpOauthGrants).values({ ...grant, id: randomUUID() }).returning();
+          await db.update(museAgentBindings).set({ grantId: replacement.id }).where(eq(museAgentBindings.id, bindingId));
+        }
+        if (change === "binding generation") await db.update(museAgentBindings).set({ generation: 2 }).where(eq(museAgentBindings.id, bindingId));
+        if (change === "new session") await db.update(issues).set({ conversationSessionGeneration: 1 }).where(eq(issues.id, issueId));
+        if (change === "edited message") await db.update(issueComments).set({ body: "A different request", updatedAt: new Date() })
+          .where(eq(issueComments.id, commentId));
+        if (change === "grouped messages") await update({ contextSnapshot: { ...child.contextSnapshot, wakeCommentIds: [randomUUID(), commentId] } });
+        if (change === "coalesced retry") await db.update(agentWakeupRequests).set({ coalescedCount: 1 }).where(eq(agentWakeupRequests.runId, child.id));
+        if (change === "missing proof") await update({ runnerProfileJson: null });
+        if (change === "forged context") await update({ runnerProfileJson: null,
+          contextSnapshot: { ...child.contextSnapshot, externalChatRetry: child.runnerProfileJson?.externalChatRetry } });
+        if (change === "Stop") await update({ resultJson: { operatorInterrupted: true } });
+        expect(await attribution()).toEqual({ direct: false, message: undefined });
+      },
+    );
+
+    it.each(["exact", "missing", "malformed", "mismatched"] as const)(
+      "checks the %s preparation receipt after the controller lease clears", async proof => {
+        const { failed, schedule, children } = await failedChat("muse");
+        const source = and(eq(heartbeatRuns.companyId, failed.companyId), eq(heartbeatRuns.id, failed.id));
+        const [released] = await db.update(heartbeatRuns).set({
+          controllerLeaseExpiresAt: null, startedAt: new Date(failed.startedAt!.getTime() + 1),
+          resultJson: sql`${heartbeatRuns.resultJson} - 'autoRetryDecisionPending'`,
+        }).where(source).returning();
+        if (proof !== "missing") {
+          expect(await recordLegacyPreparationSettlement(db, released, () => true)).toBe(true);
+          if (proof === "malformed") await db.update(heartbeatRuns).set({
+            legacyProcessSettlement: sql`${heartbeatRuns.legacyProcessSettlement} - 'adapterDispatched'`,
+          }).where(source);
+          if (proof === "mismatched") await db.update(heartbeatRuns).set({
+            legacyProcessSettlement: sql`${heartbeatRuns.legacyProcessSettlement} || jsonb_build_object('runId', ${randomUUID()}::text)`,
+          }).where(source);
+        }
+        const [current] = await db.select().from(heartbeatRuns).where(source);
+        expect(await schedule(current)).toMatchObject({ outcome: proof === "exact" ? "scheduled" : "not_scheduled" });
+        expect(await children()).toHaveLength(proof === "exact" ? 1 : 0);
+      },
+    );
+
+    it.each(["Stop", "interruption", "missing proof", "native run", "provider event", "lost checkout", "changed owner",
+      "new session", "edited message", "newer reply", "revocation", "coalesced wake", "provider work", "unknown dispatch",
+      "revoked grant", "foreign active lease", "Stop hold", "fenced", "settled", "pending operation"] as const)(
+      "refuses a stale scheduler snapshot after %s", async change => {
+        const { schedule, children, failed, companyId, agentId, issueId, commentId, bindingId, grantId } =
+          await failedChat(change === "settled" ? "openai_dot" : "muse");
+        const runId = failed.id;
+        const changeRun = (patch: Partial<Run>) => db.update(heartbeatRuns).set(patch).where(eq(heartbeatRuns.id, runId));
+        const changeIssue = (patch: Partial<typeof issues.$inferSelect>) => db.update(issues).set(patch).where(eq(issues.id, issueId));
+        if (change === "Stop") await changeRun({ resultJson: { ...failed.resultJson, startupCancellation: { requested: true } } });
+        if (change === "interruption") await changeRun({ resultJson: { ...failed.resultJson, operatorInterrupted: true } });
+        if (change === "missing proof") await changeRun({ resultJson: { autoRetryDecisionPending: true } });
+        if (change === "foreign active lease") await changeRun({ controllerBootId: randomUUID() });
+        if (change === "native run") await changeRun({ runtimeMode: "native" });
+        if (change === "provider work") await changeRun({ resultJson: { ...failed.resultJson,
+          executionRecovery: { kind: "bootstrap", providerWorkStarted: true } } });
+        if (change === "unknown dispatch") await changeRun({ processPid: 1234 });
+        if (change === "coalesced wake") await db.update(agentWakeupRequests).set({ coalescedCount: 1 })
+          .where(eq(agentWakeupRequests.runId, runId));
+        if (change === "newer reply") await db.insert(issueComments).values({ companyId, issueId, authorUserId: operatorId, body: "Wait" });
+        if (change === "revocation") await db.update(museAgentBindings).set({ status: "revoked", revokedAt: new Date() })
+          .where(eq(museAgentBindings.id, bindingId));
+        if (change === "revoked grant") await db.update(mcpOauthGrants).set({ revokedAt: new Date() })
+          .where(eq(mcpOauthGrants.id, grantId));
+        if (change === "provider event") await db.insert(heartbeatRunEvents).values({ companyId, agentId, runId, seq: 1, eventType: "turn.accepted" });
+        if (change === "lost checkout") await changeIssue({ executionRunId: null, checkoutRunId: null });
+        if (change === "changed owner") await changeIssue({ conversationUserId: "new-owner" });
+        if (change === "new session") await changeIssue({ conversationSessionGeneration: 1 });
+        if (change === "edited message") await db.update(issueComments).set({ body: "A different request", updatedAt: new Date() })
+          .where(eq(issueComments.id, commentId));
+        if (change === "Stop hold") await db.insert(externalAgentHolds).values({ companyId, agentId, provider: "muse",
+          bindingId, bindingGeneration: 1, runId, assignmentId: randomUUID(), workerUnknown: true });
+        if (change === "fenced" || change === "settled" || change === "pending operation") {
+          const assignment = { id: randomUUID(), companyId, agentId, runId, bindingId, bindingGeneration: 1,
+            normalizedSessionId: randomUUID(), turnId: randomUUID(), controllerGeneration: 1,
+            catalogDigest: "test", projection: {}, acceptBy: new Date(), expiresAt: new Date() };
+          if (change === "settled") await db.insert(dotRunnerAssignments).values({ ...assignment, status: "settled" });
+          else await db.insert(museRunnerAssignments).values({ ...assignment, status: "fenced" });
+          if (change === "pending operation") await db.insert(museRunnerOperations).values({ companyId, assignmentId: assignment.id,
+            requestId: randomUUID(), digest: "test", command: { command: "tool" }, status: "pending" });
+        }
+        expect(await schedule()).toMatchObject({ outcome: "not_scheduled" });
+        expect(await children()).toEqual([]);
+      },
+    );
+  });
 
   it("does not create an automatic retry or exhausted-retry attention card for expired Duet work", async () => {
     const { agent, run } = await fixture();

@@ -31,7 +31,9 @@ import { liveRunRefetchInterval } from "../lib/live-runs-cache";
 import { useTaskRetry } from "../hooks/useTaskRetry";
 import {
   readIssueRunStateFromCache,
+  refreshIssueAfterStop,
   resolveInterruptibleIssueRun,
+  scheduledRetryStopTarget,
   useStopStartingRun,
 } from "../hooks/useStopStartingRun";
 import { grokBotApi } from "@/api/grokBot";
@@ -343,7 +345,7 @@ import {
   TaskTreeControlDialog,
   TaskTreeControlMenuItems,
 } from "../components/TaskTreeControls";
-import { waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
+import { StopVerificationError, waitForStoppedRuns } from "../lib/wait-for-stopped-runs";
 import { useIssueExternalObjects } from "../hooks/useIssueExternalObjects";
 import { IssueGalleryContext } from "../context/IssueGalleryContext";
 import { useIssuePlanDocument } from "../hooks/useIssuePlanDocument";
@@ -1545,6 +1547,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   );
   const {
     data: liveRuns,
+    dataUpdatedAt: liveRunsUpdatedAt,
     isFetched: liveRunsFetched,
     isError: liveRunsError,
     refetch: refetchLiveRuns,
@@ -1560,6 +1563,7 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     !!executionRunId || issueStatus === "in_progress";
   const {
     data: activeRun = null,
+    dataUpdatedAt: activeRunUpdatedAt,
     isFetched: activeRunFetched,
     isError: activeRunError,
     refetch: refetchActiveRun,
@@ -1581,10 +1585,11 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
       issueQueryRef,
     ),
   });
+  const fresherRunRead = activeRunUpdatedAt === liveRunsUpdatedAt ? undefined : activeRunUpdatedAt > liveRunsUpdatedAt ? "active" : "live";
   const reportedActiveRun = useMemo(
     () =>
-      resolveIssueActiveRun({ status: issueStatus, executionRunId }, activeRun, liveRuns),
-    [activeRun, executionRunId, issueStatus, liveRuns],
+      resolveIssueActiveRun({ status: issueStatus, executionRunId }, activeRun, liveRuns, fresherRunRead),
+    [activeRun, executionRunId, issueStatus, liveRuns, fresherRunRead],
   );
   const assigneeUsesPaperclipRunner = Boolean(
     issueAssigneeAgentId &&
@@ -1701,9 +1706,9 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
   const { activeRun: resolvedActiveRun, liveRuns: resolvedLiveRuns } = useMemo(
     () => {
       const cached = Array.isArray(alternateHistory) ? alternateHistory : knownRecentIssueRuns(alternateHistory);
-      return excludeSettledIssueRuns(reportedActiveRun, liveRuns, cached.length ? [...knownRecentRuns, ...cached] : knownRecentRuns);
+      return excludeSettledIssueRuns(reportedActiveRun, liveRuns, cached.length ? [...knownRecentRuns, ...cached] : knownRecentRuns, fresherRunRead);
     },
-    [reportedActiveRun, liveRuns, knownRecentRuns, alternateHistory],
+    [reportedActiveRun, liveRuns, knownRecentRuns, alternateHistory, fresherRunRead],
   );
   const loadedRecentRunIds = useMemo(
     () => new Set(knownRecentRuns.map((run) => run.runId)),
@@ -1804,13 +1809,16 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
     () => resolveInterruptibleIssueRun(resolvedActiveRun?.id === welcomeRunId ? null : resolvedActiveRun, threadLiveRuns),
     [resolvedActiveRun, threadLiveRuns, welcomeRunId],
   );
+  const scheduledStop = !interruptibleIssueRun && onStopResponse && executionRunId !== welcomeRunId
+    ? scheduledRetryStopTarget(executionRunId, issueAssigneeAgentId, scheduledRetry, knownRecentRuns, alternateHistory)
+    : null;
+  const retryAgent = scheduledStop ? agentMap.get(scheduledStop.agentId) : null;
   const currentRunAgent = interruptibleIssueRun ? agentMap.get(interruptibleIssueRun.agentId) : null;
   const grokWork = currentRunAgent?.adapterType === "paperclip_runner" && currentRunAgent.adapterConfig.provider === "grok_bot";
   const stopGrokWork = useMutation({
     mutationFn: (run: { id: string; agentId: string }) => grokBotApi.stop(companyId, run.agentId, run.id),
     onSettled: (_data, _error, run) => Promise.all([
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(issueId) }),
-      queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(issueId) }),
+      refreshIssueAfterStop(queryClient, [issueId, issueQueryRef]),
       queryClient.invalidateQueries({ queryKey: ["grok-binding", companyId, run.agentId] }),
     ]),
   });
@@ -3022,7 +3030,12 @@ const IssueDetailChatTab = memo(function IssueDetailChatTab({
             onUndoDeclineRoutineTemplateOffer={onUndoDeclineRoutineTemplateOffer}
             issueWorkMode={issueWorkMode}
             onWorkModeChange={onWorkModeChange}
-            stopPending={grokWork ? stopGrokWork.isPending : Boolean(stoppingResponseRunId)}
+            stopPending={stopGrokWork.isPending || Boolean(stoppingResponseRunId)}
+            onStopScheduledRetry={scheduledStop && retryAgent && onStopResponse
+              ? retryAgent.adapterType === "paperclip_runner" && retryAgent.adapterConfig.provider === "grok_bot"
+                ? () => stopGrokWork.mutateAsync(scheduledStop).then(() => undefined)
+                : () => onStopResponse(scheduledStop.id)
+              : undefined}
             onCancelRun={
               grokWork && interruptibleIssueRun
                 ? () => stopGrokWork.mutateAsync(interruptibleIssueRun).then(() => undefined)
@@ -5037,16 +5050,21 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
   });
   const stopResponse = useMutation({
     mutationFn: async (runId: string) => {
-      const stoppedRun = await heartbeatsApi.cancel(runId);
+      const stoppedRun = await heartbeatsApi.cancel(runId).catch((error: unknown) => {
+        if (error instanceof ApiError && error.status === 409) {
+          const body = error.body as { code?: string; details?: { runId?: string; retryRunId?: unknown } } | null;
+          const retryId = body?.details?.retryRunId;
+          if (body?.code === "chat_retry_stop_target_changed" && body.details?.runId === runId &&
+            typeof retryId === "string" && retryId !== runId) {
+            throw new StopVerificationError(error.message, [retryId]);
+          }
+        }
+        throw error;
+      });
       await waitForStoppedRuns([runId], { initialRuns: [stoppedRun] });
     },
     onSettled: async (_result, error, runId) => {
-      await Promise.all(issueCacheRefs.flatMap((ref) => [
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.detail(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.runs(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.liveRuns(ref) }),
-        queryClient.invalidateQueries({ queryKey: queryKeys.issues.activeRun(ref) }),
-      ]));
+      await refreshIssueAfterStop(queryClient, issueCacheRefs);
       if (error) return;
       // A lagging live read must not retarget Stop or restore pickup after a confirmed stop.
       for (const ref of issueCacheRefs) {
@@ -8795,6 +8813,14 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
     </Suspense>
   );
 
+  const currentLiveRunIds = selectCurrentLiveRunIds({
+    liveRunIds: liveRunSummary.runIds,
+    activeRunIds: activeRunSummary.runIds,
+    hasActiveRun: resolvedHasActiveRun,
+    executionRunId: issue.executionRunId,
+  });
+  const supersededRetryStop = issue.interruption?.state === "resolved" && issue.interruption.retryStoppedBeforeStart
+    && currentLiveRunIds.some(id => id !== issue.interruption?.observedRunId);
   const taskChatThreadHeader = (
     <>
       {isMobile ? externallyConnectedBanner : null}
@@ -8856,12 +8882,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             !isWorkspaceExportRecoverySuperseded(issue.activeRecoveryAction, {
               issueStatus: issue.status,
               hasLiveRuns,
-              liveRunIds: selectCurrentLiveRunIds({
-                liveRunIds: liveRunSummary.runIds,
-                activeRunIds: activeRunSummary.runIds,
-                hasActiveRun: resolvedHasActiveRun,
-                executionRunId: issue.executionRunId,
-              }),
+              liveRunIds: currentLiveRunIds,
               executionRunId: issue.executionRunId,
               retryOptimistic: taskRetry.optimistic,
             }) && (
@@ -8875,7 +8896,7 @@ export function TaskDetailSurface({ conversation, tasksTab, embeddedPanel }: {
             </Suspense>
           )}
           <Suspense fallback={null}>
-            <LazyExecutionBlockerNotice className={shellSectionClass} presentation={issue.interruption} blockers={issue.blockedBy}
+            <LazyExecutionBlockerNotice className={shellSectionClass} presentation={supersededRetryStop ? null : issue.interruption} blockers={issue.blockedBy}
               issueId={issue.id} companyId={issue.companyId} agentName={agentMap.get(issue.assigneeAgentId ?? "")?.name}
               agentConfigHref={issue.assigneeAgentId && agentMap.get(issue.assigneeAgentId) ? agentDetailHref(agentRouteRef(agentMap.get(issue.assigneeAgentId)!), "runtime") : undefined}
               preconfiguredHome={agentMap.get(issue.assigneeAgentId ?? "")?.adapterConfig?.homeMode === "preconfigured"} projectName={issue.project?.name}

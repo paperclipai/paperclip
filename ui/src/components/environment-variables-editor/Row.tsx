@@ -28,10 +28,20 @@ import {
   computeUserSecretRowHealth,
   planSourceSwitch,
   secretNameFromKey,
+  suggestEnvKeyForSecret,
   type EnvRow,
   type NameIssue,
   type RowSource,
 } from "./model";
+
+function autoFillNamePatch(
+  currentName: string,
+  secretName: string | undefined,
+  occupiedNames?: ReadonlySet<string>,
+): Partial<EnvRow> {
+  const suggested = suggestEnvKeyForSecret(currentName, secretName, occupiedNames);
+  return suggested ? { name: suggested } : {};
+}
 
 const nameInputClass =
   `w-full rounded-md border ${uiStyle("border-border px-2.5 py-1.5 bg-transparent outline-none text-sm font-mono placeholder:text-muted-foreground/40 focus-visible:ring-2 focus-visible:ring-ring/40", "field-outline px-2.5 py-1.5 bg-transparent text-sm font-mono")}`;
@@ -53,6 +63,7 @@ export interface EnvironmentVariableRowProps {
   userSecretDefinitions?: readonly UserSecretDefinition[];
   recentlyUsedSecrets?: readonly CompanySecret[];
   disabled?: boolean;
+  occupiedNames?: ReadonlySet<string>;
   nameIssue: NameIssue | null;
   showNameIssue: boolean;
   dirtyFields: EnvironmentVariableDirtyFields;
@@ -79,6 +90,7 @@ export function EnvironmentVariableRow({
   userSecretDefinitions,
   recentlyUsedSecrets,
   disabled,
+  occupiedNames,
   nameIssue,
   showNameIssue,
   dirtyFields,
@@ -178,6 +190,7 @@ export function EnvironmentVariableRow({
       required: true,
       version: "latest",
       textValue: "",
+      ...autoFillNamePatch(row.name, created.name, occupiedNames),
     });
     onToast(`Secret ${created.name} created`);
     setSecretPopover(null);
@@ -191,6 +204,7 @@ export function EnvironmentVariableRow({
       required: true,
       version: "latest",
       textValue: "",
+      ...autoFillNamePatch(row.name, existing.name, occupiedNames),
     });
     onToast(`Bound existing secret ${existing.name}`);
     setSecretPopover(null);
@@ -206,6 +220,7 @@ export function EnvironmentVariableRow({
       required: true,
       version: "latest",
       textValue: "",
+      ...autoFillNamePatch(row.name, rotated.name, occupiedNames),
     });
     onToast(`Saved new version of ${rotated.name} (v${rotated.latestVersion})`);
     setSecretPopover(null);
@@ -384,7 +399,16 @@ export function EnvironmentVariableRow({
                     secrets={secrets}
                     recentlyUsedSecrets={recentlyUsedSecrets}
                     disabled={disabled}
-                    onSelect={(id) => onPatch({ secretId: id, version: "latest" })}
+                    onSelect={(id) => {
+                      const selected =
+                        secrets.find((secret) => secret.id === id) ??
+                        recentlyUsedSecrets?.find((secret) => secret.id === id);
+                      onPatch({
+                        secretId: id,
+                        version: "latest",
+                        ...autoFillNamePatch(row.name, selected?.name, occupiedNames),
+                      });
+                    }}
                     onCreateNew={(query) =>
                       setSecretPopover({ mode: "create", name: secretNameFromKey(query) || query.trim(), value: "" })
                     }
@@ -467,7 +491,7 @@ export function EnvironmentVariableRow({
                         const definition = userSecretDefinitions?.find((candidate) => candidate.key === key);
                         onPatch({
                           userSecretKey: key,
-                          ...(definition && !row.name.trim() ? { name: definition.key.toUpperCase() } : {}),
+                          ...autoFillNamePatch(row.name, definition?.key, occupiedNames),
                         });
                       }}
                       className="min-w-0 bg-transparent px-2 py-1.5 text-sm font-mono outline-none disabled:pointer-events-none"

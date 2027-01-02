@@ -34,20 +34,17 @@ function compactMarks(facts: WorkFact[]): WorkMark[] {
 }
 
 const sqlLiteral = (value: string) => sql.raw(`'${value.replaceAll("'", "''")}'`);
-const activityRows = sql.join(foldableProviderActivities.map(([type, { schema, idKey, name }]) =>
-  sql`(${sqlLiteral(type)}::text, ${sqlLiteral(schema)}::text, ${sqlLiteral(idKey)}::text, ${sqlLiteral(name)}::text)`), sql`, `);
 const foldableActivityTypesSql = sql.join(
   foldableProviderActivities.map(([type]) => sqlLiteral(type)),
   sql`, `,
 );
-const distinctActivityIdKeys = [...new Set(foldableProviderActivities.map(([, { idKey }]) => idKey))];
-const activityIdRecordColsSql = sql.join(
-  distinctActivityIdKeys.map((idKey) => sql`"${sql.raw(idKey)}" text`),
-  sql`, `,
-);
-const activityIdObjectArgsSql = sql.join(
-  distinctActivityIdKeys.map((idKey) => sql`${sqlLiteral(idKey)}, nullif(pr."${sql.raw(idKey)}", '')`),
-  sql`, `,
+const foldableActivityMatchedArrayCasesSql = sql.join(
+  foldableProviderActivities.map(([type, { schema, idKey, name }]) => {
+    const kind =
+      type === "terminal.input.sent" || type === "memory.citation.referenced" ? "tool" : "progress";
+    return sql`when ev.event_type = ${sqlLiteral(type)} and pr.schema = ${sqlLiteral(schema)} and nullif(er.payload ->> ${sqlLiteral(idKey)}, '') is not null then array[${sqlLiteral(kind)}, (${sqlLiteral(`${schema}:`)} || (er.payload ->> ${sqlLiteral(idKey)})), ${sqlLiteral(name)}]`;
+  }),
+  sql` `,
 );
 
 const workPreviewAggSql = sql<WorkFact[]>`coalesce(jsonb_agg(jsonb_build_object('at', first_at, 'kind', kind, 'name', name, 'id', identity,
@@ -57,10 +54,11 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
   const runIdSelect = includeRunId ? sql`run_id, ` : sql``;
   const eventRunIdSelect = includeRunId ? sql`e.run_id, ` : sql``;
   const runIdGroupBy = includeRunId ? sql`run_id, ` : sql``;
-  // Parse `ev.payload->'prpEvent'` once per matching event via `jsonb_to_record`
-  // and emit only small scalar fields so PostgreSQL neither re-detoasts large
-  // TOASTed `heartbeat_run_events.payload` blobs nor spills multi-KB JSONB rows
-  // to temp disk in downstream Hash/Sort nodes.
+  // Parse `ev.payload->'prpEvent'` once per matching event via `jsonb_to_record`,
+  // gate `ir` strictly on `jsonb_typeof(er.payload -> 'item') = 'object'`, omit
+  // large `text`/`item` columns from `jsonb_to_record`, and compile foldable
+  // provider activities into short-circuiting CASE expressions so PostgreSQL
+  // neither materializes multi-KB tool outputs nor loops a 20-row VALUES join.
   return sql`(
     select ${runIdSelect}kind, identity, min(observed_at) first_at,
       min(seq) filter (where event_type in ('tool.execution.started','tool.execution.progressed')) execution,
@@ -72,16 +70,16 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
       select ${eventRunIdSelect}coalesce(e.emitted_at, to_jsonb(e.created_at)#>>'{}') observed_at, e.seq, e.event_type,
         e.item_type, e.namespace,
         case when e.event_type = 'verification.recorded' or e.p_kind = 'verification' then 'check'
-             when activity.type is not null and activity.type in ('terminal.input.sent', 'memory.citation.referenced') then 'tool'
-             when activity.type is not null or e.p_channel in ('progress','commentary') or e.p_kind = 'reasoning' then 'progress'
+             when e.activity_kind is not null then e.activity_kind
+             when e.p_channel in ('progress','commentary') or e.p_kind = 'reasoning' then 'progress'
              else 'tool' end kind,
-        coalesce(activity.schema || ':' || (e.p_activity_ids ->> activity.id_key), e.execution_id, e.tool_use_id, e.item_id, e.env_item_id, e.seq::text) identity,
+        coalesce(e.activity_identity, e.execution_id, e.tool_use_id, e.item_id, e.env_item_id, e.seq::text) identity,
         case when e.transport = 'process' then case
           when e.operation = 'search' then 'Grep'
           when e.operation = 'read' and e.target <> '' then 'Read'
           when e.operation = 'list' and e.target <> '' then 'Glob'
           else 'Bash' end
-          else left(coalesce(activity.name, e.item_name, e.p_name, e.operation), 160) end name,
+          else left(coalesce(e.activity_name, e.item_name, e.p_name, e.operation), 160) end name,
         case when e.has_execution_id then 0 else 1 end priority
       from (
         select
@@ -105,10 +103,15 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           coalesce(ir.tool_use_id, pr.tool_use_id) as tool_use_id,
           coalesce(ir.id, pr.id) as item_id,
           coalesce(ir.name, pr.name) as item_name,
-          (nullif(trim(coalesce(pr.text, ir.text)), '') is not null) as has_nonempty_text,
-          case when ev.event_type in (${foldableActivityTypesSql})
-            then jsonb_strip_nulls(jsonb_build_object(${activityIdObjectArgsSql}))
-            else null end as p_activity_ids
+          case
+            when ev.event_type = 'item.completed'
+              and (pr.kind = 'reasoning' or pr.channel in ('progress', 'commentary'))
+            then (nullif(trim(coalesce(er.payload ->> 'text', er.payload -> 'item' ->> 'text')), '') is not null)
+            else false
+          end as has_nonempty_text,
+          act.matched[1] as activity_kind,
+          act.matched[2] as activity_identity,
+          act.matched[3] as activity_name
         from heartbeat_run_events ev
         cross join lateral (select ev.payload -> 'prpEvent' as raw_env offset 0) _env_raw
         cross join lateral jsonb_to_record(
@@ -130,6 +133,7 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           schema text,
           kind text,
           channel text,
+          "executionId" text,
           namespace text,
           transport text,
           operation text,
@@ -137,21 +141,25 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           name text,
           type text,
           tool_use_id text,
-          id text,
-          text text,
-          item jsonb,
-          ${activityIdRecordColsSql}
+          id text
         )
-        cross join lateral jsonb_to_record(
-          case when jsonb_typeof(pr.item) = 'object'
-            then pr.item else '{}'::jsonb end
-        ) as ir(
-          type text,
-          tool_use_id text,
-          id text,
-          name text,
-          text text
-        )
+        left join lateral (
+          select _ir.type, _ir.tool_use_id, _ir.id, _ir.name
+          from jsonb_to_record(er.payload -> 'item') as _ir(
+            type text,
+            tool_use_id text,
+            id text,
+            name text
+          )
+          where ev.event_type in ('item.started', 'item.completed')
+            and jsonb_typeof(er.payload -> 'item') = 'object'
+          offset 0
+        ) as ir on true
+        left join lateral (
+          select case ${foldableActivityMatchedArrayCasesSql} else null end as matched
+          where ev.event_type in (${foldableActivityTypesSql})
+          offset 0
+        ) as act on true
         where ${scopeWhere}
           and ev.event_type in (${workPreviewEventTypesSql})
           and er.schema = 'paperclip.prp.event.v1'
@@ -160,12 +168,10 @@ function buildWorkPreviewCallsFromSql(scopeWhere: SQL, includeRunId: boolean): S
           and er."eventType" = ev.event_type
         offset 0
       ) e
-      left join (values ${activityRows}) activity(type, schema, id_key, name)
-        on activity.type = e.event_type and e.p_schema = activity.schema and (e.p_activity_ids ->> activity.id_key) is not null
       where (
           (e.event_type in ('tool.execution.started','tool.execution.progressed','tool.execution.completed') and e.p_schema = 'paperclip.tool.execution.v1')
           or (e.event_type in ('item.started','item.completed') and e.item_type in ('tooluse','toolresult'))
-          or activity.type is not null
+          or e.activity_kind is not null
           or e.event_type = 'verification.recorded'
           or (e.event_type = 'item.completed' and (e.p_kind = 'verification' or ((e.p_kind = 'reasoning' or e.p_channel in ('progress','commentary')) and e.has_nonempty_text)))
         )

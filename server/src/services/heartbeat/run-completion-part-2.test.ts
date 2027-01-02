@@ -19,7 +19,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { createNativeRunLogCoverageVerifier, formatNativeRunLogEvent } from "../native-runtime/native-run-log-export.js";
 import type { Db } from "@paperclipai/db";
-import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations } from "@paperclipai/db";
+import { activityLog, agents, agentWakeupRequests, approvals, chatCompletionDeliveries, chatTaskHandoffs, companySecrets, companySecretVersions, issueApprovals, budgetIncidents, budgetPolicies, budgetReservations, companies, completionContracts, costEvents, createDb, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS, environmentLeases, environments, heartbeatRuns, heartbeatRunEvents, issueComments, issueQuestionResponseDeliveries, issueRecoveryActions, issues, issueThreadInteractions, nativeRunFinalizations, plugins } from "@paperclipai/db";
 import { and, eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
@@ -79,6 +79,9 @@ import { NativePredecessorRetirementUnprovenError } from "../native-runtime/pred
 import { createUnconfirmedPluginCheckpointError } from "../environment-task-runtime.js";
 import { pluginTaskResumeRefused } from "../plugin-task-resume.js";
 import { executionWorkspaceService } from "../execution-workspaces.js";
+import { ChatCompletionSupersededError } from "../chat-completion-delivery.js";
+import { environmentRuntimeService } from "../environment-runtime.js";
+import { environmentService } from "../environments.js";
 import { resetTables } from "../../__tests__/helpers/reset-tables.js";
 import { db, fixture, read, support, useRunCompletionHarness } from "./__tests__/run-completion-harness.js";
 
@@ -2821,4 +2824,129 @@ describe.skipIf(!support.supported && !process.env.PAPERCLIP_TEST_DATABASE_URL)(
       }
     },
   );
+
+  it.each([
+    ["setup", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+    ["setup", "wrapped ChatCompletionSupersededError", () => new Error("retry setup failed", { cause: new ChatCompletionSupersededError() })],
+    ["run", "direct ChatCompletionSupersededError", () => new ChatCompletionSupersededError()],
+  ] as const)(
+    "records chat_completion_superseded without retries when %s fails with %s",
+    async (phase, _label, buildError) => {
+      const f = await fixture(
+        {
+          runtimeMode: "native",
+          contextSnapshot: { wakeReason: "chat_task_completed" },
+        },
+        `CS${randomUUID().slice(0, 4)}`,
+      );
+
+      if (phase === "setup") {
+        await f.completion.failRunSetup({
+          ...f.setup(buildError(), false),
+          nativeDispatchMayHaveStarted: true,
+        });
+      } else {
+        await f.completion.failRun(f.failure(buildError()));
+      }
+
+      const failed = await read(f.run.id);
+      expect(failed).toMatchObject({
+        status: "failed",
+        errorCode: "chat_completion_superseded",
+      });
+      expect(failed.resultJson).not.toHaveProperty("failureCause");
+      expect(
+        agentRunFailureCause({ errorCode: failed.errorCode, providerFailureCategory: null }),
+      ).toBe("task_changed");
+      expect(f.deps.scheduleBoundedRetryForRun).not.toHaveBeenCalled();
+      expect(
+        f.deps.scheduleInteractionContinuationInfrastructureRetryIfEligible,
+      ).not.toHaveBeenCalled();
+      expect(f.deps.releaseIssueExecutionAndPromote).toHaveBeenCalledWith(
+        expect.objectContaining({ id: f.run.id, errorCode: "chat_completion_superseded" }),
+        expect.objectContaining({ suppressImmediateRecovery: true }),
+      );
+      expect(f.deps.finalizeAgentStatus).toHaveBeenCalledWith(
+        f.agent.id,
+        "failed",
+        expect.any(String),
+        expect.objectContaining({ keepIdleOnFailure: true }),
+      );
+    },
+  );
+
+  it("routes a plugin environment driver with no running worker to plugin_worker_unavailable in failRunSetup", async () => {
+    const f = await fixture({ runtimeMode: "legacy" }, `PW${randomUUID().slice(0, 4)}`);
+    const pluginId = randomUUID();
+    const pluginKey = `acme.cold-wake-${pluginId.slice(0, 8)}`;
+    const driverKey = "cold-driver";
+    await db.insert(plugins).values({
+      id: pluginId,
+      pluginKey,
+      packageName: "@acme/cold-wake",
+      version: "1.0.0",
+      apiVersion: 1,
+      categories: ["automation"],
+      manifestJson: {
+        id: pluginKey,
+        apiVersion: 1,
+        version: "1.0.0",
+        displayName: "Cold Wake Driver",
+        description: "Test cold-wake plugin environment driver",
+        author: "Acme",
+        categories: ["automation"],
+        capabilities: ["environment.drivers.register"],
+        entrypoints: { worker: "dist/worker.js" },
+        environmentDrivers: [{ driverKey, displayName: "Cold Driver", configSchema: { type: "object" } }],
+      },
+      status: "ready",
+      installOrder: 1,
+      updatedAt: new Date(),
+    } as never);
+    const environment = await environmentService(db).create(f.run.companyId, {
+      name: "Cold Wake Plugin Env",
+      driver: "plugin",
+      status: "active",
+      config: { pluginKey, driverKey, driverConfig: {} },
+      envVars: {},
+    });
+    const runtime = environmentRuntimeService(db, {
+      pluginWorkerManager: {
+        isRunning: () => false,
+        getWorker: () => null,
+        call: vi.fn(),
+      } as never,
+    });
+    const orchestrator = environmentRunOrchestrator(db, { environmentRuntime: runtime });
+    const outerErr = await orchestrator
+      .acquireLease({
+        companyId: f.run.companyId,
+        environment: environment as never,
+        issueId: null,
+        agentId: f.agent.id,
+        heartbeatRunId: f.run.id,
+        persistedExecutionWorkspace: null,
+        executionWorkspaceSettings: null,
+        adapterType: "process",
+      })
+      .catch((err: unknown) => err);
+
+    f.deps.scheduleBoundedRetryForRun.mockResolvedValueOnce({
+      outcome: "not_scheduled",
+      reason: "Fixture scheduler boundary",
+      issueId: null,
+    });
+    await f.completion.failRunSetup(f.setup(outerErr, false));
+
+    const failed = await read(f.run.id);
+    expect(failed).toMatchObject({
+      status: "failed",
+      errorCode: "plugin_worker_unavailable",
+      resultJson: { executionRecovery: { kind: "bootstrap", providerWorkStarted: false } },
+    });
+    expect(f.deps.scheduleBoundedRetryForRun).toHaveBeenCalledWith(
+      expect.objectContaining({ id: f.run.id, errorCode: "plugin_worker_unavailable" }),
+      f.agent,
+    );
+  });
 });

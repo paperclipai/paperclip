@@ -933,6 +933,7 @@ describe("AppDefinition catalog", () => {
           app.slug === "lovable" ||
           app.slug === "higgsfield" ||
           app.slug === "greptile" ||
+          app.slug === "x" ||
           (app.slug === "gmail" && method.capabilityProfile?.key === "archive")
         ) {
           expect(recommendedDefaultsForApp(app, method.key)).toEqual({
@@ -1036,7 +1037,7 @@ describe("AppDefinition catalog", () => {
       "similarweb",
       "xero",
     ]);
-    expect(APP_STORE_DEFINITIONS).toHaveLength(336);
+    expect(APP_STORE_DEFINITIONS).toHaveLength(337);
     const connectableSlugs = new Set(
       CONNECTABLE_APP_DEFINITIONS.map((entry) => entry.slug),
     );
@@ -6830,4 +6831,81 @@ it("includes Higgsfield as a hosted MCP OAuth DCR connector", () => {
     unlisted: "write",
   });
   expect(app!.agentInstructions?.id).toBe("higgsfield-default-v1");
+});
+
+it("includes X as a hosted MCP connector with Customer OAuth and Bearer Token methods", () => {
+  const app = APP_STORE_DEFINITIONS.find((entry) => entry.slug === "x");
+  expect(app).toBeDefined();
+  expect(app!.categories).toEqual(["communication", "content"]);
+  expect(app!.branding).toMatchObject({
+    logoUrl: "/brands/apps/x.svg",
+    darkLogoUrl: "/brands/apps/x-dark.svg",
+  });
+  expect(getAppDefinitionForUrl("https://api.x.com/mcp")?.slug).toBe("x");
+  expect(app!.methods.map((method) => method.key)).toEqual([
+    "customer-read-oauth",
+    "customer-write-oauth",
+    "mcp-bearer-token",
+  ]);
+  expect(app!.methods[0]).toMatchObject({
+    key: "customer-read-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["customer"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    capabilityProfile: { key: "read" },
+    defaults: {
+      serverUrl: "https://api.x.com/mcp",
+      discoveryUrl: "https://api.x.com/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://x.com/i/oauth2/authorize",
+      tokenEndpoint: "https://api.x.com/2/oauth2/token",
+      scopesHint: [
+        "tweet.read",
+        "users.read",
+        "bookmark.read",
+        "follows.read",
+        "like.read",
+        "list.read",
+        "offline.access",
+      ],
+    },
+  });
+  expect(app!.methods[1]).toMatchObject({
+    key: "customer-write-oauth",
+    transport: "mcp_remote",
+    auth: "oauth",
+    ownershipModes: ["customer"],
+    grantKinds: ["user"],
+    riskTier: "S4",
+    capabilityProfile: { key: "write" },
+    defaults: {
+      serverUrl: "https://api.x.com/mcp",
+      discoveryUrl: "https://api.x.com/.well-known/oauth-protected-resource",
+      authorizationEndpoint: "https://x.com/i/oauth2/authorize",
+      tokenEndpoint: "https://api.x.com/2/oauth2/token",
+    },
+  });
+  expect(app!.methods[2]).toMatchObject({
+    key: "mcp-bearer-token",
+    transport: "mcp_remote",
+    auth: "api_key",
+    ownershipModes: ["customer"],
+    grantKinds: ["organization", "user"],
+    riskTier: "S3",
+    capabilityProfile: { key: "read" },
+    defaults: {
+      serverUrl: "https://api.x.com/mcp",
+    },
+    keyPlacement: {
+      location: "header",
+      name: "Authorization",
+      prefix: "Bearer ",
+    },
+  });
+  expect(app!.reviewedTools).toMatchObject({
+    quarantineNewEntries: true,
+    unlisted: "write",
+  });
+  expect(app!.agentInstructions?.id).toBe("x-default-v1");
 });

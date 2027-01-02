@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { AgentLifecycleState } from "./types/agent-lifecycle.js";
-import type { MUSE_ASSET_VERSIONS, MuseStopBoundary } from "./muse-protocol.js";
+import { museStopBoundarySchema, type MUSE_ASSET_VERSIONS, type MuseStopBoundary } from "./muse-protocol.js";
 
 /** Only transient pairing responses contain the ticket/setup instruction. */
 export interface MuseBinding {
@@ -28,6 +28,7 @@ export const musePairingInputSchema = z.union([
   z.object({ freshSetup: museFreshSetupReviewSchema, confirm: z.literal(true) }).strict(),
 ]);
 export interface MuseConnection {
+  readReview?: { reviewId: string; documentReads: number; wakeCommentReads: number };
   freshSetup?: { review: MuseFreshSetupReview | null; pending: boolean; unavailable?: boolean };
   enabled: boolean; publicOrigin: string | null; agentStatus: string; agentLifecycleState: AgentLifecycleState;
   canConfigureConnection: boolean; binding: MuseBinding | null; usage: null; cost: null;
@@ -43,7 +44,7 @@ export interface MuseVerifyInput { bindingId: string; generation: number; expect
 export interface MuseRevokeInput extends MuseVerifyInput {}
 
 export const musePickupTargetSchema = z.object({ issueId: z.uuid(), runId: z.uuid() }).strict();
-export const musePickupSchema = musePickupTargetSchema.extend({
+const taskPickup = musePickupTargetSchema.extend({
   bindingId: z.uuid(),
   generation: z.number().int().positive(),
   expectedRevision: z.number().int().positive(),
@@ -51,11 +52,24 @@ export const musePickupSchema = musePickupTargetSchema.extend({
   expectedRunUpdatedAt: z.iso.datetime(),
   confirm: z.literal(true),
 });
-export type MusePickupInput = z.infer<typeof musePickupSchema>;
-export type MusePickupSelection = Omit<MusePickupInput, "confirm">;
+const messagePickup = taskPickup.extend({
+  kind: z.literal("message"),
+  expectedChat: z.object({ commentId: z.uuid(), digest: z.string().regex(/^[0-9a-f]{64}$/) }).strict(),
+});
+const taskSelection = taskPickup.omit({ confirm: true });
+const messageSelection = messagePickup.omit({ confirm: true });
+export const musePickupSelectionSchema = z.union([taskSelection, messageSelection]);
+export const musePickupSchema = z.union([taskPickup, messagePickup]);
+type TaskSelection = z.infer<typeof taskSelection> & { kind?: never; expectedChat?: never };
+type MessageSelection = z.infer<typeof messageSelection>;
+export type MusePickupSelection = TaskSelection | MessageSelection;
+export type MusePickupInput = MusePickupSelection & { confirm: true };
 export type MusePickupEligibility =
   | { selection: null }
-  | { selection: MusePickupSelection; taskTitle: string; taskIdentifier: string | null };
+  | ({ taskTitle: string; taskIdentifier: string | null } & (
+    | { selection: TaskSelection; chatMessage?: never }
+    | { selection: MessageSelection; chatMessage: string }
+  ));
 export type MusePickupReceipt = { runId: string; status: "submitted" };
 
 /** Muse may copy a registered wrapper to a numbered sibling. Match the client's exact filename rules. */
@@ -77,6 +91,11 @@ export interface MuseDetectorCleanupEvidence {
   recordedAt: string; observedAt: string; operatorId: string | null; hookId: string | null;
 }
 export interface MuseAttestStopInput { boundary: MuseStopBoundary; expectedRevision: number; workerStopped: true }
+export const museReconcileReadsSchema = z.object({
+  boundary: museStopBoundarySchema, expectedRevision: z.number().int().positive(),
+  reviewId: z.string().regex(/^sha256:[0-9a-f]{64}$/), confirm: z.literal(true),
+}).strict();
+export type MuseReconcileReadsInput = z.infer<typeof museReconcileReadsSchema>;
 
 export interface MuseQualificationBeginResult { qualificationId: string; startedAt: string; expiresAt: string; revision: number }
 export interface MuseQualificationEvidence {

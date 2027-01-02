@@ -1,5 +1,6 @@
 import express from "express";
 import request from "supertest";
+import { acknowledgeGrokWake } from "../modules/external-agents/grok-wake-offer.js";
 import { grokBotRoutes } from "../routes/grok-bot.js";
 import { publicMcpIngressRoutes } from "../routes/public-mcp.js";
 import { createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
@@ -867,6 +868,76 @@ describe("durable Grok routine qualification", () => {
     expect(receipt).toMatchObject({ status: "acknowledged", remoteTerminationConfirmed: false });
     expect(receipt).not.toHaveProperty("assignmentId");
     expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, work.id)))[0]?.status).toBe("accepted");
+  });
+
+  it.each([
+    ["ownership loss", false], ["ownership loss", true],
+    ["turn_stopping", false], ["turn_stopping", true],
+    ["binding change", true], ["controller change", true],
+  ] as const)("withholds a Grok wake offer after %s during inbox lookup (replay=%s)", async (change, replay) => {
+    const f = await fixture();
+    const { work, task, run } = await f.admitWork("offered");
+    const text = "Original task instructions";
+    await db.update(dotRunnerAssignments).set({ projection: { text } }).where(eq(dotRunnerAssignments.id, work.id));
+    const wake = await f.service.reserve({ companyId: f.company.id, agentId: f.agent.id, bindingId: f.pairing.bindingId,
+      assignmentId: work.id, kind: "mailbox_updated", sourceEventId: randomUUID() });
+    await f.service.send(f.company.id, f.agent.id, wake.id);
+    const ack = { correlationId: wake.id, bindingId: wake.bindingId, bindingGeneration: wake.bindingGeneration };
+    const broker = dotRunnerBroker(db);
+    const read = (id: string) => broker.read(f.principal, id, { compactChatOffer: true });
+    const acknowledge = () => f.service.acknowledgeWithOfferHint(f.principal, ack);
+    const dispatch = async () => (await db.select().from(grokBotDispatches).where(eq(grokBotDispatches.id, wake.id)))[0]!;
+    if (replay) {
+      await expect(acknowledgeGrokWake(acknowledge, true, read)).resolves.toMatchObject({
+        assignmentId: work.id, offerAvailable: true, assignment: { text },
+      });
+    }
+    const before = await dispatch();
+    const result = await acknowledgeGrokWake(acknowledge, true, async id => {
+      const { pending } = await db.transaction(async tx => {
+        await tx.select({ id: dotAgentBindings.id }).from(dotAgentBindings).where(eq(dotAgentBindings.id, wake.bindingId)).for("update");
+        const [holder] = await tx.execute<{ pid: number }>(sql`select pg_backend_pid() as pid`);
+        const pending = read(id).then(value => ({ value }), error => ({ error }));
+        await vi.waitFor(async () => {
+          const [state] = await db.execute<{ waiting: boolean }>(sql`select exists (
+            select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'
+              and query ilike '%dot_agent_bindings%' and ${holder!.pid} = any(pg_blocking_pids(pid))
+          ) as waiting`);
+          expect(state?.waiting).toBe(true);
+        }, { timeout: 5000, interval: 20 });
+        if (change === "ownership loss") {
+          await tx.update(issues).set({ checkoutRunId: null, executionRunId: null }).where(eq(issues.id, task.id));
+        } else if (change === "turn_stopping") {
+          await tx.update(heartbeatRuns).set({ nativePhase: "turn_stopping" }).where(eq(heartbeatRuns.id, run.id));
+        } else if (change === "binding change") {
+          await tx.update(dotAgentBindings).set({ generation: wake.bindingGeneration + 1 }).where(eq(dotAgentBindings.id, wake.bindingId));
+        } else {
+          const controllerGeneration = work.controllerGeneration + 1;
+          await tx.update(nativeRunFinalizations).set({ controllerGeneration }).where(eq(nativeRunFinalizations.runId, run.id));
+          await tx.update(dotRunnerAssignments).set({ controllerGeneration }).where(eq(dotRunnerAssignments.id, work.id));
+        }
+        return { pending };
+      });
+      const outcome = await pending;
+      if ("error" in outcome) throw outcome.error;
+      return outcome.value;
+    });
+    expect(result).toMatchObject({ status: "acknowledged", correlationId: wake.id, offerAvailable: false });
+    expect(result).not.toHaveProperty("assignmentId");
+    expect(result).not.toHaveProperty("assignment");
+    const saved = await dispatch();
+    expect(saved.acknowledgedAt).toEqual(replay ? before.acknowledgedAt : expect.any(Date));
+    if (change === "controller change") {
+      await expect(acknowledgeGrokWake(acknowledge, true, read)).resolves.toMatchObject({
+        assignmentId: work.id, offerAvailable: true, assignment: { text },
+      });
+    } else {
+      await expect(acknowledge()).rejects.toMatchObject({ code: "access_denied", status: 409 });
+    }
+    expect(await dispatch()).toEqual(saved);
+    expect(await db.select({ id: activityLog.id }).from(activityLog).where(and(eq(activityLog.companyId, f.company.id),
+      eq(activityLog.action, "grok.wake_acknowledged")))).toHaveLength(1);
+    expect(await db.select().from(dotRunnerOperations).where(eq(dotRunnerOperations.assignmentId, work.id))).toHaveLength(0);
   });
 
   it("returns the exact offered assignment on acknowledgement and retries only while it can be accepted", async () => {

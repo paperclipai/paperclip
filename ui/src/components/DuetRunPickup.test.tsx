@@ -48,6 +48,21 @@ describe("Duet pickup", () => {
     ]);
   });
 
+  it("goes from the selected run to pickup without asking for inbox discovery", async () => {
+    await act(async () => button("Copy pickup prompt").click());
+    const prompt = writeText.mock.calls[0]![0];
+    expect(prompt).toContain(`agentId is ${run.agentId}`);
+    expect(prompt).toContain(`assignment.runId matches ${run.id}`);
+    expect(prompt).toContain(`paperclip_duet_pick_up with runId ${run.id}`);
+    expect(prompt).toMatch(/report or finish for this run.*before any pickup.*paperclip_duet_pick_up/);
+    expect(prompt).toMatch(/reconnecting.*repeat only that read/i);
+    expect(prompt).toMatch(/paperclip_duet_read.*paperclip_duet_accept/);
+    expect(prompt).toMatch(/pending, reserved or admitted.*paperclip_duet_operation_status.*same assignmentId and requestId/i);
+    expect(prompt).toMatch(/distinct.*requestId.*finish/i);
+    expect(prompt).toMatch(/only.*finish.*confirm/i);
+    expect(prompt).not.toContain("paperclip_duet_inbox");
+  });
+
   it("keeps the exact prompt selectable after clipboard failure and allows a retry", async () => {
     writeText.mockRejectedValueOnce(new Error("Denied"));
     await act(async () => button("Copy pickup prompt").click());
@@ -80,6 +95,20 @@ describe("Duet pickup", () => {
     await act(async () => button("Close agent setup").click());
     expect(document.querySelector('[role="dialog"]')).toBeNull();
     expect(link.textContent).toContain("claude.ai/duet");
+  });
+
+  it("replaces the open prompt with run guidance when an offer loses ownership", async () => {
+    const offer = { ...run, status: "running", execution: { ...run.execution, phase: "waiting_for_provider" as const } };
+    act(() => root.render(<DuetRunPickup activeRun={offer} />));
+    await act(async () => button("Copy pickup prompt").click());
+    expect(document.querySelector('[aria-label="Setup prompt"]')).not.toBeNull();
+    const nextAction = "This assignment is no longer current. Wait for the run to end or use Stop.";
+    const lost = { ...offer, execution: { ...offer.execution, manualPickup: undefined, cause: "duet_assignment_unavailable", nextAction } };
+    act(() => root.render(<DuetRunPickup activeRun={lost} />));
+    expect(container.textContent).toContain(nextAction);
+    expect(button("Copy pickup prompt")).toBeUndefined();
+    expect(document.querySelector('[aria-label="Setup prompt"]')).toBeNull();
+    expect(container.querySelector("a")?.getAttribute("href")).toBe("/agents/leo/runs/queued-one");
   });
 
   it("closes the open preview at the offer deadline without waiting for a refresh", async () => {

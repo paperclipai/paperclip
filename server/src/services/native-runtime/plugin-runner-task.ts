@@ -13,6 +13,7 @@ import { redactSensitiveText } from "../../redaction.js";
 import type { NativeExecutionContext } from "./native-execution-context.js";
 import {
   RemoteRunnerRecoveryError,
+  SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS,
   attachRemoteRunnerRecoveryDiagnostic,
   diagnosticMatchesSettledRunnerExit,
   formatStoppedPluginTaskCompletionDiagnostic,
@@ -31,6 +32,27 @@ import {
 import { createSameTaskRetirementTransport } from "./plugin-runner-task-retirement.js";
 
 const RELAUNCH_TICKET_TTL_MS = 60_000;
+const REATTACHMENT_RETRY_DELAYS_MS = [100, 300] as const;
+
+async function retryReattachmentPluginTaskOperation<T>(
+  operation: () => Promise<T>,
+  deadlineMs: number,
+): Promise<T> {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      return await operation();
+    } catch (error) {
+      if (readRemoteRunnerRecoveryError(error)) throw error;
+      const meta = readPluginTaskError(error);
+      const backoffMs = REATTACHMENT_RETRY_DELAYS_MS[attempt];
+      if (!meta || isNonRetryablePluginTaskError(meta) || backoffMs === undefined || Date.now() + backoffMs >= deadlineMs) {
+        throw error;
+      }
+      await new Promise<void>(resolve => setTimeout(resolve, backoffMs));
+      if (Date.now() >= deadlineMs) throw error;
+    }
+  }
+}
 
 async function createStoppedPluginRunnerTaskError(
   task: (operation: unknown) => Promise<unknown>,
@@ -40,14 +62,19 @@ async function createStoppedPluginRunnerTaskError(
   settledExitPolicy?: SettledRemoteRunnerExitPolicy,
 ): Promise<unknown> {
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
+  const readStateTimeoutMs = settledExitPolicy ? SETTLED_EXIT_PROOF_READ_STATE_TIMEOUT_MS : undefined;
+  const readStateDeadline = readStateTimeoutMs !== undefined ? Date.now() + readStateTimeoutMs : 0;
   const { durableState, readStateRecord, exitedDiagnostics } =
     operation.kind === "read_state"
       ? await readStoppedPluginTaskDiagnostics({
           status,
-          readState: () => task(operation),
+          readState: readStateTimeoutMs !== undefined
+            ? () => retryReattachmentPluginTaskOperation(() => task(operation), readStateDeadline)
+            : () => task(operation),
           parseStateResult: (raw) => environmentTaskResultSchema.parse(raw),
           matchesIdentity: (state) => pluginRunnerStateMatchesIdentity(state, operation.identity),
           redact: redactSensitiveText,
+          ...(readStateTimeoutMs !== undefined ? { timeoutMs: readStateTimeoutMs } : {}),
         })
       : { durableState: "not_retained" as const, readStateRecord: undefined, exitedDiagnostics: {} };
   const error = new RemoteRunnerRecoveryError({
@@ -75,29 +102,17 @@ export async function verifyPluginRunnerTaskReattachment(
   const operation = environmentTaskOperationSchema.parse({ kind: "read_state", identity });
   if (operation.kind !== "read_state") throw new Error("Plugin Runner recovery identity unavailable");
   let rawStatus: unknown;
-  const retryDelaysMs = [100, 300] as const;
-  const reattachDeadline = Date.now() + DEFAULT_STATUS_READ_WINDOW_MS;
-  for (let attempt = 0; ; attempt += 1) {
-    try {
-      rawStatus = await task({ kind: "status" });
-      break;
-    } catch (error) {
-      if (readRemoteRunnerRecoveryError(error)) throw error;
-      const meta = readPluginTaskError(error);
-      if (
-        meta &&
-        !isNonRetryablePluginTaskError(meta) &&
-        attempt < retryDelaysMs.length &&
-        Date.now() < reattachDeadline
-      ) {
-        await delay(retryDelaysMs[attempt]!);
-        continue;
-      }
-      throw attachRemoteRunnerRecoveryDiagnostic(error, {
-        stage: "process_verification",
-        reason: "probe_transport_failed",
-      });
-    }
+  try {
+    rawStatus = await retryReattachmentPluginTaskOperation(
+      () => task({ kind: "status" }),
+      Date.now() + DEFAULT_STATUS_READ_WINDOW_MS,
+    );
+  } catch (error) {
+    if (readRemoteRunnerRecoveryError(error)) throw error;
+    throw attachRemoteRunnerRecoveryDiagnostic(error, {
+      stage: "process_verification",
+      reason: "probe_transport_failed",
+    });
   }
   const parsedStatus = environmentTaskResultSchema.safeParse(rawStatus);
   if (!parsedStatus.success || parsedStatus.data.kind !== "status") {
@@ -325,7 +340,8 @@ export function createPluginRunnerTaskOwner(input: {
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
     const provider = input.harness === "codex" ? "openai" : input.harness === "claude" ? "anthropic" : input.harness;
     const retryDeadline = Date.now() + PROJECT_AUTH_RETRY_WINDOW_MS;
-    const deadline = input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
+    const currentDeadline = () =>
+      input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
     let validation!: PluginEnvironmentTaskResult;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -334,12 +350,12 @@ export function createPluginRunnerTaskOwner(input: {
       } catch (error) {
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
         const pluginTaskError = readPluginTaskError(error), backoffMs = projectAuthRetryDelayMs(attempt);
-        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= deadline) {
+        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= currentDeadline()) {
           throw error;
         }
         await delay(backoffMs, undefined, input.executionContext ? { signal: input.executionContext.signal } : undefined).catch(() => {});
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
-        if (Date.now() >= deadline) throw error;
+        if (Date.now() >= currentDeadline()) throw error;
       }
     }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");

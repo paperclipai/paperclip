@@ -402,6 +402,15 @@
   --status-task-icon-blocked: var(--status-task-blocked);         /* #dc2626 both modes */
   --status-task-icon-cancelled: #52585d;
   --status-task-icon-in_queue: var(--status-task-icon-in_progress); /* blocked shape, same mode-aware blue */
+  --presence-1: #2563eb;
+  --presence-2: #be185d;
+  --presence-3: #15803d;
+  --presence-4: #7c3aed;
+  --presence-5: #b45309;
+  --presence-6: #0f766e;
+  --presence-7: #b91c1c;
+  --presence-8: #4d7c0f;
+  --presence-foreground: #ffffff;
   /* Inline edit diffs (task chat edit rows and the turn changes card). Line
      tints derive from the status icon hues so both modes stay in step. */
   --diff-add-fg: var(--status-task-icon-done);
@@ -5383,6 +5392,7 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
   --agent-setup-copied-hold: 2400ms;
   --agent-setup-popover-width: 21rem;
   --agent-setup-collision-padding: 12;
+  --agent-setup-preview-min-height: calc(var(--spacing) * 16);
   --agent-setup-preview-height: clamp(6rem, 27dvh, 12rem);
   --agent-setup-logo-size: calc(var(--spacing) * 7);
   --agent-setup-logo-overlap: calc(var(--spacing) * -1.5);
@@ -5430,13 +5440,20 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 .agent-setup-popover {
   width: min(var(--agent-setup-popover-width), calc(100vw - var(--spacing) * 6));
   max-height: var(--radix-popover-content-available-height);
+  overflow-y: auto;
   box-shadow: var(--shadow-profile-popover);
 }
 .agent-setup-popover[data-state="open"] { animation: tc-fade-in var(--motion-duration-base) var(--motion-ease-out-expo); }
 .agent-setup-popover[data-state="closed"] { animation: none; }
+.agent-setup-preview-wrap {
+  display: flex;
+  flex-direction: column;
+  box-sizing: content-box;
+  flex-basis: var(--agent-setup-preview-height);
+}
 .agent-setup-preview {
-  height: var(--agent-setup-preview-height);
-  max-height: max(3rem, calc(var(--radix-popover-content-available-height) - 12rem));
+  height: var(--agent-setup-preview-min-height);
+  flex-grow: 1;
   scrollbar-width: thin;
 }
 .agent-setup-preview-logos { transform: translateY(-25%); }
@@ -5452,9 +5469,6 @@ span.paperclip-mention-chip[data-mention-kind="external-object"] {
 @media (prefers-reduced-motion: reduce) {
   .agent-setup-logo { transition: none; transform: none !important; }
   .agent-setup-popover, .agent-setup-check, .agent-setup-confirmation { animation: none !important; }
-}
-@media (max-height: 420px) {
-  .agent-setup-popover { overflow-y: auto; }
 }
 
 /* Task-row design specimen. Opt-in until visual review; production defaults stay
@@ -9441,6 +9455,11 @@ html[data-design-proposal] .agent-markdown-name-field [data-slot="input"],
   --doc-inset-code: 0.35em;
   --doc-line: 1.6em;
   --doc-radius-round: 9999px;
+  --doc-caret-width: 2px;
+  --doc-caret-reach: 0.35em;
+  --doc-caret-label-duration: var(--motion-duration-fast);
+  --doc-person-ring: 2px;
+  --doc-person-gap: 1px;
   --doc-text-lightness: 0.52;
   --doc-text-chroma: 0.15;
   --doc-highlight-lightness: 0.92;

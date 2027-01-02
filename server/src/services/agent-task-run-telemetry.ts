@@ -556,7 +556,13 @@ export async function emitAgentTaskRunById(
         driverKind: heartbeatRuns.driverKind,
         runtimeMode: heartbeatRuns.runtimeMode,
         nativePhase: heartbeatRuns.nativePhase,
-        resultJson: sql<Record<string, unknown> | null>`jsonb_build_object('providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'))`,
+        resultJson: sql<Record<string, unknown> | null>`jsonb_build_object(
+          'providerFailure', jsonb_build_object('category', ${heartbeatRuns.resultJson}->'providerFailure'->'category'),
+          'connectionFailure', jsonb_build_object(
+            'provider', ${heartbeatRuns.resultJson}->'connectionFailure'->'provider',
+            'reason', ${heartbeatRuns.resultJson}->'connectionFailure'->'reason'
+          )
+        )`,
       })
       .from(heartbeatRuns)
       .where(and(eq(heartbeatRuns.id, input.runId), eq(heartbeatRuns.companyId, input.companyId)))

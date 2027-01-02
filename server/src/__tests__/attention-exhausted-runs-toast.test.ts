@@ -12,6 +12,7 @@ import {
 } from "@paperclipai/db";
 import { listAttentionExhaustedRuns } from "../services/attention-exhausted-runs.js";
 import { listFailedRunsWithNewerRun } from "../services/attention-source-eligibility.js";
+import { loadBlockedInboxActiveWakes } from "../services/blocked-inbox-liveness-queries.js";
 import { loadSharedAttentionLivenessFacts } from "../services/issue-review-attention-queries.js";
 import {
   createAttentionServiceHarness,
@@ -672,15 +673,18 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
     `);
     const allCandidateIds = Array.from(allCandidateRows).map((row) => row.id);
     expect(allCandidateIds).toHaveLength(2_100);
-    // Spread 180 active wakes evenly across the entire sorted candidate array,
-    // explicitly including both endpoints (`allCandidateIds[0]` and `allCandidateIds[2099]`).
-    const wakeIssueIds = Array.from(
-      { length: 180 },
-      (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
-    );
-    expect(new Set(wakeIssueIds).size).toBe(180);
-    expect(wakeIssueIds[0]).toBe(allCandidateIds[0]);
-    expect(wakeIssueIds[179]).toBe(allCandidateIds[allCandidateIds.length - 1]);
+      const baseWakeIssueIds = Array.from(
+        { length: 180 },
+        (_, idx) => allCandidateIds[Math.round((idx * (allCandidateIds.length - 1)) / 179)]!,
+      );
+      baseWakeIssueIds[1] = allCandidateIds[63]!;
+      baseWakeIssueIds[2] = allCandidateIds[64]!;
+      const wakeIssueIds = [...new Set(baseWakeIssueIds)];
+      expect(wakeIssueIds).toHaveLength(180);
+      expect(wakeIssueIds[0]).toBe(allCandidateIds[0]);
+      expect(wakeIssueIds).toContain(allCandidateIds[63]);
+      expect(wakeIssueIds).toContain(allCandidateIds[64]);
+      expect(wakeIssueIds[179]).toBe(allCandidateIds[allCandidateIds.length - 1]);
 
     await db.execute(sql`
       INSERT INTO ${agentWakeupRequests} (id, company_id, agent_id, source, status, reason, payload)
@@ -792,6 +796,47 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
       expect(autoBuffers).toBeLessThan(900);
       expect(genericBuffers).toBeLessThan(900);
 
+      const collectPlanNodes = (node: Record<string, unknown>): Array<Record<string, unknown>> => {
+        const children = Array.isArray(node.Plans) ? (node.Plans as Array<Record<string, unknown>>) : [];
+        return [node, ...children.flatMap(collectPlanNodes)];
+      };
+      const assertBucketRangeAndBitPlaneIndexPlan = (plan: Record<string, unknown>) => {
+        const nodes = collectPlanNodes(plan);
+        expect(
+          nodes.filter(
+            (n) =>
+              n["Node Type"] === "Seq Scan" &&
+              n["Relation Name"] === "agent_wakeup_requests" &&
+              String(n["Filter"] ?? "").includes("payload"),
+          ),
+        ).toEqual([]);
+        const activeIssueIdxNodes = nodes.filter(
+          (n) => n["Index Name"] === "agent_wakeup_requests_company_active_issue_idx",
+        );
+        expect(activeIssueIdxNodes.length).toBeGreaterThanOrEqual(3);
+        expect(
+          activeIssueIdxNodes.some((n) => String(n["Index Cond"] ?? "").includes("minId")),
+        ).toBe(true);
+      };
+      assertBucketRangeAndBitPlaneIndexPlan(genericPlan);
+
+      const blockedToastBefore = await readWakeToastBlocks();
+      const reversedWithDupCandidates = [...allCandidateIds].reverse().concat([allCandidateIds[63]!, allCandidateIds[64]!]);
+      const { result: blockedWakes, queries: blockedWakeQueries } = await captureClientQueries(singleConnDb, () =>
+        loadBlockedInboxActiveWakes(singleConnDb, companyId, reversedWithDupCandidates),
+      );
+      const blockedToastDelta = (await readWakeToastBlocks()) - blockedToastBefore;
+      expect(blockedWakeQueries).toHaveLength(1);
+      expect(blockedWakes).toHaveLength(180);
+      expect(blockedWakes.map((w) => w.issueId).sort()).toEqual([...wakeIssueIds].sort());
+      expect(blockedToastDelta).toBe(0);
+
+      const blockedGenericPlan = await explainGenericPlanTree(singleConnDb, blockedWakeQueries[0]!);
+      const blockedGenericBuffers =
+        Number(blockedGenericPlan["Shared Hit Blocks"] ?? 0) + Number(blockedGenericPlan["Shared Read Blocks"] ?? 0);
+      assertBucketRangeAndBitPlaneIndexPlan(blockedGenericPlan);
+      expect(blockedGenericBuffers).toBeLessThan(500);
+
       // Verify recoveryActionId parity when an active wake also carries recoveryActionId.
       const recoveryActionId = randomUUID();
       const recoveryWakeId = randomUUID();
@@ -812,6 +857,94 @@ describeAttentionEmbeddedPostgres("attention exhausted runs: zero-TOAST bound lo
         issueId: wakeIssueIds[0]!,
         payloadIssueId: wakeIssueIds[0]!,
         recoveryActionId,
+      });
+    } finally {
+      await singleConnDb.$client.end({ timeout: 1 });
+    }
+  });
+
+  it("reads zero context_snapshot TOAST blocks on non-compact bound exhausted-run reads with positive TOAST control", async () => {
+    const { companyId, workerId } = await seedCompany("EXR");
+    const openIssueId = await insertIssue({ companyId, identifier: "EXR-1", title: "Open task", status: "in_progress" });
+    const at = new Date("2026-07-15T12:00:00.000Z");
+    const toastBlob64k = Array.from({ length: 16_000 }, (_, i) => ((i * 2654435761) >>> 0).toString(16).padStart(8, "0")).join("");
+    const runIds = Array.from({ length: 12 }, () => randomUUID());
+
+    await db.insert(heartbeatRuns).values(
+      runIds.map((id, idx) => ({
+        id, companyId, agentId: workerId, scopeKind: "issue" as const,
+        issueId: idx % 2 === 0 ? openIssueId : null, nativeIssueId: idx % 2 === 1 ? openIssueId : null,
+        status: "failed", error: `Failure ${idx}`, errorCode: "adapter_failed", resultJson: { stopReason: "error" },
+        contextSnapshot: { issueId: openIssueId, aiConnection: { subscriptionId: "ignored-sub" }, blob: toastBlob64k },
+        createdAt: new Date(at.getTime() + idx * 1_000), updatedAt: new Date(at.getTime() + idx * 1_000),
+        finishedAt: new Date(at.getTime() + idx * 1_000),
+      })),
+    );
+    await db.insert(heartbeatRunEvents).values(
+      runIds.map((runId) => ({
+        companyId, agentId: workerId, runId, seq: 1, eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      })),
+    );
+
+    const singleConnDb = createDb(h.connectionString, { maxConnections: 1 });
+    try {
+      await singleConnDb.$client.unsafe("ANALYZE heartbeat_runs, heartbeat_run_events, issues, agents");
+      const readRunsToastBlocks = async () => {
+        await singleConnDb.$client.unsafe("SELECT pg_stat_force_next_flush()");
+        await singleConnDb.$client.unsafe("SELECT pg_stat_clear_snapshot()");
+        const rows = (await singleConnDb.$client.unsafe(
+          `SELECT coalesce(sum(toast_blks_read + toast_blks_hit), 0)::int AS blocks
+           FROM pg_statio_user_tables WHERE relname = 'heartbeat_runs'`,
+        )) as Array<{ blocks: number }>;
+        expect(rows).toHaveLength(1);
+        return rows[0]!.blocks;
+      };
+
+      const toastBefore = await readRunsToastBlocks();
+      const { result: compactRows } = await captureClientQueries(singleConnDb, () =>
+        listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, { excludeClosedIssues: true, compact: true }),
+      );
+      const { result: nonCompactRows, queries } = await captureClientQueries(singleConnDb, () =>
+        listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, { excludeClosedIssues: true, compact: false }),
+      );
+      const toastDelta = (await readRunsToastBlocks()) - toastBefore;
+
+      expect(compactRows).toHaveLength(12);
+      expect(nonCompactRows).toHaveLength(12);
+      expect(nonCompactRows.every((r) => r.boundTaskId === openIssueId && r.account === null && !r.providerLimited)).toBe(true);
+      expect(toastDelta).toBe(0);
+
+      // Positive control: reading context_snapshot directly on this connection must increment TOAST block stats.
+      const controlBefore = await readRunsToastBlocks();
+      await singleConnDb.$client.unsafe(
+        `SELECT count(*) FROM heartbeat_runs WHERE company_id = $1 AND (context_snapshot ->> 'blob') IS NOT NULL`,
+        [companyId],
+      );
+      expect((await readRunsToastBlocks()) - controlBefore).toBeGreaterThan(0);
+
+      const genericTree = await explainGenericPlanTree(singleConnDb, queries[0]!);
+      const genericBuffers = Number(genericTree["Shared Hit Blocks"] ?? 0) + Number(genericTree["Shared Read Blocks"] ?? 0);
+      expect(genericBuffers).toBeLessThan(200);
+
+      const limitRunId = randomUUID();
+      await singleConnDb.insert(heartbeatRuns).values({
+        id: limitRunId, companyId, agentId: workerId, scopeKind: "issue", issueId: openIssueId,
+        status: "failed", error: "Quota reached", errorCode: "native_provider_usage_limit",
+        resultJson: { providerFailure: { category: "quota_exhausted", retryAt: "2099-03-01T00:00:00.000Z" } },
+        contextSnapshot: { aiConnection: { connectionId: "conn-limit-1" }, blob: toastBlob64k },
+        createdAt: new Date(at.getTime() + 99_000), updatedAt: new Date(at.getTime() + 99_000),
+        finishedAt: new Date(at.getTime() + 99_000),
+      });
+      await singleConnDb.insert(heartbeatRunEvents).values({
+        companyId, agentId: workerId, runId: limitRunId, seq: 1, eventType: "lifecycle",
+        message: "Bounded retry exhausted after 4 scheduled attempts",
+      });
+      const withLimit = await listAttentionExhaustedRuns(singleConnDb as unknown as Db, companyId, {
+        excludeClosedIssues: true, compact: false,
+      });
+      expect(withLimit.find((r) => r.id === limitRunId)).toMatchObject({
+        providerLimited: true, providerRetryAt: "2099-03-01T00:00:00.000Z", account: "conn-limit-1",
       });
     } finally {
       await singleConnDb.$client.end({ timeout: 1 });

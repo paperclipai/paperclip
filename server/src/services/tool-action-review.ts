@@ -10,6 +10,7 @@ import {
   toolActionRequests,
   toolInvocations,
   toolActionDeliveries,
+  toolPolicies,
   type Db,
 } from "@paperclipai/db";
 import { conflict, forbidden, notFound } from "../errors.js";
@@ -34,27 +35,37 @@ export async function commitToolActionReview(
     decision: "approved" | "rejected";
     rememberAction?: boolean;
     reason?: string;
+    prefetchedActionRequest?: typeof toolActionRequests.$inferSelect;
+    onTrustRuleCreated?: (policy: typeof toolPolicies.$inferSelect) => void;
     actor: { agentId?: string | null; userId?: string | null };
   },
 ) {
   if (input.actor.agentId || !input.actor.userId)
     throw forbidden("Only a human can resolve a tool review", { code: "human_review_required" });
   const userId = input.actor.userId;
-  const [source] = await db
-    .select()
-    .from(toolActionRequests)
-    .where(
-      and(
-        eq(toolActionRequests.id, input.actionRequestId),
-        eq(toolActionRequests.companyId, input.companyId),
-      ),
-    )
-    .limit(1);
+  const source =
+    input.prefetchedActionRequest &&
+    input.prefetchedActionRequest.id === input.actionRequestId &&
+    input.prefetchedActionRequest.companyId === input.companyId
+      ? input.prefetchedActionRequest
+      : (
+          await db
+            .select()
+            .from(toolActionRequests)
+            .where(
+              and(
+                eq(toolActionRequests.id, input.actionRequestId),
+                eq(toolActionRequests.companyId, input.companyId),
+              ),
+            )
+            .limit(1)
+        )[0];
   if (!source) throw notFound("Tool action request not found");
   if ((input.issueId || input.interactionId) && (!input.issueId || !input.interactionId || source.issueId !== input.issueId || source.interactionId !== input.interactionId)) {
     throw conflict("Tool action request does not belong to this interaction");
   }
   const publications: ActivityPublication[] = [];
+  let createdTrustRule: typeof toolPolicies.$inferSelect | null = null;
   const result = await db.transaction(async (tx) => {
     const [issue] = source.issueId
       ? await tx
@@ -260,7 +271,7 @@ export async function commitToolActionReview(
         throw conflict("Only an approval can remember permission");
       if (current.approvalId)
         throw conflict("Destructive actions cannot be remembered for automatic approval");
-      await toolAccessPolicyService(
+      createdTrustRule = await toolAccessPolicyService(
         tx as unknown as Db,
       ).createTrustRuleFromActionRequest({
         companyId: input.companyId,
@@ -351,5 +362,6 @@ export async function commitToolActionReview(
   if (input.decision === "rejected")
     void emitConnectionInvoked(db, source.invocationId);
   for (const publication of publications) publishActivity(publication);
+  if (createdTrustRule) input.onTrustRuleCreated?.(createdTrustRule);
   return result;
 }

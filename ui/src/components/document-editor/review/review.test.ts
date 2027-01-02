@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { verifyDocumentAnchorSelector, type DocumentAnnotationThreadWithComments } from "@paperclipai/shared";
 import { DocumentSource } from "../markdown/document-source";
 import { documentSchema as schema } from "../schema/document-schema";
-import { diffDocuments } from "./diff-documents";
+import { diffDocuments, diffWords } from "./diff-documents";
 import { resolveSuggestionChanges } from "./suggestion-changes";
 import { diffMarkdown, mergeRemoteMarkdown, planSuggestionSync, withSuggestions } from "./suggestion-patches";
 import { createSelectorForRange, locateQuote, selectedQuote } from "./text-map";
@@ -68,6 +68,18 @@ describe("diffDocuments", () => {
     expect(diffDocuments(before, parse("a\n\nb\n\nc").doc)).toEqual([]);
     const changes = diffDocuments(before, parse("x\n\nb\n\nc\n\nd").doc);
     expect(changes).toHaveLength(2);
+  });
+});
+
+describe("diffWords", () => {
+  it("keeps whole words together, and only the new part of a longer word", () => {
+    const changed = (from: string, to: string) => {
+      const [before, after] = [parse(from).doc.child(0), parse(to).doc.child(0)];
+      return diffWords(before, after).map(({ fromA, toA, fromB, toB }) => [before.textBetween(fromA, toA), after.textBetween(fromB, toB)]);
+    };
+    expect(changed("We ship red apple today", "We ship green pear today")).toEqual([["red", "green"], ["apple", "pear"]]);
+    expect(changed("One long line", "One longer line")).toEqual([["", "er"]]);
+    expect(changed("One two", "One two")).toEqual([]);
   });
 });
 
