@@ -824,6 +824,8 @@ export type {
   IssueRelationIssueSummary,
   IssueExecutionMonitorPolicy,
   IssueExecutionMonitorState,
+  IssueExecutionMonitorTarget,
+  MonitorTargetFingerprint,
   IssueExecutionPolicy,
   RequiredQualityReview,
   QualityReviewBinding,

@@ -114,6 +114,18 @@ function monitorMetadataFromState(state: IssueExecutionMonitorState | null | und
   };
 }
 
+function monitorChangeGateFields(
+  changeSnapshot: IssueExecutionMonitorState["changeSnapshot"],
+  scheduledAt?: string | null,
+  skipCount?: number | null,
+) {
+  return {
+    ...(changeSnapshot ? { changeSnapshot } : {}),
+    ...(scheduledAt ? { scheduledAt } : {}),
+    ...(skipCount ? { skipCount } : {}),
+  };
+}
+
 function blankExecutionState(): IssueExecutionState {
   return {
     status: "idle",
@@ -180,6 +192,11 @@ function derivePersistedMonitorState(input: {
       ...metadata,
       clearedAt: null,
       clearReason: null,
+      ...monitorChangeGateFields(
+        fromState?.changeSnapshot,
+        fromState?.status === "scheduled" ? fromState.scheduledAt : null,
+        fromState?.status === "scheduled" ? fromState.skipCount : null,
+      ),
     };
   }
 
@@ -205,6 +222,7 @@ function derivePersistedMonitorState(input: {
       ...metadata,
       clearedAt: null,
       clearReason: null,
+      ...monitorChangeGateFields(fromState?.changeSnapshot),
     };
   }
 
@@ -215,6 +233,13 @@ function buildScheduledMonitorState(
   previous: IssueExecutionMonitorState | null,
   monitor: IssueExecutionMonitorPolicy,
 ): IssueExecutionMonitorState {
+  const sameCheck =
+    previous?.status === "scheduled" &&
+    previous.nextCheckAt != null &&
+    Date.parse(previous.nextCheckAt) === Date.parse(monitor.nextCheckAt);
+  const scheduledAt = monitor.targets?.length
+    ? (sameCheck && previous?.scheduledAt) || new Date().toISOString()
+    : null;
   return {
     status: "scheduled",
     nextCheckAt: monitor.nextCheckAt,
@@ -225,12 +250,14 @@ function buildScheduledMonitorState(
     ...monitorMetadataFromPolicy(monitor),
     clearedAt: null,
     clearReason: null,
+    ...monitorChangeGateFields(previous?.changeSnapshot, scheduledAt, sameCheck ? previous?.skipCount : null),
   };
 }
 
 function buildTriggeredMonitorState(input: {
   previous: IssueExecutionMonitorState | null;
   triggeredAt: Date;
+  changeSnapshot?: IssueExecutionMonitorState["changeSnapshot"];
 }): IssueExecutionMonitorState {
   return {
     status: "triggered",
@@ -242,6 +269,7 @@ function buildTriggeredMonitorState(input: {
     ...monitorMetadataFromState(input.previous),
     clearedAt: null,
     clearReason: null,
+    ...monitorChangeGateFields(input.changeSnapshot ?? input.previous?.changeSnapshot),
   };
 }
 
@@ -260,6 +288,7 @@ function buildClearedMonitorState(input: {
     ...monitorMetadataFromState(input.previous),
     clearedAt: input.clearedAt.toISOString(),
     clearReason: input.clearReason,
+    ...monitorChangeGateFields(input.previous?.changeSnapshot),
   };
 }
 
@@ -392,6 +421,7 @@ export function normalizeIssueExecutionPolicy(input: unknown): IssueExecutionPol
       timeoutAt: parsed.data.monitor.timeoutAt ?? null,
       maxAttempts: parsed.data.monitor.maxAttempts ?? null,
       recoveryPolicy: parsed.data.monitor.recoveryPolicy ?? null,
+      ...(parsed.data.monitor.targets?.length ? { targets: parsed.data.monitor.targets } : {}),
     }
     : null;
 
@@ -1250,6 +1280,7 @@ export function buildIssueMonitorTriggeredPatch(input: {
   issue: IssueLike;
   policy: IssueExecutionPolicy | null;
   triggeredAt: Date;
+  changeSnapshot?: IssueExecutionMonitorState["changeSnapshot"];
 }) {
   const existingState = parseIssueExecutionState(input.issue.executionState);
   const currentMonitorState = derivePersistedMonitorState({
@@ -1260,6 +1291,7 @@ export function buildIssueMonitorTriggeredPatch(input: {
   const nextMonitorState = buildTriggeredMonitorState({
     previous: currentMonitorState,
     triggeredAt: input.triggeredAt,
+    changeSnapshot: input.changeSnapshot,
   });
 
   return {

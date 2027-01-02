@@ -110,6 +110,7 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     }).where(eq(issues.id, f.issueId));
     const state = createHeartbeatRunState(db), preparation = createHeartbeatRunPreparation(db);
     return createHeartbeatScheduling(db, {
+      monitorFingerprintProvider: { fingerprint: async () => { throw new Error("Unexpected forge read"); } },
       getAgent: state.getAgent, getRun: state.getRun,
       toAgentOrgRow: preparation.toAgentOrgRow, groupAgentOrgRowsByCompany: preparation.groupAgentOrgRowsByCompany,
       issuesSvc: issueService(db), enqueueWakeup,
