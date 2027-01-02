@@ -5,6 +5,7 @@ import { assets, issueAttachments, type Db } from "@paperclipai/db";
 import { MAX_BUFFERED_ATTACHMENT_BYTES } from "../../attachment-types.js";
 import { badRequest, forbidden } from "../../errors.js";
 import { getStorageService } from "../../storage/index.js";
+import { completeBufferUpload } from "./buffer-file-upload.js";
 import { authorizationService, type AuthorizationActor } from "../authorization.js";
 
 const MAX_BYTES = MAX_BUFFERED_ATTACHMENT_BYTES;
@@ -59,4 +60,40 @@ export async function readBufferTaskAttachment(db: Db, input: {
   }
   await assertAccess();
   return { name: basename(asset.name), bytes };
+}
+
+export function isBufferTaskUpload(parameters: unknown): parameters is Record<string, unknown> {
+  return !!parameters && typeof parameters === "object" && Object.hasOwn(parameters, "taskAttachmentId");
+}
+
+export async function prepareBufferTaskUpload(input: {
+  db: Db;
+  companyId: string;
+  issueId: string | null;
+  runId: string | null;
+  agentId: string | null;
+  actorType?: string;
+  parameters: Record<string, unknown>;
+  signal: AbortSignal;
+}) {
+  const { db, companyId, issueId, runId, agentId, actorType, parameters, signal } = input;
+  if (!issueId || !runId || !agentId || (actorType && actorType !== "agent") ||
+      ["url", "attachment", "file", "name"].some((key) => Object.hasOwn(parameters, key))) {
+    throw badRequest("Provide only a task attachment and organization for this Buffer upload.", {
+      code: "buffer_invalid_attachment_source",
+    });
+  }
+  const { taskAttachmentId, ...args } = parameters;
+  const file = await readBufferTaskAttachment(db, {
+    companyId,
+    issueId,
+    actor: { type: "agent", companyId, agentId, runId },
+    attachmentId: taskAttachmentId,
+    signal,
+  });
+  return {
+    arguments: { ...args, file: { name: file.name, size: file.bytes.length } },
+    complete: (transfer: Omit<Parameters<typeof completeBufferUpload>[0], "bytes" | "signal">) =>
+      completeBufferUpload({ ...transfer, bytes: file.bytes, signal }),
+  };
 }
