@@ -45,7 +45,7 @@ export async function captureRunnerToolResult(
     if (byteSize <= maxBytes) return result;
     if (byteSize > RUNNER_API_RESPONSE_MAX_BYTES) throw new Error("App-tool result exceeds the capture limit");
     const bytes = Buffer.from(json);
-    settle = await io.reserveResponseCapture?.();
+    settle = await io.reserveResponseCapture?.(undefined, byteSize);
     const artifact = await io.saveResponse(bytes, "application/json");
     await settle?.(bytes.length, true);
     if (presentation === "claude") {

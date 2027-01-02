@@ -237,6 +237,55 @@ describe("runner API against real HTTP routes", () => {
       arguments: { artifactId: result.artifact.artifactId } })).rejects.toThrow("binding_not_authorized");
   });
 
+  it("saves parallel assigned-tool results without download slots and charges their real size", async () => {
+    const fixture = await server.fixture({ apiToolsEnabled: false });
+    const original = { data: { content: "x".repeat(600_000) } };
+    const executeTool = vi.fn().mockResolvedValue({ status: "completed", result: original });
+    const assignedMcpTools = await createAssignedMcpTools({
+      gatewayPublicId: "fixture", bearerToken: "fixture",
+      gateway: {
+        listToolsForNamedGateway: async () => [{ name: "app:write", displayName: "Write", description: "Fixture action",
+          parametersSchema: { type: "object" }, pluginId: "fixture", providerType: "mcp_remote_http", risk: "write" }],
+        executeTool,
+      } as unknown as ToolGatewayService,
+    });
+    const authority = new PaperclipRunnerToolAuthority(server.db, { ...fixture.authority.binding, assignedMcpTools });
+    const toolName = assignedMcpTools.definitions()[0]!.name as string;
+    const gate = () => {
+      let resolve!: () => void;
+      const promise = new Promise<void>(done => { resolve = done; });
+      return { promise, resolve };
+    };
+    const holds = [gate(), gate(), gate()];
+    const opened = gate();
+    const putFile = server.storage.putFile.bind(server.storage);
+    let saves = 0;
+    const storage = vi.spyOn(server.storage, "putFile").mockImplementation(async input => {
+      if (input.namespace === "runner-api" && saves < holds.length) {
+        const hold = holds[saves++];
+        if (saves === holds.length) opened.resolve();
+        await hold.promise;
+      }
+      return putFile(input);
+    });
+    const acquire = vi.spyOn(captureLimits, "acquireRunnerApiResponseSlot");
+    try {
+      const pending = [0, 1, 2].map(i => authority.execute({ tool: toolName, callId: `parallel-save-${i}`, arguments: {} }));
+      await Promise.race([opened.promise, pending[2]!.then(() => null, () => "denied")]);
+      for (const hold of holds) hold.resolve();
+      const results = await Promise.all(pending);
+      expect(acquire).not.toHaveBeenCalled();
+      for (const result of results as any[]) {
+        expect(result).toMatchObject({ artifact: { artifactId: expect.any(String) }, readWith: { tool: "read_tool_result" } });
+      }
+      const expected = (results as any[]).reduce((sum, result) => sum + result.artifact.byteSize, 0);
+      const [run] = await server.db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, fixture.runId));
+      expect((run.resultJson as Record<string, unknown>).apiResponseCaptureBytes).toBe(expected);
+    } finally {
+      storage.mockRestore(); acquire.mockRestore();
+    }
+  });
+
   it.skipIf(!process.env.PAPERCLIP_REQUIRE_RUNNER_API_INTEGRATION && !existsSync(defaultCapabilityRunnerdBinary())).each(["current", "legacy_http"])("runs runnerd → PRP → authority → actual authenticated HTTP (%s receipt)", async (receiptFormat) => {
     const fixture = await server.fixture();
     const provider = join(server.root, `scripted-api-provider-${receiptFormat}.mjs`);

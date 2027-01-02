@@ -2578,8 +2578,10 @@ export class PaperclipRunnerToolAuthority {
     let reservationId: string | undefined;
     let storageAttempted = false;
     return {
-      reserveResponseCapture: async (wait) => {
-        const reservation = await this.#reserveApiResponseCapture(wait);
+      reserveResponseCapture: async (wait, byteSize) => {
+        const reservation = await this.#reserveApiResponseCapture(wait, byteSize, {
+          slot: source !== "runner.assigned_tool",
+        });
         reservationId = reservation.id;
         return (completedBytes, cleaned) => reservation.settle(completedBytes, cleaned, storageAttempted);
       },
@@ -2630,11 +2632,16 @@ export class PaperclipRunnerToolAuthority {
     await tx.execute(sql`select pg_advisory_xact_lock(hashtextextended(${`runner-api-capture:${this.binding.companyId}`}, 0))`);
   }
 
-  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait) {
+  async #reserveApiResponseCapture(wait?: RunnerApiCaptureWait, byteSize?: number, options?: { slot?: boolean }) {
+    const reservedBytes = typeof byteSize === "number" && Number.isSafeInteger(byteSize)
+      && byteSize >= 0 && byteSize <= RUNNER_API_RESPONSE_MAX_BYTES
+      ? byteSize : RUNNER_API_RESPONSE_MAX_BYTES;
     let waited = false;
-    const release = wait
-      ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
-      : acquireRunnerApiResponseSlot(this.binding.companyId);
+    const release = options?.slot === false
+      ? () => {}
+      : wait
+        ? await waitForRunnerApiResponseSlot(this.binding.companyId, wait.signal, () => { waited = true; })
+        : acquireRunnerApiResponseSlot(this.binding.companyId);
     let id: string | undefined;
     let cleanupFailing = false;
     try {
@@ -2652,14 +2659,14 @@ export class PaperclipRunnerToolAuthority {
             const resultJson = record(locked.run.resultJson);
             const used = resultJson.apiResponseCaptureBytes ?? 0;
             if (typeof used !== "number" || !Number.isSafeInteger(used) || used < 0
-              || used + RUNNER_API_RESPONSE_MAX_BYTES > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
+              || used + reservedBytes > RUNNER_API_RESPONSE_RUN_MAX_BYTES) {
               throw new RunnerApiResponseLimitError("api_response_capture_limit", "This run has insufficient capture budget (4 GiB per run). Read an existing asset or narrow the query.");
             }
             const companyBytes = await runnerApiCaptureUsageBytes(tx as unknown as Db, this.binding.companyId);
-            const overBy = companyBytes + RUNNER_API_RESPONSE_MAX_BYTES - runnerApiCompanyCaptureMaxBytes();
+            const overBy = companyBytes + reservedBytes - runnerApiCompanyCaptureMaxBytes();
             if (Number.isSafeInteger(companyBytes) && companyBytes >= 0 && overBy > 0 && attempt < RUNNER_API_CAPTURE_EVICTION_PASSES) {
               const marked = await markRunnerApiCaptureEvictions(tx as unknown as Db, this.binding.companyId, overBy);
-              if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+              if (marked.releasedBytes >= overBy) return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used, reservedBytes);
               return undefined;
             }
             if (cleanupFailing && overBy > 0) {
@@ -2668,7 +2675,7 @@ export class PaperclipRunnerToolAuthority {
             if (!Number.isSafeInteger(companyBytes) || companyBytes < 0 || overBy > 0) {
               throw new RunnerApiResponseLimitError("api_response_company_storage_limit", "Saved API responses for this company are using all of their storage, and none can be removed yet: they belong to runs that are still working, are attached to tasks, or are still being deleted. Read a saved response you already have, ask for less data, or try again in a few minutes.");
             }
-            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used);
+            return this.#insertApiCaptureReservation(tx as unknown as Db, resultJson, used, reservedBytes);
           });
         });
         if (id === undefined) {
@@ -2700,16 +2707,16 @@ export class PaperclipRunnerToolAuthority {
           if (!run || completedBytes === undefined) return;
           const resultJson = record(run.resultJson);
           const used = resultJson.apiResponseCaptureBytes;
-          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < RUNNER_API_RESPONSE_MAX_BYTES) return;
-          await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - RUNNER_API_RESPONSE_MAX_BYTES + completedBytes } })).where(eq(heartbeatRuns.id, run.id));
+          if (typeof used !== "number" || !Number.isSafeInteger(used) || used < reservedBytes) return;
+          await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used - reservedBytes + completedBytes } })).where(eq(heartbeatRuns.id, run.id));
         }));
       } finally { release(); }
     } };
   }
 
-  async #insertApiCaptureReservation(tx: Db, resultJson: Record<string, unknown>, used: number): Promise<string> {
-    await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + RUNNER_API_RESPONSE_MAX_BYTES } })).where(eq(heartbeatRuns.id, this.binding.runId));
-    const [reservation] = await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: this.binding.runId, reservedBytes: RUNNER_API_RESPONSE_MAX_BYTES }).returning({ id: runnerApiResponseReservations.id });
+  async #insertApiCaptureReservation(tx: Db, resultJson: Record<string, unknown>, used: number, reservedBytes: number): Promise<string> {
+    await tx.update(heartbeatRuns).set(attentionNeutralRunUpdate({ resultJson: { ...resultJson, apiResponseCaptureBytes: used + reservedBytes } })).where(eq(heartbeatRuns.id, this.binding.runId));
+    const [reservation] = await tx.insert(runnerApiResponseReservations).values({ companyId: this.binding.companyId, runId: this.binding.runId, reservedBytes }).returning({ id: runnerApiResponseReservations.id });
     return reservation.id;
   }
 
