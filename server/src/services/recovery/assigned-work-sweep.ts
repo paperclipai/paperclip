@@ -46,7 +46,7 @@ import { ASSIGNED_WORK_CONTINUED_ACTION, PAUSED_FOR_AUTOMATIC_WORK, taskAutomati
 import { automaticRunCreationHeldUntil, readAutomaticWorkStatus, reserveAutomaticRunCreation } from "./automatic-run-brake.js";
 import { isReattachPhaseActive, reattachPhaseRecheckAt } from "../heartbeat/run-admission.js";
 import { wakeBecameFreshContinuation } from "./wake-became-fresh-continuation.js";
-import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON } from "../fresh-continuation-fallback.js";
+import { FRESH_CONTINUATION_CHECK_KEY, FRESH_CONTINUATION_LIMIT_REACHED_REASON, recordFreshContinuationCheck } from "../fresh-continuation-fallback.js";
 import { continueSweepTaskFromSavedWork, listContinuableRefusedChatIssueIds } from "./sweep-saved-work-continuation.js";
 import { isSetupFailureBeforeProviderWork, setupFailureBeforeProviderWorkSql } from "../continuation-cause.js";
 import { STRANDED_CONTINUATION_MAX_AGE_MS, STRANDED_KIND, STRANDED_PRE_PROVIDER_SETUP_MAX_AGE_MS, strandedHoldContinuesAutomatically,
@@ -589,6 +589,8 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
       const leaseUntil = latest?.controllerLeaseExpiresAt ? new Date(latest.controllerLeaseExpiresAt) : null;
       const goal = goals.find(row => row.taskKey === issue.id && row.agentId === issue.assigneeAgentId);
       const action = actionMap.get(issue.id) ?? null;
+      const limitCheck = json(action?.evidence?.[FRESH_CONTINUATION_CHECK_KEY]);
+      const limitReached = limitCheck.reason === FRESH_CONTINUATION_LIMIT_REACHED_REASON && limitCheck.nextCheckAt === null;
       const interruption = interruptions.get(issue.id) ?? null;
       const executionState = json(issue.executionState);
       const blockedEntry = blockActivityByIssue.get(issue.id);
@@ -628,9 +630,9 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
         lastBlockerResolvedAt: resolvedBlockerAt.get(issue.id) ?? null,
         openChildren: childCounts.get(issue.id) ?? 0,
         reviewPending: executionState.status === "pending" || Boolean(executionState.reviewRequest),
-        activeRecoveryAction: action ? { id: action.id, cause: action.cause, ownerType: action.ownerType,
+        activeRecoveryAction: action ? { id: action.id, cause: limitReached ? FRESH_CONTINUATION_LIMIT_REACHED_REASON : action.cause, ownerType: action.ownerType,
           resumeAt: PROVIDER_LIMIT_CAUSES.includes(action.cause) && interruption?.nextRetryAt ? new Date(interruption.nextRetryAt) : null,
-          continuedBySweep: !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
+          continuedBySweep: !limitReached && !writerRefusedIssueIds.has(issue.id) && strandedHoldContinuesAutomatically(action,
             strandedRuns.get(String(action.evidence?.latestRunId ?? "")) ?? null, issue.assigneeAgentId, at) } : null,
         agent: agent ? { status: agent.status, invokable: agent.invokable, updatedAt: agent.updatedAt, configDigest: agentConfigDigest(agent) } : null,
         companyPaused: company?.status === "paused",
@@ -961,14 +963,14 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
           }).where(and(eq(issues.companyId, issue.companyId), eq(issues.id, issue.id)));
         }
         const fingerprint = `fresh-continuation-limit:${issue.id}:${facts.latestRun?.id ?? "none"}`;
-        const [existingLimitHold] = await tx.select({ id: issueRecoveryActions.id }).from(issueRecoveryActions).where(and(
+        const activeHold = () => tx.select({ id: issueRecoveryActions.id, cause: issueRecoveryActions.cause }).from(issueRecoveryActions).where(and(
           eq(issueRecoveryActions.companyId, issue.companyId),
           eq(issueRecoveryActions.sourceIssueId, issue.id),
-          eq(issueRecoveryActions.cause, FRESH_CONTINUATION_LIMIT_REACHED_REASON),
           inArray(issueRecoveryActions.status, ["active", "escalated"]),
-        )).limit(1);
-        if (!existingLimitHold) {
-          await tx.insert(issueRecoveryActions).values({
+        )).limit(1).for("update");
+        let [existingHold] = await activeHold();
+        if (!existingHold) {
+          const [inserted] = await tx.insert(issueRecoveryActions).values({
             companyId: issue.companyId,
             sourceIssueId: issue.id,
             kind: "stranded_assigned_issue",
@@ -989,7 +991,20 @@ export function assignedWorkSweep(db: Db, deps: AssignedWorkDeps) {
                 nextCheckAt: null,
               },
             },
-          });
+          }).onConflictDoNothing().returning({ id: issueRecoveryActions.id });
+          if (!inserted) {
+            // A concurrent writer may have installed a different hold.
+            [existingHold] = await activeHold();
+            if (!existingHold) throw new Error("Fresh continuation limit hold changed during settlement");
+          }
+        }
+        if (existingHold && existingHold.cause !== FRESH_CONTINUATION_LIMIT_REACHED_REASON) {
+          // Preserve the original hold and its owner/evidence. The existing
+          // durable check marker stops this automatic retry chain until a
+          // supported human rearm, without replacing an unresolved obligation.
+          await recordFreshContinuationCheck(tx as unknown as Db, {
+            companyId: issue.companyId, actionId: existingHold.id,
+          }, fresh, at);
         }
         return true;
       });
