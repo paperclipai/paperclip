@@ -32,7 +32,7 @@ import {
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { ACPX_STALLED_TOOL_ERROR_CODE } from "./native-runtime/native-provider-failure.js";
 import { runStopPresentationFieldsJson } from "./run-cancellation.js";
-import { taskAttemptCondition } from "./task-retry-eligibility.js";
+import { latestTaskAttemptCondition, taskAttemptCondition } from "./task-retry-eligibility.js";
 import { taskWorkspaceProjectRequirements } from "./task-workspace-access.js";
 
 export function boundedJsonString(value: SQL, limit: number) {
@@ -95,7 +95,7 @@ export async function loadLatestInterruptionRuns(
       sql`${requestedUuid} is not null`,
       eq(heartbeatRuns.companyId, companyId),
       eq(heartbeatRuns.nativeIssueId, requestedUuid),
-      taskAttemptCondition(),
+      latestTaskAttemptCondition(),
     ))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(1)
@@ -112,7 +112,7 @@ export async function loadLatestInterruptionRuns(
       eq(heartbeatRuns.issueId, requestedUuid),
       sql`${heartbeatRuns.createdAt} >= coalesce(${nativeCandidate.createdAt}, '-infinity'::timestamptz)`,
       sql`(${nativeCandidate.id} is null or (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${nativeCandidate.createdAt}, ${nativeCandidate.id}))`,
-      taskAttemptCondition(),
+      latestTaskAttemptCondition(),
     ))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(1)
@@ -132,7 +132,7 @@ export async function loadLatestInterruptionRuns(
       sql`${heartbeatRuns.contextSnapshot}->>'issueId' = ${requestedIssueId}`,
       sql`${heartbeatRuns.createdAt} >= coalesce(${bestPriorCreatedAt}, '-infinity'::timestamptz)`,
       sql`(${bestPriorId} is null or (${heartbeatRuns.createdAt}, ${heartbeatRuns.id}) > (${bestPriorCreatedAt}, ${bestPriorId}))`,
-      taskAttemptCondition(),
+      latestTaskAttemptCondition(),
     ))
     .orderBy(desc(heartbeatRuns.createdAt), desc(heartbeatRuns.id))
     .limit(1)
