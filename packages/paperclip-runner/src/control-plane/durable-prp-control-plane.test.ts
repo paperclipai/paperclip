@@ -20,7 +20,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { configuredEnvironmentProjection } from "../configured-environment.js";
 import { NativeSessionProtocolIntegrityError } from "../contracts/native-session-backend.js";
@@ -66,6 +66,29 @@ type WritableCoreStore = DurablePrpControlPlaneStore & {
   save(): void;
   commit(candidate: DurablePrpControlPlaneStore["state"]): void;
 };
+
+let restoreDeviceFlush: (() => void) | undefined;
+
+beforeEach(async () => {
+  const probe = await fsPromises.open(new URL(import.meta.url));
+  const fileHandlePrototype = Object.getPrototypeOf(probe) as { sync(): Promise<void> };
+  await probe.close();
+  const { fsyncSync } = nodeFs;
+  const { sync } = fileHandlePrototype;
+  Object.assign(nodeFs, { fsyncSync: () => undefined });
+  Object.assign(fileHandlePrototype, { sync: async () => undefined });
+  syncBuiltinESMExports();
+  restoreDeviceFlush = () => {
+    Object.assign(nodeFs, { fsyncSync });
+    Object.assign(fileHandlePrototype, { sync });
+    syncBuiltinESMExports();
+  };
+});
+
+afterEach(() => {
+  restoreDeviceFlush?.();
+  restoreDeviceFlush = undefined;
+});
 
 function restartRunner(handle: RunnerProcessHandle, ticket: string): void {
   if (!handle.restart) throw new Error("Runner handle does not support restart");
