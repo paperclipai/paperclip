@@ -1234,6 +1234,7 @@ function TaskSidePanelForScope({
   }, [pluginPanels, browsersQuery.data, conversationAgentId, projectId, taskCount, taskLabel, tasksTab, controller.tabs, documents, fileTabsEnabled, planDocument, recentFilesQuery.data, recentFilesView.kind, recentFilesQuery.isLoading, subtasksAvailable]);
 
   function selectLauncherItem(item: SidePanelLauncherItem) {
+    captureScroll();
     markInteracted();
     let openedPayload: TaskSidePanelTabPayload | null = null;
     if (item.id.startsWith("browser:")) {
