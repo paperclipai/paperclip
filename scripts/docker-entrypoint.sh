@@ -27,6 +27,15 @@ if [ "$(id -u)" -ne 0 ]; then
     exec "$@"
 fi
 
+ownership_repair=${PAPERCLIP_OWNERSHIP_REPAIR:-on}
+case "$ownership_repair" in
+    on|off) ;;
+    *)
+        echo "docker-entrypoint.sh: PAPERCLIP_OWNERSHIP_REPAIR must be on or off" >&2
+        exit 1
+        ;;
+esac
+
 # Adjust the node user's UID/GID if they differ from the runtime request.
 #
 # `usermod -u` and `usermod -g` also re-own every file under the user's home
@@ -116,7 +125,9 @@ probe_ownership() {
     fi
 }
 
-if [ -d "$home_dir" ]; then
+if [ "$ownership_repair" = off ]; then
+    log "skipping ownership checks and repair of $home_dir"
+elif [ -d "$home_dir" ]; then
     expected_marker="v1 $(id -u node):$(id -g node)"
     current_marker="$(cat "$ownership_marker" 2>/dev/null || true)"
     needs_repair=0
