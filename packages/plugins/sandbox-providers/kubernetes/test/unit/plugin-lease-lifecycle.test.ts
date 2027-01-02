@@ -83,8 +83,39 @@ describe("onEnvironmentResumeLease", () => {
         resumedLease: true,
         // sandbox-cr has a pod-exec channel, so native file sync stays enabled.
         nativeFileSyncUnsupported: false,
+        remoteCwd: "/workspace",
       }),
     );
+  });
+
+  it("removes the expiry of a stopped sandbox and keeps the workspace path the run used", async () => {
+    const patch = vi.fn().mockResolvedValue({});
+    h.clients = {
+      custom: {
+        getNamespacedCustomObject: vi.fn().mockResolvedValue({
+          ...readySandboxCr("pc-abc-pod"),
+          spec: { shutdownTime: "2026-12-29T13:00:00Z", shutdownPolicy: "Delete" },
+        }),
+        patchNamespacedCustomObject: patch,
+      },
+      core: {
+        readNamespacedPod: vi.fn().mockResolvedValue({ metadata: {}, status: { phase: "Running" } }),
+      },
+    };
+
+    const lease = await plugin.definition.onEnvironmentResumeLease!({
+      driverKey: "kubernetes",
+      companyId: "acme",
+      environmentId: "env-1",
+      config: CONFIG,
+      providerLeaseId: "pc-abc",
+      leaseMetadata: leaseMetadata({ remoteCwd: "/workspace/repo" }),
+    });
+
+    expect(lease.metadata?.remoteCwd).toBe("/workspace/repo");
+    expect(patch).toHaveBeenCalledWith(expect.objectContaining({
+      body: expect.arrayContaining([{ op: "remove", path: "/spec/shutdownTime" }]),
+    }));
   });
 
   it("flags a resumed job-backend lease as native-sync-unsupported so the server keeps the base64 fallback", async () => {
@@ -158,6 +189,26 @@ describe("onEnvironmentResumeLease", () => {
 
     expect(lease.providerLeaseId).toBeNull();
     expect(lease.metadata?.expired).toBe(true);
+  });
+});
+
+describe("onEnvironmentStopLease", () => {
+  const stop = (backend: string, providerLeaseId = "pc-abc") => plugin.definition.onEnvironmentStopLease!({
+    driverKey: "kubernetes",
+    companyId: "acme",
+    environmentId: "env-1",
+    config: { inCluster: true, backend },
+    providerLeaseId,
+    leaseMetadata: leaseMetadata({ backend }),
+  });
+
+  it("confirms a sandbox that is already gone", async () => {
+    h.clients = { custom: { getNamespacedCustomObject: vi.fn().mockRejectedValue(notFound()) }, core: {} };
+    await expect(stop("sandbox-cr")).resolves.toEqual({ providerLeaseId: "pc-abc", state: "destroyed" });
+  });
+
+  it("refuses the job backend, which cannot keep files", async () => {
+    await expect(stop("job")).rejects.toThrow(/only supported on the sandbox-cr backend/);
   });
 });
 

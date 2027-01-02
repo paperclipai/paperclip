@@ -15,6 +15,7 @@ import type {
   PluginEnvironmentSyncInParams,
   PluginEnvironmentSyncOutParams,
   PluginEnvironmentSyncResult,
+  PluginEnvironmentTerminationReceipt,
   PluginEnvironmentValidateConfigParams,
   PluginEnvironmentValidationResult,
 } from "@paperclipai/plugin-sdk";
@@ -39,6 +40,7 @@ import {
 import { execInPod, execInPodStreaming, wrapCommandWithEnv } from "./pod-exec.js";
 import { performSyncIn, performSyncOut, type PodStreamExec } from "./file-sync.js";
 import { checkLeaseResumable, destroyLeaseResources } from "./lease-lifecycle.js";
+import { clearSandboxExpiry, stopSandbox } from "./lease-stop.js";
 import {
   appendNetworkEgressDenyHint,
   createScopedNetworkEgressPolicyOrReleaseWorkload,
@@ -118,6 +120,8 @@ const readySandboxesByLease = new Set<string>();
 // faster and more reliable than waiting.
 const RESUME_READY_TIMEOUT_MS = 30_000;
 const RESUME_READY_POLL_MS = 1_000;
+
+const STOP_EXEC_TIMEOUT_MS = 45_000;
 
 // The workspace remote dir is the confinement root for native file sync. It is
 // recorded on the lease metadata at realizeWorkspace time (`remoteCwd`); require
@@ -513,6 +517,13 @@ const plugin = definePlugin({
       };
     }
 
+    if (leaseBackend === "sandbox-cr" && !(await clearSandboxExpiry(clients, namespace, params.providerLeaseId))) {
+      return {
+        providerLeaseId: null,
+        metadata: { expired: true, reason: "Sandbox CR no longer exists" },
+      };
+    }
+
     // A resumed lease starts with clean per-lease state: drop any stale upload
     // interceptor buffers a previous run on this lease may have left behind.
     uploadInterceptorsByLease.delete(params.providerLeaseId);
@@ -545,6 +556,10 @@ const plugin = definePlugin({
       providerLeaseId: params.providerLeaseId,
       metadata: {
         ...leaseMetadata,
+        remoteCwd:
+          typeof params.leaseMetadata?.remoteCwd === "string" && params.leaseMetadata.remoteCwd.trim().length > 0
+            ? params.leaseMetadata.remoteCwd.trim()
+            : "/workspace",
         resumedLease: true,
       } as unknown as Record<string, unknown>,
     };
@@ -606,6 +621,40 @@ const plugin = definePlugin({
         ?? (err as { code?: number; statusCode?: number }).statusCode;
       if (code !== 404) throw err;
     }
+  },
+
+  async onEnvironmentStopLease(
+    params: PluginEnvironmentReleaseLeaseParams,
+  ): Promise<PluginEnvironmentTerminationReceipt> {
+    const { providerLeaseId } = params;
+    if (!providerLeaseId) throw new Error("Kubernetes stop requires a provider lease ID.");
+    const config = kubernetesProviderConfigSchema.parse(params.config);
+    const namespace =
+      typeof params.leaseMetadata?.namespace === "string"
+        ? params.leaseMetadata.namespace
+        : deriveTenantNamespace(config, params.companyId);
+    const leaseBackend =
+      typeof params.leaseMetadata?.backend === "string"
+        ? (params.leaseMetadata.backend as "sandbox-cr" | "job")
+        : config.backend;
+    if (leaseBackend !== "sandbox-cr") {
+      throw new Error(`Stopping a lease is only supported on the sandbox-cr backend (lease backend: ${leaseBackend}).`);
+    }
+
+    uploadInterceptorsByLease.delete(providerLeaseId);
+    readySandboxesByLease.delete(providerLeaseId);
+
+    const kc = createKubeConfig({
+      inCluster: config.inCluster,
+      kubeconfig: config.kubeconfig,
+    });
+    const state = await stopSandbox(makeKubeClients(kc), {
+      namespace,
+      name: providerLeaseId,
+      exec: (podName, command) =>
+        execInPod(kc, namespace, podName, "agent", command, undefined, STOP_EXEC_TIMEOUT_MS, 4096, 4096),
+    });
+    return { providerLeaseId, state };
   },
 
   async onEnvironmentDestroyLease(
