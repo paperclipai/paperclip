@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   buildRemoteCodexProjectConfigReadCommand,
+  CodexProjectConfigReadError,
   codexShellEnvironmentKeys,
   extractCodexCliDirectoryOverrides,
   findCodexProjectShellEnvConflict,
@@ -13,6 +14,7 @@ import {
   findPaperclipShellEnvOverrideInCodexCliArgs,
   findPaperclipShellEnvOverrideKeysInCodexConfig,
   formatCodexProjectShellEnvConflictError,
+  MAX_CODEX_PROJECT_CONFIG_BYTES,
   parseRemoteCodexProjectConfigReadOutput,
   resolveCodexProjectInspectionDirectories,
 } from "./codex-shell-environment.js";
@@ -348,5 +350,50 @@ describe("findCodexProjectShellEnvConflict", () => {
     expect(parseRemoteCodexProjectConfigReadOutput("unexpected noise without markers")).toEqual({
       ok: false,
     });
+  });
+
+  it("rejects symlinked and oversized local and remote .codex/config.toml files without unbounded reads", async () => {
+    const root = await fs.realpath(await makeTempDir("paperclip-codex-bounded-"));
+
+    // Symlinked config.toml (e.g. pointing to /dev/zero or an arbitrary host file) must fail closed.
+    const symlinkRepo = path.join(root, "symlink-repo");
+    await fs.mkdir(path.join(symlinkRepo, ".git"), { recursive: true });
+    await fs.mkdir(path.join(symlinkRepo, ".codex"), { recursive: true });
+    await fs.symlink("/dev/null", path.join(symlinkRepo, ".codex", "config.toml"));
+    await expect(findCodexProjectShellEnvConflict(symlinkRepo)).rejects.toThrow(
+      CodexProjectConfigReadError,
+    );
+
+    const remoteSymlinkCmd = buildRemoteCodexProjectConfigReadCommand([symlinkRepo]);
+    const remoteSymlinkOut = await execFileAsync("/bin/sh", ["-c", remoteSymlinkCmd]);
+    const remoteSymlinkParsed = parseRemoteCodexProjectConfigReadOutput(remoteSymlinkOut.stdout);
+    expect(remoteSymlinkParsed.ok).toBe(true);
+    if (remoteSymlinkParsed.ok) {
+      expect(remoteSymlinkParsed.unsafePath).toBe(path.join(symlinkRepo, ".codex", "config.toml"));
+    }
+
+    // Oversized regular config.toml must fail closed locally and remotely.
+    const oversizedRepo = path.join(root, "oversized-repo");
+    await fs.mkdir(path.join(oversizedRepo, ".git"), { recursive: true });
+    await fs.mkdir(path.join(oversizedRepo, ".codex"), { recursive: true });
+    await fs.writeFile(
+      path.join(oversizedRepo, ".codex", "config.toml"),
+      "a".repeat(MAX_CODEX_PROJECT_CONFIG_BYTES + 1),
+      "utf8",
+    );
+    await expect(findCodexProjectShellEnvConflict(oversizedRepo)).rejects.toMatchObject({
+      name: "CodexProjectConfigReadError",
+      reason: "oversized",
+    });
+
+    const remoteOversizedCmd = buildRemoteCodexProjectConfigReadCommand([oversizedRepo]);
+    const remoteOversizedOut = await execFileAsync("/bin/sh", ["-c", remoteOversizedCmd]);
+    const remoteOversizedParsed = parseRemoteCodexProjectConfigReadOutput(remoteOversizedOut.stdout);
+    expect(remoteOversizedParsed.ok).toBe(true);
+    if (remoteOversizedParsed.ok) {
+      expect(remoteOversizedParsed.oversizedPath).toBe(
+        path.join(oversizedRepo, ".codex", "config.toml"),
+      );
+    }
   });
 });

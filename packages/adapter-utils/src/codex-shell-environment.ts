@@ -1,7 +1,26 @@
 import fs from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
 import path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { AGENT_OBSERVABILITY_ENV_KEYS } from "./agent-observability.js";
+
+export const MAX_CODEX_PROJECT_CONFIG_BYTES = 256 * 1024;
+
+export class CodexProjectConfigReadError extends Error {
+  readonly configPath: string;
+  readonly reason: "symlink" | "non_regular_file" | "oversized" | "unreadable";
+
+  constructor(
+    configPath: string,
+    reason: "symlink" | "non_regular_file" | "oversized" | "unreadable",
+    message: string,
+  ) {
+    super(message);
+    this.name = "CodexProjectConfigReadError";
+    this.configPath = configPath;
+    this.reason = reason;
+  }
+}
 
 const SECRET_NAME = /key|secret|token/i;
 const ENVIRONMENT_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -26,7 +45,13 @@ export interface CodexProjectConfigFile {
 }
 
 export type RemoteCodexProjectConfigReadResult =
-  | { ok: true; files: CodexProjectConfigFile[]; unreadablePath: string | null }
+  | {
+      ok: true;
+      files: CodexProjectConfigFile[];
+      unreadablePath: string | null;
+      unsafePath: string | null;
+      oversizedPath: string | null;
+    }
   | { ok: false };
 
 export const CODEX_PROJECT_CONFIG_PROBE_START_MARKER = "__PAPERCLIP_CODEX_PROJECT_CONFIG_START__";
@@ -290,6 +315,136 @@ export function findCodexProjectShellEnvConflictInFiles(
   return null;
 }
 
+/** Safely read a local project `.codex/config.toml` without following symlinks on `.codex` or
+ * `config.toml`, rejecting non-regular files (e.g. devices/FIFOs) and capping reads at
+ * `MAX_CODEX_PROJECT_CONFIG_BYTES`. Returns `null` when absent.
+ */
+async function readBoundedLocalCodexProjectConfig(directory: string): Promise<string | null> {
+  const codexDir = path.join(directory, ".codex");
+  try {
+    const dirStat = await fs.lstat(codexDir);
+    if (dirStat.isSymbolicLink()) {
+      throw new CodexProjectConfigReadError(
+        codexDir,
+        "symlink",
+        `Codex project config directory "${codexDir}" cannot be a symlink.`,
+      );
+    }
+    if (!dirStat.isDirectory()) {
+      return null;
+    }
+  } catch (error) {
+    if (error instanceof CodexProjectConfigReadError) throw error;
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    throw new CodexProjectConfigReadError(
+      codexDir,
+      "unreadable",
+      `Codex project config directory "${codexDir}" could not be inspected.`,
+    );
+  }
+
+  const configPath = path.join(codexDir, "config.toml");
+  let lstatInfo;
+  try {
+    lstatInfo = await fs.lstat(configPath);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return null;
+    }
+    throw new CodexProjectConfigReadError(
+      configPath,
+      "unreadable",
+      `Codex project config "${configPath}" could not be inspected.`,
+    );
+  }
+  if (lstatInfo.isSymbolicLink()) {
+    throw new CodexProjectConfigReadError(
+      configPath,
+      "symlink",
+      `Codex project config "${configPath}" cannot be a symlink.`,
+    );
+  }
+  if (lstatInfo.isDirectory()) {
+    return null;
+  }
+  if (!lstatInfo.isFile()) {
+    throw new CodexProjectConfigReadError(
+      configPath,
+      "non_regular_file",
+      `Codex project config "${configPath}" must be a regular file.`,
+    );
+  }
+  if (lstatInfo.size > MAX_CODEX_PROJECT_CONFIG_BYTES) {
+    throw new CodexProjectConfigReadError(
+      configPath,
+      "oversized",
+      `Codex project config "${configPath}" exceeds the ${MAX_CODEX_PROJECT_CONFIG_BYTES}-byte inspection limit.`,
+    );
+  }
+
+  const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0);
+  let handle: fs.FileHandle;
+  try {
+    handle = await fs.open(configPath, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException | null)?.code;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
+      return null;
+    }
+    if (code === "ELOOP") {
+      throw new CodexProjectConfigReadError(
+        configPath,
+        "symlink",
+        `Codex project config "${configPath}" cannot be a symlink.`,
+      );
+    }
+    throw new CodexProjectConfigReadError(
+      configPath,
+      "unreadable",
+      `Codex project config "${configPath}" could not be read.`,
+    );
+  }
+
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) {
+      throw new CodexProjectConfigReadError(
+        configPath,
+        "non_regular_file",
+        `Codex project config "${configPath}" must be a regular file.`,
+      );
+    }
+    if (stat.size > MAX_CODEX_PROJECT_CONFIG_BYTES) {
+      throw new CodexProjectConfigReadError(
+        configPath,
+        "oversized",
+        `Codex project config "${configPath}" exceeds the ${MAX_CODEX_PROJECT_CONFIG_BYTES}-byte inspection limit.`,
+      );
+    }
+    const buffer = Buffer.alloc(MAX_CODEX_PROJECT_CONFIG_BYTES + 1);
+    let offset = 0;
+    while (offset < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, offset, buffer.length - offset, null);
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    if (offset > MAX_CODEX_PROJECT_CONFIG_BYTES) {
+      throw new CodexProjectConfigReadError(
+        configPath,
+        "oversized",
+        `Codex project config "${configPath}" exceeds the ${MAX_CODEX_PROJECT_CONFIG_BYTES}-byte inspection limit.`,
+      );
+    }
+    return buffer.subarray(0, offset).toString("utf8");
+  } finally {
+    await handle.close();
+  }
+}
+
 /** Walk project .codex/config.toml files from the repository root down to cwd (matching Codex)
  * and report the first file whose shell_environment_policy.set names any PAPERCLIP_* variable.
  */
@@ -299,15 +454,9 @@ export async function findCodexProjectShellEnvConflict(
   const directories = await resolveCodexProjectDirectories(cwd);
   for (const directory of directories) {
     const configPath = path.join(directory, ".codex", "config.toml");
-    let content: string;
-    try {
-      content = await fs.readFile(configPath, "utf8");
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException | null)?.code;
-      if (code === "ENOENT" || code === "ENOTDIR" || code === "EISDIR") {
-        continue;
-      }
-      throw error;
+    const content = await readBoundedLocalCodexProjectConfig(directory);
+    if (content === null) {
+      continue;
     }
     const variables = findPaperclipShellEnvOverrideKeysInCodexConfig(content);
     if (variables.length > 0) {
@@ -337,21 +486,42 @@ export async function findCodexProjectShellEnvConflictInDirectories(
 export function buildRemoteCodexProjectConfigReadCommand(
   remoteDirectories: readonly string[],
 ): string {
+  const maxBytes = MAX_CODEX_PROJECT_CONFIG_BYTES;
   const script = [
     "set -eu",
     "emit_config() {",
-    '  cfg="${1%/}/.codex/config.toml"',
+    '  codex_dir="${1%/}/.codex"',
+    '  if [ -L "$codex_dir" ]; then',
+    "    p=$(printf '%s' \"$codex_dir\" | base64 | tr -d '\\r\\n')",
+    "    printf 'UNSAFE %s\\n' \"$p\"",
+    "    return 0",
+    "  fi",
+    '  cfg="$codex_dir/config.toml"',
+    '  if [ -L "$cfg" ]; then',
+    "    p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
+    "    printf 'UNSAFE %s\\n' \"$p\"",
+    "    return 0",
+    "  fi",
     '  if [ -e "$cfg" ] && [ ! -d "$cfg" ]; then',
+    '    if [ ! -f "$cfg" ]; then',
+    "      p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
+    "      printf 'UNSAFE %s\\n' \"$p\"",
+    "      return 0",
+    "    fi",
     '    if [ ! -r "$cfg" ]; then',
     "      p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
     "      printf 'UNREADABLE %s\\n' \"$p\"",
     "      return 0",
     "    fi",
-    '    if [ -f "$cfg" ]; then',
+    '    cfg_size=$(wc -c < "$cfg" | tr -d \' \')',
+    `    if [ "\${cfg_size:-0}" -gt ${maxBytes} ]; then`,
     "      p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
-    "      c=$(base64 < \"$cfg\" | tr -d '\\r\\n')",
-    "      printf 'FILE %s %s\\n' \"$p\" \"$c\"",
+    "      printf 'OVERSIZED %s\\n' \"$p\"",
+    "      return 0",
     "    fi",
+    "    p=$(printf '%s' \"$cfg\" | base64 | tr -d '\\r\\n')",
+    `    c=$(head -c ${maxBytes} < "$cfg" | base64 | tr -d '\\r\\n')`,
+    "    printf 'FILE %s %s\\n' \"$p\" \"$c\"",
     "  fi",
     "}",
     "walk_to_git_root() {",
@@ -400,6 +570,8 @@ export function parseRemoteCodexProjectConfigReadOutput(
   const files: CodexProjectConfigFile[] = [];
   const seenPaths = new Set<string>();
   let unreadablePath: string | null = null;
+  let unsafePath: string | null = null;
+  let oversizedPath: string | null = null;
   for (let i = startIndex + 1; i < endIndex; i += 1) {
     const line = lines[i]!;
     if (!line) continue;
@@ -407,6 +579,18 @@ export function parseRemoteCodexProjectConfigReadOutput(
       const encodedPath = line.slice("UNREADABLE ".length).trim();
       if (!encodedPath) return { ok: false };
       unreadablePath ??= Buffer.from(encodedPath, "base64").toString("utf8");
+      continue;
+    }
+    if (line.startsWith("UNSAFE ")) {
+      const encodedPath = line.slice("UNSAFE ".length).trim();
+      if (!encodedPath) return { ok: false };
+      unsafePath ??= Buffer.from(encodedPath, "base64").toString("utf8");
+      continue;
+    }
+    if (line.startsWith("OVERSIZED ")) {
+      const encodedPath = line.slice("OVERSIZED ".length).trim();
+      if (!encodedPath) return { ok: false };
+      oversizedPath ??= Buffer.from(encodedPath, "base64").toString("utf8");
       continue;
     }
     if (line.startsWith("FILE ")) {
@@ -427,7 +611,7 @@ export function parseRemoteCodexProjectConfigReadOutput(
     }
     return { ok: false };
   }
-  return { ok: true, files, unreadablePath };
+  return { ok: true, files, unreadablePath, unsafePath, oversizedPath };
 }
 
 export function formatCodexProjectShellEnvConflictError(

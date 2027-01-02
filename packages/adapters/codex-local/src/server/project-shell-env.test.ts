@@ -586,4 +586,49 @@ describe("codex_local project shell_environment_policy.set guard", () => {
     expect(result.exitCode).toBe(0);
     expect(result.errorCode).toBeNull();
   });
+
+  it("fails closed with configuration_incomplete when local .codex/config.toml is a symlink", async () => {
+    const repoRoot = await makeTempDir("paperclip-codex-symlink-cfg-");
+    await fs.mkdir(path.join(repoRoot, ".git"), { recursive: true });
+    await fs.mkdir(path.join(repoRoot, ".codex"), { recursive: true });
+    await fs.symlink("/dev/null", path.join(repoRoot, ".codex", "config.toml"));
+
+    const onSpawn = vi.fn();
+    const result = await execute({
+      runId: "run-symlink-cfg",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "Codex",
+        adapterType: "codex_local",
+        adapterConfig: { engine: "cli" },
+      },
+      runtime: {
+        sessionId: null,
+        sessionParams: null,
+        sessionDisplayId: null,
+        taskKey: null,
+      },
+      config: {
+        engine: "cli",
+        command: "/nonexistent/codex-must-not-run",
+        cwd: repoRoot,
+      },
+      context: {},
+      onLog: async () => {},
+      onSpawn,
+    });
+
+    expect(onSpawn).not.toHaveBeenCalled();
+    expect(result).toMatchObject({
+      exitCode: 1,
+      errorCode: "configuration_incomplete",
+      resultJson: {
+        executionRecovery: { kind: "bootstrap", providerWorkStarted: false },
+        configurationIncomplete: {
+          reason: "codex_project_shell_env_probe_failed",
+        },
+      },
+    });
+  });
 });
