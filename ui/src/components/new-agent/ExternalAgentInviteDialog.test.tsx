@@ -155,7 +155,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       enabled: true,
       resourceUrl: "https://paperclip.example/mcp/runner",
       canConfigureConnection: true,
-      binding: activePrompt && { id: activePrompt.bindingId, status: "pairing", pairingExpiresAt: activePrompt.expiresAt },
+      binding: activePrompt && { id: activePrompt.bindingId, status: "pairing", pairingOperatorId: "user-1", pairingExpiresAt: activePrompt.expiresAt },
     }));
     mocks.pairDot.mockImplementation(async (_companyId, _agentId, replaceBindingId) => {
       expect(replaceBindingId).toBe(activePrompt?.bindingId);
@@ -318,7 +318,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     mocks.getDotConnection.mockResolvedValueOnce({ enabled: true, resourceUrl, canConfigureConnection: true, binding: null });
     const expiresAt = new Date(Date.now() + 300_000).toISOString();
     mocks.getDotConnection.mockResolvedValue({ enabled: true, resourceUrl, canConfigureConnection: true,
-      binding: { id: "pending-1", status: "pairing", pairingExpiresAt: expiresAt } });
+      binding: { id: "pending-1", status: "pairing", pairingOperatorId: "user-1", pairingExpiresAt: expiresAt } });
     mocks.pairDot.mockResolvedValue({ bindingId: "pending-1", pairingCode: "fake-code", expiresAt });
     const store = createConnectivityStore({ browserOnline: true, probe: async () => ({ reachable: true }) });
     const client = await renderDialog({ experimental: { enableOpenAiDot: true }, store });

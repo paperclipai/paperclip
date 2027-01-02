@@ -34,6 +34,7 @@ import type {
   IssueDocument,
   IssueQueuedCommentQueue,
   IssueThreadInteraction,
+  MusePickupEligibility,
   TaskBrowser,
 } from "@paperclipai/shared";
 import { heartbeatsApi } from "@/api/heartbeats";
@@ -2849,11 +2850,14 @@ describe("TaskChatThread runtime transcript selection", () => {
   });
 
   describe("Muse supervised pickup", () => {
+    const reviewCommentId = "10000000-0000-4000-8000-000000000004";
+
     function setup() {
       const session = vi.spyOn(companiesQuery, "useAccountIdentity").mockReturnValue({
         userId: "operator", current: true, settled: true, failed: false, updatedAt: 1, bootstrap: undefined,
       });
-      const run = { ...nativeRunningRun(), status: "queued", startedAt: null, issueId: "task", adapterType: "",
+      const run = { ...nativeRunningRun(), id: "10000000-0000-4000-8000-000000000001", status: "queued",
+        startedAt: null, issueId: "10000000-0000-4000-8000-000000000002", adapterType: "",
         invocationSource: "assignment", runtimeMode: "legacy" as const };
       const agent: Agent = { ...museRunnerAgent(run.agentId), status: "idle" };
       const execution: ExecutionProjection = {
@@ -2864,7 +2868,7 @@ describe("TaskChatThread runtime transcript selection", () => {
       const props = { comments: [], onAdd: vi.fn(), onCancelRun: vi.fn(), issueStatus: "todo", currentUserId: "operator",
         issueId: run.issueId, companyId: agent.companyId, issueAssigneeAgentId: agent.id, conversationMode: false,
         agentMap: new Map([[agent.id, agent]]), activeRun: { ...run, execution } };
-      const selection = { issueId: run.issueId, runId: run.id, bindingId: "private-binding", generation: 1,
+      const selection = { issueId: run.issueId, runId: run.id, bindingId: "10000000-0000-4000-8000-000000000003", generation: 1,
         expectedRevision: 3, expectedIssueUpdatedAt: run.createdAt, expectedRunUpdatedAt: run.createdAt };
       const read = vi.spyOn(museInvitationsApi, "pickupEligibility").mockResolvedValue({
         selection, taskIdentifier: "PC-1", taskTitle: "Review monthly totals",
@@ -2947,10 +2951,108 @@ describe("TaskChatThread runtime transcript selection", () => {
       expect(send).toHaveBeenCalledOnce();
     });
 
+    it("reviews and offers exactly the original queued Muse chat message", async () => {
+      const { props, agent, selection, read, send, button } = setup();
+      const chatMessage = "Check the original totals.\n\nKeep <b>this</b> as plain text.";
+      const chatSelection = { ...selection, kind: "message" as const, expectedChat: { commentId: reviewCommentId, digest: "a".repeat(64) } };
+      const target = { taskTitle: "Client chat", taskIdentifier: "PC-1", selection: chatSelection, chatMessage };
+      read.mockResolvedValue(target);
+      const { issueId: _omittedIssueId, ...projectedRun } = props.activeRun;
+      const chat = { ...props, conversationMode: true, issueStatus: "in_progress", activeRun: null, liveRuns: [projectedRun] };
+      renderThread(chat);
+      await vi.waitFor(() => expect(button("Offer message in Muse")).toBeDefined());
+      expect(read).toHaveBeenCalledWith(agent.companyId, agent.id, selection.issueId, selection.runId, expect.any(AbortSignal));
+      expect(container.textContent).not.toContain(chatMessage);
+
+      act(() => button("Offer message in Muse")!.click());
+      const dialog = document.querySelector('[role="dialog"]');
+      expect(dialog?.querySelector("blockquote.ph-mask.ph-sensitive")?.textContent).toBe(chatMessage);
+      expect(dialog?.querySelector("blockquote b")).toBeNull();
+      expect(dialog?.textContent).toContain("Don’t resend this message.");
+      expect(send).not.toHaveBeenCalled();
+      act(() => button("Cancel")!.click());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      expect(send).not.toHaveBeenCalled();
+
+      act(() => button("Offer message in Muse")!.click());
+      const confirm = button("Offer message")!;
+      await act(async () => { confirm.click(); confirm.click(); });
+      await vi.waitFor(() => expect(container.textContent).toContain("Offer requested"));
+      expect(send).toHaveBeenCalledExactlyOnceWith(agent.companyId, agent.id, { ...chatSelection, confirm: true }, expect.any(AbortSignal));
+      expect(props.onAdd).not.toHaveBeenCalled();
+      expect(container.textContent).not.toContain("pickup --brief");
+
+      const offered = { ...projectedRun, status: "running", startedAt: new Date().toISOString(),
+        execution: { ...projectedRun.execution, phase: "waiting_for_provider" as const, museDetectorOverdue: undefined } };
+      renderThread({ ...chat, liveRuns: [offered] });
+      expect(container.textContent).toContain("for a request or safety notice.");
+      expect(container.textContent).toContain("pickup --brief");
+      expect(container.textContent).toContain("review this message before accepting");
+      renderThread({ ...chat, liveRuns: [offered], stopPending: true });
+      expect(container.textContent).not.toContain("pickup --brief");
+    });
+
+    it.each(["task receipt", "missing review text", "non-text review", "missing association", "missing kind", "unknown kind",
+      "nested chat text", "other run", "other issue", "message on a task"] as const)(
+      "does not offer a queued Muse run with %s",
+      async (scope) => {
+        const { props, selection, read, button, send } = setup();
+        const expectedChat = { commentId: reviewCommentId, digest: "a".repeat(64) };
+        const target = {
+          taskTitle: "Client chat", taskIdentifier: "PC-1",
+          selection: {
+            ...selection,
+            ...(scope === "missing kind" || scope === "task receipt" ? {} : { kind: scope === "unknown kind" ? "chat" : "message" }),
+            expectedChat: scope === "missing association" || scope === "task receipt" ? undefined : expectedChat,
+            ...(scope === "nested chat text" ? { chatMessage: "Private text" } : {}),
+            runId: scope === "other run" ? "10000000-0000-4000-8000-000000000005" : selection.runId,
+            issueId: scope === "other issue" ? "10000000-0000-4000-8000-000000000006" : selection.issueId,
+          },
+          chatMessage: scope === "missing review text" || scope === "task receipt" ? undefined
+            : scope === "non-text review" ? { body: "Original message" } : "Original message",
+        };
+        read.mockResolvedValue(JSON.parse(JSON.stringify(target)) as MusePickupEligibility);
+        renderThread({ ...props, conversationMode: scope !== "message on a task" });
+        await vi.waitFor(() => {
+          expect(read).toHaveBeenCalledOnce();
+          expect(queryClient.isFetching({ queryKey: ["muse-run-pickup"] })).toBe(0);
+        });
+        expect(button("Offer message in Muse")).toBeUndefined();
+        expect(button("Offer task in Muse")).toBeUndefined();
+        expect(send).not.toHaveBeenCalled();
+      },
+    );
+
+    it("removes Muse chat confirmation if the run names another issue or the viewer changes", async () => {
+      const { props, selection, read, button, send, session } = setup();
+      const chat = { ...props, conversationMode: true };
+      const target = {
+        taskTitle: "Client chat", taskIdentifier: "PC-1", chatMessage: "Original private text",
+        selection: { ...selection, kind: "message" as const, expectedChat: { commentId: reviewCommentId, digest: "a".repeat(64) } },
+      };
+      read.mockResolvedValue(target);
+      renderThread(chat);
+      await vi.waitFor(() => expect(button("Offer message in Muse")).toBeDefined());
+      act(() => button("Offer message in Muse")!.click());
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(target.chatMessage);
+      renderThread({ ...chat, activeRun: null, liveRuns: [{ ...chat.activeRun, issueId: "another-issue" }] });
+      expect(button("Offer message in Muse")).toBeUndefined();
+      expect(document.body.textContent).not.toContain(target.chatMessage);
+      expect(read).toHaveBeenCalledOnce();
+
+      renderThread(chat);
+      await vi.waitFor(() => expect(button("Offer message in Muse")).toBeDefined());
+      act(() => button("Offer message in Muse")!.click());
+      session.mockReturnValue({ userId: "other", current: true, settled: true, failed: false, updatedAt: 2, bootstrap: undefined });
+      renderThread(chat);
+      expect(document.body.textContent).not.toContain(target.chatMessage);
+      expect(button("Offer message in Muse")).toBeUndefined();
+      expect(send).not.toHaveBeenCalled();
+    });
+
     it("skips other queues and removes confirmation when the account or selection changes", async () => {
       const { props, session, read, send, button, review } = setup();
       const run = props.activeRun;
-      renderThread({ ...props, conversationMode: true });
       renderThread({ ...props, stopPending: true });
       renderThread({ ...props, activeRun: { ...run, issueId: "other" } });
       renderThread({ ...props, activeRun: { ...run, execution: { ...run.execution, museDetectorOverdue: undefined } } });

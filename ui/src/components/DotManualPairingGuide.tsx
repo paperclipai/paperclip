@@ -28,7 +28,7 @@ export function DotManualPairingGuide({ resourceUrl, connected, verification, pa
           Choose <strong>OAuth</strong> and verify that <strong>Client Identifier Metadata Document (CIMD)</strong> is selected under <strong>Advanced OAuth settings</strong>.
         </li>
         <li>
-          Connect the plugin. {pairingCode ? "Enter this one-use code on Paperclip’s authorization page." : "Enter the one-use code from the setup prompt preview on Paperclip’s authorization page."}
+          Connect the plugin. Enter your one-use code on Paperclip’s authorization page.
           {pairingCode && <div className="my-2"><AgentSetupPrompt
             prompt={pairingCode.code}
             validatePrompt={pairingCode.validate}

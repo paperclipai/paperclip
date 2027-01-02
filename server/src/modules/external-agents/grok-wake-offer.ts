@@ -1,19 +1,15 @@
 import { createHash } from "node:crypto";
-import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
-import { parseObject } from "../../adapters/utils.js";
 import { GROK_CHAT_OFFER_MARKDOWN_KEY } from "../../lib/task-markdown-context.js";
 import {
   buildNativeModelEnvelope,
-  NATIVE_EXECUTION_INPUT_SCHEMA_V6,
-  NATIVE_MODEL_ENVELOPE_SCHEMA,
   PAPERCLIP_EXECUTION_PROMPT,
-  parseNativeExecutionInput,
   type NativeRuntimeContextSnapshot,
 } from "../../vendor/paperclip-runner/index.js";
 import { isGrokRunnerReconnecting } from "../../services/public-mcp/contracts.js";
 import { McpOAuthError } from "../../services/public-mcp/oauth.js";
 import { DIRECT_CHAT_TOOLS, directChatReplyReportSchema, splitDirectChatTools } from "./direct-chat-reply.js";
+import { readAdmittedChatOffer } from "./chat-offer-model.js";
 
 type GrokWakeReceipt = {
   assignmentId?: string | null;
@@ -164,26 +160,14 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   const fullNote = context?.paperclipTaskMarkdownAssignment;
   const compactNote = context?.[GROK_CHAT_OFFER_MARKDOWN_KEY];
   const noteStart = runnerProfile?.nativeGrokChatNoteStart;
-  if (typeof projection.text !== "string" || typeof fullNote !== "string" || !fullNote.trim()
+  if (typeof fullNote !== "string" || !fullNote.trim()
     || typeof compactNote !== "string" || !compactNote.trim()
     || typeof noteStart !== "number" || !Number.isSafeInteger(noteStart) || noteStart < 0) return undefined;
 
-  let execution: ReturnType<typeof parseNativeExecutionInput>;
-  let admitted: Record<string, unknown>;
-  try {
-    execution = parseNativeExecutionInput(runnerProfile?.nativeExecutionInput);
-    admitted = parseObject(JSON.parse(projection.text));
-  } catch {
-    return undefined;
-  }
-  if (execution.schema !== NATIVE_EXECUTION_INPUT_SCHEMA_V6
-    || execution.provider.kind !== "grok_bot" || execution.completionSources) return undefined;
-  const model = buildNativeModelEnvelope(execution);
-  const admittedTask = parseObject(admitted.task);
-  const admittedPrompt = admittedTask.prompt;
-  if (model.schema !== NATIVE_MODEL_ENVELOPE_SCHEMA || typeof admittedPrompt !== "string"
-    || !admittedPrompt.endsWith(model.task.prompt)
-    || !isDeepStrictEqual({ ...admitted, task: { ...admittedTask, prompt: model.task.prompt } }, model)) return undefined;
+  const admitted = readAdmittedChatOffer(projection, runnerProfile, "grok_bot");
+  if (!admitted) return undefined;
+  const { execution, model, admittedPrompt, revision, criterionIds } = admitted;
+  if (!admittedPrompt.endsWith(model.task.prompt)) return undefined;
   const runnerHandoff = admittedPrompt.slice(0, admittedPrompt.length - model.task.prompt.length);
   if (runnerHandoff && !runnerHandoff.endsWith("\n\n")) return undefined;
 
@@ -191,10 +175,6 @@ export function compactGrokChatOffer<T extends { operationId: string }>(input: {
   const noteEnd = noteStart + fullNote.trim().length;
   if (taskPrompt.slice(noteStart, noteEnd) !== fullNote.trim()) return undefined;
   const prompt = taskPrompt.slice(0, noteStart) + compactNote.trim() + taskPrompt.slice(noteEnd);
-  const { revision, criteria } = model.completionContract;
-  const criterionIds = criteria.map(criterion => criterion.id);
-  if (!criterionIds.length || !isDeepStrictEqual(projection.completionContract, { revision, criterionIds })) return undefined;
-
   const preview = splitDirectChatTools(tools, COMPACT_CHAT_CONTEXT_TOOLS);
   if (!preview) return undefined;
   const compactModel = buildNativeModelEnvelope({ ...execution, task: { ...execution.task, prompt } });

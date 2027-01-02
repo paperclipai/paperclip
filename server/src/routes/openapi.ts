@@ -15330,12 +15330,12 @@ registerCurrentRoute({
 });
 registerCurrentRoute({
   method: "get", path: `${museBindingPath}/pickup`, tags: ["agents"],
-  summary: "Check if the signed-in Muse owner can offer this queued task",
+  summary: "Check if the signed-in Muse owner can offer this queued task or direct message",
   query: musePickupTargetSchema, responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
   method: "post", path: `${museBindingPath}/pickup`, tags: ["agents"],
-  summary: "Submit one confirmed queued task for a Muse offer without accepting it",
+  summary: "Submit one confirmed task or direct message for a Muse offer without accepting it",
   body: musePickupSchema, responses: { 200: r.ok(), ...museManagementErrors },
 });
 registerCurrentRoute({
@@ -15401,6 +15401,7 @@ const dotInvitationResponseSchema = z.object({
     id: z.string().uuid(), companyId: z.string().uuid().optional(), agentId: z.string().uuid().optional(),
     generation: z.number().int().positive().optional(), status: z.string(), connected: z.boolean(),
     subscriptionVerified: z.boolean(), subscriptionExpired: z.boolean().optional(), hasPendingChallenge: z.boolean(),
+    pairingOperatorId: z.string().optional(),
     setupVerification: z.enum(["available", "operator_required", "reconnect"]).optional(),
     subscriptionExpiresInMs: z.number().int().positive().nullable().optional(),
     assignment: z.object({ status: z.string(), attentionRequired: z.boolean() }).nullable().optional(),

@@ -39,6 +39,18 @@ describeEmbeddedPostgres("chat channels: GitHub review summary fallback", () => 
       idempotencyKey: "summary-fallback",
       parameters: { ...f.assessment, findings },
     };
+    const invalidCoverage = await gateway.executeTool({
+      ...request,
+      idempotencyKey: "unknown-coverage",
+      parameters: {
+        ...request.parameters,
+        coverage: { ...f.assessment.coverage, reviewedPaths: ["src/math.ts", "private.ts"] },
+      },
+    }).catch(error => error);
+    expect(invalidCoverage).toMatchObject({ status: 409, reasonCode: "github_review_path_not_in_pr" });
+    expect(invalidCoverage.message).toContain("coverage.reviewedPaths[1]");
+    expect(invalidCoverage.message).not.toContain("private.ts");
+    expect(await f.action()).toBeUndefined();
     const receipt = {
       status: "processed", score: 3, conclusion: "neutral",
       receipt: { checkUrl: "https://github.com/checks/419", summaryUrl: expect.any(String) },
@@ -79,8 +91,11 @@ describeEmbeddedPostgres("chat channels: GitHub review summary fallback", () => 
       .rejects.toMatchObject({ details: { reasonCode: "github_review_head_changed" } });
     await expect(submit("excluded", { findings: [{ ...finding, path: "secrets/file.ts" }] }))
       .rejects.toMatchObject({ details: { reasonCode: "github_review_path_excluded" } });
-    await expect(submit("unknown", { findings: [{ ...finding, path: "other.ts" }] }))
-      .rejects.toMatchObject({ details: { reasonCode: "github_review_path_not_in_pr" } });
+    await expect(submit("unknown", { findings: [finding, { ...finding, key: "unknown", path: "other.ts" }] }))
+      .rejects.toMatchObject({
+        message: expect.stringContaining("findings[1].path"),
+        details: { reasonCode: "github_review_path_not_in_pr" },
+      });
     await expect(submit("summary-too-long", { summary: "x".repeat(24000) }))
       .rejects.toMatchObject({
         message: expect.stringContaining("Shorten the submitted summary, the bodies of findings outside the diff, or both."),

@@ -385,19 +385,26 @@ describe("DotRunnerConnection", () => {
     expect(el.querySelector('button[aria-label="Copy chat instructions"]')).toBeNull();
   });
 
-  it("renews the pending prompt on the same agent after returning to its runtime page", async () => {
+  async function reopenManualSetup() {
     const resourceUrl = "https://paperclip.example/mcp/runner";
     const id = "33333333-3333-4333-8333-333333333333";
     const nextId = "44444444-4444-4444-8444-444444444444";
+    const expiresAt = new Date(Date.now() + 300_000).toISOString();
     const state = { enabled: true, resourceUrl, canConfigureConnection: true,
-      binding: { id, status: "pairing", connected: false, subscriptionVerified: false, hasPendingChallenge: false } };
+      binding: { id, status: "pairing", pairingOperatorId: "operator", connected: false, subscriptionVerified: false, hasPendingChallenge: false } };
+    const pending = { ...state, binding: { ...state.binding, id: nextId, pairingExpiresAt: expiresAt } };
     apiMock.get.mockResolvedValueOnce(state);
-    apiMock.get.mockResolvedValue({ ...state, binding: { ...state.binding, id: nextId } });
-    apiMock.post.mockResolvedValue({ bindingId: nextId, pairingCode: "fake-renewed-code", expiresAt: new Date(Date.now() + 300_000).toISOString() });
-    const el = await renderConnection();
+    apiMock.get.mockResolvedValue(pending);
+    apiMock.post.mockResolvedValue({ bindingId: nextId, pairingCode: "fake-renewed-code", expiresAt });
+    const client = runtimeQueryClient();
+    const el = await renderConnection(client);
     const guide = el.querySelector("details")!;
     expect(guide.querySelector("summary")?.textContent).toBe("Set up the plugin manually");
     guide.open = true;
+    const code = () => el.querySelector<HTMLButtonElement>('details button[aria-label="Copy pairing code"]');
+    expect(code()).toBeNull();
+    expect(guide.textContent).not.toContain("setup prompt preview");
+    expect(el.textContent).not.toContain("Use your saved code");
     const renew = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Create a new prompt");
     expect(renew).toBeDefined();
     await act(async () => renew!.click());
@@ -408,15 +415,29 @@ describe("DotRunnerConnection", () => {
     expect(apiMock.delete).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(el.querySelector('button[aria-label="Set up with Dot"]')).not.toBeNull());
     expect(el.querySelector("details")?.open).toBe(true);
+    return { el, client, code, state, nextId, pending };
+  }
+
+  it("copies the fresh code alone in Runtime and only verification after consent", async () => {
+    const { el, code, state, nextId } = await reopenManualSetup();
+    expect(code()).not.toBeNull();
+    await act(async () => code()!.click());
+    expect(copy).toHaveBeenCalledExactlyOnceWith("fake-renewed-code");
+    expect(apiMock.get).toHaveBeenLastCalledWith(expect.stringContaining("/dot-binding"), expect.objectContaining({
+      fresh: true, cache: "no-store",
+    }));
+    copy.mockClear();
 
     const connected = { ...state.binding, id: nextId, generation: 1, status: "connected", connected: true, setupVerification: "available" };
     apiMock.get.mockResolvedValue({ ...state, binding: connected });
     const refresh = Array.from(el.querySelectorAll("button")).find(button => button.textContent === "Refresh connection")!;
     await act(async () => refresh.click());
     await vi.waitFor(() => expect(el.textContent).toContain("Connection: connected"));
+    expect(el.querySelector('[aria-label="Copy pairing code"]')).toBeNull();
+    expect(document.body.textContent).not.toContain("fake-renewed-code");
     expect(el.querySelector("details")?.open).toBe(true);
     expect(el.querySelector("details")?.textContent).toContain("attach the plugin if needed");
-    expect(el.querySelector("details")?.textContent).not.toContain("Enter the one-use code");
+    expect(el.querySelector("details")?.textContent).not.toContain("one-use code");
     const finish = el.querySelector<HTMLButtonElement>('button[aria-label="Copy verification prompt"]');
     expect(finish).not.toBeNull();
     await act(async () => finish!.click());
@@ -431,6 +452,83 @@ describe("DotRunnerConnection", () => {
     await act(async () => refresh.click());
     await vi.waitFor(() => expect(el.textContent).toContain("Connection: ready"));
     expect(el.querySelector('button[aria-label="Copy verification prompt"]')).toBeNull();
+  });
+
+  it.each(["binding", "expiry", "server", "lifecycle", "operator"])("blocks a code copy after a change in %s", async change => {
+    const { code, pending } = await reopenManualSetup();
+    const updated = { ...pending, binding: { ...pending.binding } };
+    if (change === "binding") updated.binding.id = "another-binding";
+    if (change === "expiry") updated.binding.pairingExpiresAt = new Date(0).toISOString();
+    if (change === "server") updated.resourceUrl += "/other";
+    if (change === "lifecycle") updated.canConfigureConnection = false;
+    if (change === "operator") updated.binding.pairingOperatorId = "other";
+    apiMock.get.mockResolvedValue(updated);
+    await act(async () => code()!.click());
+    await vi.waitFor(() => expect(code()).toBeNull());
+    expect(copy).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("fake-renewed-code");
+    expect(apiMock.post).toHaveBeenCalledOnce();
+  });
+
+  it("uses consent from a fresh read immediately without waiting for another refresh", async () => {
+    const { el, code, pending } = await reopenManualSetup();
+    apiMock.get.mockClear().mockResolvedValueOnce({
+      ...pending, binding: { ...pending.binding, status: "connected", connected: true, pairingExpiresAt: null },
+    }).mockReturnValueOnce(new Promise(() => {}));
+    await act(async () => code()!.click());
+    await vi.waitFor(() => expect(el.textContent).toContain("Connection: connected"));
+    expect(el.textContent).not.toContain("Create a new prompt");
+    expect(apiMock.get).toHaveBeenCalledOnce();
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  function pauseNextConnectionRead(response: unknown) {
+    let finish!: () => void;
+    apiMock.get.mockReturnValueOnce(new Promise(resolve => { finish = () => resolve(response); }));
+    return finish;
+  }
+
+  it("checks local expiry again after the server responds before showing the code", async () => {
+    const { code, el, pending } = await reopenManualSetup();
+    const finish = pauseNextConnectionRead(pending);
+    await act(async () => code()!.click());
+    vi.setSystemTime(new Date(pending.binding.pairingExpiresAt));
+    await act(async () => finish());
+    expect(code()).toBeNull();
+    expect(el.textContent).not.toContain("Use your saved code");
+    expect(el.textContent).toContain("Create a new prompt");
+    expect(document.body.textContent).not.toContain("fake-renewed-code");
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("drops both Runtime copy actions if the account changes during a code check", async () => {
+    const { client, code, el, pending } = await reopenManualSetup();
+    const finish = pauseNextConnectionRead(pending);
+    await act(async () => code()!.click());
+    identity.userId = "someone-else";
+    await renderRuntime(client);
+    await act(async () => finish());
+    expect(code()).toBeNull();
+    expect(el.querySelector('[aria-label="Set up with Dot"]')).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("fake-renewed-code");
+  });
+
+  it("pauses copying after a failed check and rechecks the full prompt after refresh", async () => {
+    const { code, el } = await reopenManualSetup();
+    apiMock.get.mockRejectedValueOnce(new ApiError("Unavailable", 403, {}));
+    await act(async () => code()!.click());
+    expect(copy).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(el.textContent).toContain("Connection updates paused"));
+    expect(code()).toBeNull();
+    const refresh = [...el.querySelectorAll("button")].find(button => button.textContent === "Refresh connection")!;
+    await act(async () => refresh.click());
+    await vi.waitFor(() => expect(code()).not.toBeNull());
+    apiMock.get.mockClear();
+    await act(async () => el.querySelector<HTMLButtonElement>('[aria-label="Set up with Dot"]')!.click());
+    expect(apiMock.get).toHaveBeenCalledOnce();
+    expect(copy).toHaveBeenCalledExactlyOnceWith(expect.stringContaining("fake-renewed-code"));
+    expect(el.textContent).not.toContain("Connection updates paused");
   });
 
   const verifying = { enabled: true, resourceUrl: "https://paperclip.example/mcp/runner", canConfigureConnection: true,

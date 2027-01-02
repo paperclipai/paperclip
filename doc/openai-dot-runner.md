@@ -43,6 +43,12 @@ for request routing and qualification across providers.
    for future chat requests. If the clipboard is unavailable, select the
    visible code or prompt and copy it yourself. The code belongs on Paperclip’s
    authorization page.
+   In **Harness / Runtime**, choose **Pair Dot** and expand **Set up the
+   plugin manually** for the same **Copy pairing code** action. Paperclip
+   checks the current operator, server, pairing and expiry before copying
+   either the code or the full setup prompt. Reloading clears the code from
+   the page. If you no longer have a valid code, choose **Create a new
+   prompt** to replace it and reuse the same plugin.
    If you originally sent the full setup prompt or are finishing from Runtime,
    use **Copy verification prompt** if Dot still needs to confirm task updates.
    This action verifies event delivery and preserves the existing chat
@@ -214,9 +220,16 @@ handoff interrupted pickup, drain again after recovery with the saved cursor.
 The same assignment can reappear without a new event or a cursor change.
 If the Dot inbox schema advertises `includeAssignment`, pass
 `includeAssignment: true` when picking up a chat. An eligible offer includes
-`pendingOffer.assignment` on the final page. It is the same authorized compact
-projection as `paperclip_dot_read`. After processing the mailbox fences, check
-that its ID and revision match `pendingOffer` and its status is `offered`.
+`pendingOffer.assignment` on the final page. If the same schema advertises
+`assignmentView: "compact_direct_chat"`, pass that option too. An eligible offer
+returns `offerView: "compact_direct_chat"` and a shorter version of the standard
+chat guide. It retains the exact current message, history, agent and company
+instructions, tools, and completion contract. If Paperclip cannot verify the
+admitted model and match the exact guide block, it returns the usual assignment
+view. A request with only `includeAssignment: true` still receives the same
+authorized projection as `paperclip_dot_read`. After processing the mailbox
+fences, check that its ID and revision match `pendingOffer` and its status is
+`offered`.
 If a live `pendingOffer` has no `assignment`, call `paperclip_dot_read` with the
 offer's `assignmentId` to check the current revision and status.
 If still offered, explicitly accept before `acceptByUnixMs`. Use
@@ -246,6 +259,12 @@ catalog. The offer lists `search_tasks`, `get_task`,
 followed by read tools for context, history, identity, instructions, and
 saved results. Without a verified exact message, the offer keeps its full
 available catalog.
+Both initial views support those same reads after acceptance. For other actions
+from the shorter view, read the full assignment once after acceptance. Use the
+same assignment ID and keep required approvals, corrections and Stop in effect.
+If a task read returns only an assignee ID, use an authorized name lookup from
+the full assignment before replying. Use the name shown in Paperclip and link
+the task or agent profile as appropriate.
 After explicit acceptance, pass a supplied exact task identifier such as
 `ACME-42` directly to `get_task` without searching when the offered schema
 accepts it. For `read_task_document`, do the same when the schema accepts the
