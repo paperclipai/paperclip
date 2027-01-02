@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { mkdtemp, mkdir, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, symlink, unlink, utimes, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
@@ -402,6 +402,48 @@ describe("propose-pull-request safety gate and trust policy", () => {
         patch: replacedLink.patch,
       });
       expect(replacedCheck).toMatchObject({ ok: false, code: "unsupported_file_mode" });
+    } finally {
+      await rm(tmp, { recursive: true, force: true });
+    }
+  });
+
+  it("finds a same-size edit made in the same timestamp tick as the last index write", async () => {
+    const tmp = await mkdtemp(path.join(os.tmpdir(), "paperclip-pr-racy-test-"));
+    try {
+      const git = (args: string[]) =>
+        execFileAsync("git", args, {
+          cwd: tmp,
+          env: {
+            PATH: process.env.PATH ?? "/usr/bin:/bin",
+            HOME: tmp,
+            GIT_AUTHOR_NAME: "Test",
+            GIT_AUTHOR_EMAIL: "test@example.com",
+            GIT_COMMITTER_NAME: "Test",
+            GIT_COMMITTER_EMAIL: "test@example.com",
+          },
+        });
+      const tick = new Date("2026-01-01T00:00:00.000Z");
+      const file = path.join(tmp, "app.ts");
+      await git(["init", "-b", "main"]);
+      await git(["config", "core.trustctime", "false"]);
+      await writeFile(file, "export const v = 1;\n");
+      await utimes(file, tick, tick);
+      await git(["add", "."]);
+      await git(["commit", "-m", "initial"]);
+      await writeFile(file, "export const v = 2;\n");
+      await utimes(file, tick, tick);
+      await utimes(path.join(tmp, ".git/index"), tick, tick);
+
+      const local = await extractLocalWorkspaceGitPatch({ workspaceRoot: tmp, baseBranch: "main" });
+      expect(local.patch).toContain("export const v = 2;");
+
+      const remote = await createRemoteGitPatchExtractor(tmp, {
+        execute: async ({ command, args }) => {
+          const { stdout, stderr } = await execFileAsync(command, args ?? [], { cwd: tmp });
+          return { exitCode: 0, stdout, stderr, signal: null, timedOut: false, pid: 1001, startedAt: tick.toISOString() };
+        },
+      })({ baseBranch: "main" });
+      expect(remote.patch).toContain("export const v = 2;");
     } finally {
       await rm(tmp, { recursive: true, force: true });
     }
