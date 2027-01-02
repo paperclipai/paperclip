@@ -12,6 +12,7 @@ import { isYieldingRunStarts, refreshRunStartYieldIfStale, RUN_START_YIELD_RECHE
 import type { StopInvocationOptions } from "./heartbeat/run-control.js";
 import { isContextCompactionRun } from "./context-compaction.js";
 import { isUnstartedTaskQuestionAnswer } from "./unstarted-task-question-answer.js";
+import { rejectedReviewContinuationState } from "./rejected-review-continuation.js";
 import { agentBlockingQuestionState } from "./blocked-question-answer.js";
 import { isVerifiedDependencyInteractionResponse } from "./queued-interaction-response.js";
 import { registerDeferredReceiptWork } from "./heartbeat/deferred-receipt-work.js";
@@ -940,6 +941,11 @@ export interface HeartbeatServiceOptions {
     runId: string;
     reason: string;
   }) => Promise<{ closed: number; busy: number; failed: number }>;
+  /** Test seam for racing an issue mutation between continuation verification and checkout. */
+  beforeResolvedInteractionContinuationCheckout?: (input: {
+    runId: string;
+    issueId: string;
+  }) => Promise<void>;
   /** Test seam for changing a continuation issue at the final pre-dispatch boundary. */
   beforeResolvedInteractionContinuationDispatchCheck?: (input: {
     runId: string;
@@ -2832,20 +2838,30 @@ export function heartbeatService(
           // that has never started has nothing parked, so it may start here.
           const issueStatus = issueContext.status;
           checkedOutIssue = await timePreparation("issue_checkout", async () => {
-            const startsUnstartedTask = issueStatus === "todo" &&
-              await isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId });
-            const blockedState = issueStatus === "blocked"
-              ? await agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
-              : null;
+            const [startsUnstartedTask, blockedState, rejectedReviewState] = await Promise.all([
+              issueStatus === "todo"
+                ? isUnstartedTaskQuestionAnswer(db, { companyId: agent.companyId, issueId, interactionId: context.interactionId })
+                : Promise.resolve(false),
+              issueStatus === "blocked"
+                ? agentBlockingQuestionState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
+                : Promise.resolve(null),
+              issueStatus === "todo"
+                ? rejectedReviewContinuationState(db, { companyId: agent.companyId, issueId, agentId: agent.id, context })
+                : Promise.resolve(null),
+            ]);
+            await options.beforeResolvedInteractionContinuationCheckout?.({ runId: run.id, issueId });
             return issuesSvc.checkout(
               issueId,
               agent.id,
-              [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask ? ["todo"] : []),
+              [...resolvedInteractionCheckoutExpectedStatuses(), ...(startsUnstartedTask || rejectedReviewState ? ["todo"] : []),
                 ...(blockedState ? ["blocked"] : [])],
               run.id,
-              blockedState
-                ? { blockedState, companyId: agent.companyId, includeLabels: false }
-                : { companyId: agent.companyId, includeLabels: false },
+              {
+                ...(blockedState ? { blockedState } : {}),
+                ...(rejectedReviewState ? { rejectedReviewState } : {}),
+                companyId: agent.companyId,
+                includeLabels: false,
+              },
             );
           });
           context[PAPERCLIP_HARNESS_CHECKOUT_KEY] = true;

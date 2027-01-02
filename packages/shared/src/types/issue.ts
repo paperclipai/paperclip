@@ -1935,6 +1935,7 @@ export interface RequestConfirmationResult {
     | "issue_closed"
     | "addressee_deleted";
   reason?: string | null;
+  rejectedReviewStatusVersion?: number;
   commentId?: string | null;
   supersededByInteractionId?: string | null;
   staleTarget?: RequestConfirmationTarget | null;

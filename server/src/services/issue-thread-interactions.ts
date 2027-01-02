@@ -92,6 +92,7 @@ import type {
   IssueThreadInteractionResolverPolicyProvenance,
   RequestCheckboxConfirmationInteraction,
   RequestConfirmationInteraction,
+  RequestConfirmationResult,
   RequestConfirmationTarget,
   RequestDecisionViewInteraction,
   RequestDecisionViewResult,
@@ -3715,24 +3716,25 @@ export function issueThreadInteractionService(
       });
 
       if (lockedCurrent.kind === "request_confirmation") await notifyToolProjectionForInteractions(tx, lockedCurrent.companyId, [lockedCurrent.id]);
+      const rejectedResult: RequestConfirmationResult = {
+        version: 1,
+        outcome: "rejected",
+        reason: reason || null,
+        ...(linkedSecretProposalId(lockedCurrent)
+          ? {
+              secretProposal: {
+                version: 1,
+                status: "rejected",
+                updatedAt: now.toISOString(),
+              },
+            }
+          : {}),
+      };
       const [resolved] = await tx
         .update(issueThreadInteractions)
         .set({
           status: "rejected",
-          result: {
-            version: 1,
-            outcome: "rejected",
-            reason: reason || null,
-            ...(linkedSecretProposalId(lockedCurrent)
-              ? {
-                  secretProposal: {
-                    version: 1,
-                    status: "rejected",
-                    updatedAt: now.toISOString(),
-                  },
-                }
-              : {}),
-          },
+          result: rejectedResult,
           resolvedByAgentId: args.actor.agentId ?? null,
           resolvedByRunId: args.actor.runId ?? null,
           resolvedByUserId: args.actor.userId ?? null,
@@ -3792,11 +3794,12 @@ export function issueThreadInteractionService(
         !activeResponseIsRevisingOlderProposal &&
         (lockedCurrent.continuationPolicy === "wake_assignee" ||
           rejectedPlanNeedsRevision);
+      let resolvedRow = resolved;
       if (
         isNativeCompletionReview(lockedCurrent) ||
         shouldResumeReviewedIssue
       ) {
-        await issueService(db).update(
+        const updatedIssue = await issueService(db).update(
           args.issue.id,
           {
             status: "todo",
@@ -3808,6 +3811,19 @@ export function issueThreadInteractionService(
           tx,
           rejectPostCommitActivityPublications,
         );
+        if (issueContext.status === "in_review" && updatedIssue) {
+          const [withVersion] = await tx
+            .update(issueThreadInteractions)
+            .set({
+              result: {
+                ...rejectedResult,
+                rejectedReviewStatusVersion: Number(updatedIssue.statusVersion),
+              },
+            })
+            .where(eq(issueThreadInteractions.id, resolved.id))
+            .returning();
+          if (withVersion) resolvedRow = withVersion;
+        }
       } else if (
         lockedCurrent.continuationPolicy === "requeue_on_resolve" &&
         issueContext.status === "blocked"
@@ -3829,9 +3845,9 @@ export function issueThreadInteractionService(
       }
       await enqueueTerminalIssueInteractionChatPublications(
         tx as unknown as Db,
-        rejectedInteraction,
+        hydrateInteraction(resolvedRow),
       );
-      return resolved;
+      return resolvedRow;
     });
 
     const rejected = hydrateInteraction(updated);

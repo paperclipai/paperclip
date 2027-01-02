@@ -15761,6 +15761,7 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
       checkoutRunId: string | null,
       options: {
         blockedState?: { lastStatusDecisionId: string; statusVersion: number };
+        rejectedReviewState?: { statusVersion: number };
         actorUserId?: string | null;
         companyId?: string;
         includeLabels?: boolean;
@@ -15914,6 +15915,10 @@ export function issueService(db: Db, options?: IssueServiceOptions) {
                 ne(issues.status, "blocked"),
                 and(eq(issues.lastStatusDecisionId, options.blockedState.lastStatusDecisionId),
                   eq(issues.statusVersion, options.blockedState.statusVersion)),
+              ) : undefined,
+              options.rejectedReviewState ? or(
+                ne(issues.status, "todo"),
+                eq(issues.statusVersion, options.rejectedReviewState.statusVersion),
               ) : undefined,
               or(isNull(issues.assigneeAgentId), sameRunAssigneeCondition),
               executionLockCondition,
