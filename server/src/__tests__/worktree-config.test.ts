@@ -180,7 +180,9 @@ describe("worktree config repair", () => {
     expect(process.env.PAPERCLIP_TOOL_ACTION_SIGNING_SECRET).toHaveLength(64);
   });
 
-  it("disables backups in an otherwise isolated existing worktree config", async () => {
+  it("preserves operator-declared backups in an otherwise isolated existing worktree config", async () => {
+    // BTCAAAAA-41890: this instance intentionally keeps hourly SQL dumps on.
+    // Repair must not disable the flag or rewrite the declared env entry.
     const tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "paperclip-worktree-backup-migration-"));
     const worktreeRoot = path.join(tempRoot, "disable-worktree-backups");
     const paperclipDir = path.join(worktreeRoot, ".paperclip");
@@ -222,14 +224,14 @@ describe("worktree config repair", () => {
     const repairedConfig = JSON.parse(await fs.readFile(configPath, "utf8"));
     const repairedEnv = await fs.readFile(envPath, "utf8");
 
-    expect(result).toEqual({ repairedConfig: true, repairedEnv: true });
-    expect(repairedConfig.database.backup.enabled).toBe(false);
+    expect(result).toEqual({ repairedConfig: false, repairedEnv: true });
+    expect(repairedConfig.database.backup.enabled).toBe(true);
     expect(repairedEnv).toContain(
-      'PAPERCLIP_DB_BACKUP_ENABLED="false" # managed worktree policy',
+      'PAPERCLIP_DB_BACKUP_ENABLED="true" # managed worktree policy',
     );
     expect(repairedEnv).toContain("# Keep this operator note during repair");
     expect(repairedEnv).toContain("# Keep this trailing note too");
-    expect(process.env.PAPERCLIP_DB_BACKUP_ENABLED).toBe("false");
+    expect(process.env.PAPERCLIP_DB_BACKUP_ENABLED).toBe("true");
   });
 
   it("preserves an externally supplied PORT while repairing worktree config", async () => {
