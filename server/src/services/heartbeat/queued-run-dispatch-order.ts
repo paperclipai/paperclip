@@ -33,6 +33,7 @@ export type QueuedRunDispatchFacts = {
   createdAt: Date;
   wakeReason: string | null;
   requestedByUser: boolean;
+  askedDirectly?: boolean;
   sourceEndedAt: Date | null;
   readinessRank: number;
   priorityRank: number;
@@ -200,6 +201,7 @@ function sortForDispatch<T extends QueuedRunDispatchFacts>(runs: readonly T[], n
   const backgroundRank = (run: T) => (isBackgroundAutomationRun(run) ? 1 : 0);
   return [...runs].sort((left, right) =>
     tier(left) - tier(right)
+    || Number(Boolean(right.askedDirectly)) - Number(Boolean(left.askedDirectly))
     || backgroundRank(left) - backgroundRank(right)
     || left.readinessRank - right.readinessRank
     || left.priorityRank - right.priorityRank

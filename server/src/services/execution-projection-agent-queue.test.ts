@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, inArray } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { agentWakeupRequests, agents, companies, createDb, heartbeatRuns, issues } from "@paperclipai/db";
+import { agentWakeupRequests, agents, chatActions, chatDeliveries, chatEndpoints, companies, createDb, heartbeatRuns, issues, toolApplications, toolConnections } from "@paperclipai/db";
 import { getEmbeddedPostgresTestSupport, startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { executionProjectionsForRuns } from "./execution-projection.js";
 import { agentQueuedRunLine, clearAgentQueueLineCache, queuedRunDispatchFacts, worktreeExecutionCutoff } from "./heartbeat/queued-run-line.js";
@@ -157,7 +157,7 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     expect(elapsedMs).toBeLessThan(5_000);
   });
 
-  it("starts work on a task tree a person created ahead of a newer person assignment, and leaves an agent's tree behind it", async () => {
+  it("starts a direct person assignment before inherited task-tree work, and keeps the person's tree ahead of agent work", async () => {
     const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
     const task = async (input: { createdByUserId?: string; parentId?: string }) => {
       const issueId = randomUUID();
@@ -186,10 +186,10 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     const newAssignment = await queueOn(await task({ createdByUserId: "board-user" }), "issue_assigned", 5, true);
 
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
-    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([subtask, parentResume, newAssignment, agentTreeWork]);
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([newAssignment, subtask, parentResume, agentTreeWork]);
   });
 
-  it("starts a person's task continuing after the tool-call loop limit with that person's work, and keeps failure recovery behind it", async () => {
+  it("keeps a clean task continuation in the person tier behind direct requests and ahead of failure recovery", async () => {
     const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
     const personTask = async (status: "todo" | "in_progress") => {
       const issueId = randomUUID();
@@ -240,7 +240,7 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
 
     const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
     const line = await agentQueuedRunLine(db, issueService(db), agent!, now);
-    expect(line.slice(0, 3)).toEqual([continuation, ...people]);
+    expect(line.slice(0, 3)).toEqual([...people, continuation]);
     expect(line.slice(3).sort()).toEqual([failureRetry, chained, afterFailure].sort());
   });
 
@@ -251,5 +251,62 @@ const minutesAgo = (minutes: number) => new Date(now.getTime() - minutes * 60_00
     await other.queue({ priority: "critical", createdMinutesAgo: 50 });
     const projection = (await executionProjectionsForRuns(db, f.companyId, [mine], now)).get(mine);
     expect(projection?.agentQueue).toMatchObject({ position: 1, queuedCount: 1, runningCount: 1 });
+  });
+  it("dispatches and displays an in-review user reply before background work on a person's task", async () => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const background = await f.queue({ priority: "high", createdMinutesAgo: 20 });
+    const reply = await f.queue({ priority: "low", createdMinutesAgo: 1, wakeReason: "issue_commented" });
+    const [backgroundRun, replyRun] = await Promise.all([background, reply].map(async id =>
+      (await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, id)))[0]!));
+    await db.update(issues).set({ createdByUserId: "user-1" }).where(eq(issues.id, backgroundRun!.issueId!));
+    await db.update(issues).set({ status: "in_review" }).where(eq(issues.id, replyRun!.issueId!));
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId,
+      runId: reply, source: "automation", status: "coalesced", requestedByActorType: "user", requestedByActorId: "user-1" });
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual([reply, background]);
+    const projections = await executionProjectionsForRuns(db, f.companyId, [background, reply], now);
+    expect(projections.get(reply)?.agentQueue?.position).toBe(1);
+    expect(projections.get(background)?.agentQueue?.position).toBe(2);
+  });
+
+  it.each([
+    { message: "a guest's chat message", kind: "inbound_wakeup", event: {}, actor: "system", joined: false, first: true },
+    { message: "a guest's chat message that joined a queued run", kind: "inbound_wakeup", event: {}, actor: "system", joined: true, first: true },
+    { message: "a retry of a guest's chat run", kind: "failed_run_retry", event: {}, actor: "system", joined: false, first: false },
+    { message: "a chat message saved without an actor", kind: "inbound_wakeup", event: {}, actor: null, joined: false, first: false },
+    { message: "a joined chat message saved under an agent actor", kind: "inbound_wakeup", event: {}, actor: "agent", joined: true, first: false },
+    { message: "a member's GitHub mention", kind: "inbound_wakeup", event: { githubManual: {} }, actor: "user", joined: false, first: true },
+    { message: "a guest's GitHub mention", kind: "inbound_wakeup", event: { githubManual: {} }, actor: "system", joined: false, first: true },
+    ...["githubAutomatic", "githubIssue"].flatMap(marker => ["system", "user"].flatMap(actor => [false, true].map(joined => ({
+      message: `a ${marker} event saved under a ${actor} actor${joined ? " that joined a queued run" : ""}`,
+      kind: "inbound_wakeup", event: { [marker]: {} }, actor, joined, first: false })))),
+  ])("counts $message as a direct request: $first", async ({ kind, event, actor, joined, first }) => {
+    const f = await fixture({ maxConcurrentRuns: 1, running: 1 });
+    const chat = await f.queue({ priority: "high", createdMinutesAgo: 10, wakeReason: "External chat message received" });
+    const assignment = await f.queue({ priority: "low", createdMinutesAgo: 5, wakeReason: "issue_assigned" });
+    await db.insert(agentWakeupRequests).values({ companyId: f.companyId, agentId: f.agentId, runId: assignment,
+      source: "assignment", status: "queued", requestedByActorType: "user", requestedByActorId: "board-user" });
+    const [application] = await db.insert(toolApplications).values({ companyId: f.companyId, name: "Chat", type: "chat" }).returning();
+    const [connection] = await db.insert(toolConnections).values({ companyId: f.companyId, applicationId: application!.id,
+      name: "Chat", uid: randomUUID(), transport: "chat_sdk", connectionPurpose: "channel" }).returning();
+    const [endpoint] = await db.insert(chatEndpoints).values({ companyId: f.companyId, connectionId: connection!.id,
+      assignedAgentId: f.agentId, provider: "slack", publicId: randomUUID(), status: "active" }).returning();
+    const [delivery] = await db.insert(chatDeliveries).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      providerEventId: chat, deduplicationKey: chat, eventKind: "message", normalizedEvent: event, state: "processed" }).returning();
+    const [action] = await db.insert(chatActions).values({ companyId: f.companyId, endpointId: endpoint!.id,
+      deliveryId: delivery!.id, kind, providerActionId: chat, status: "processed" }).returning();
+    await db.insert(agentWakeupRequests).values({ id: action!.id, companyId: f.companyId, agentId: f.agentId,
+      runId: joined ? chat : null, source: "assignment", status: joined ? "coalesced" : "queued",
+      requestedByActorType: actor, requestedByActorId: "chat-author" });
+    if (!joined) await db.update(heartbeatRuns).set({ wakeupRequestId: action!.id }).where(eq(heartbeatRuns.id, chat));
+
+    const expected = first ? [chat, assignment] : [assignment, chat];
+    const [agent] = await db.select().from(agents).where(eq(agents.id, f.agentId));
+    expect(await agentQueuedRunLine(db, issueService(db), agent!, now)).toEqual(expected);
+    const projections = await executionProjectionsForRuns(db, f.companyId, [chat, assignment], now);
+    expect(expected.map(id => projections.get(id)?.agentQueue?.position)).toEqual([1, 2]);
+    const queuedRuns = await db.select().from(heartbeatRuns).where(inArray(heartbeatRuns.id, [chat, assignment]));
+    const { facts } = await queuedRunDispatchFacts(db, { agent: agent!, queuedRuns, dependencyReadiness: new Map(), issueById: new Map(), now });
+    expect(new Map(facts.map(fact => [fact.id, fact.askedDirectly]))).toEqual(new Map([[chat, first], [assignment, true]]));
   });
 });
