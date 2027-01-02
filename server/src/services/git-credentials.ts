@@ -470,8 +470,12 @@ export async function resolveManagedGitHubIdentitySelection(
         return grants.filter((grant) => grant.kind === "user" && delegatedIds.has(grant.id));
       })
     : [];
-  const candidates = dedicated.length > 0 ? dedicated : personal.length > 0 ? personal : delegated;
+  const tierCandidates = dedicated.length > 0 ? dedicated : personal.length > 0 ? personal : delegated;
   const identitySource = dedicated.length > 0 ? "dedicated" as const : "personal" as const;
+  const currentCandidates = tierCandidates.filter((grant) =>
+    grant.status !== "revoked" || !githubConnections.some((connection) =>
+      connection.id === grant.connectionId && connection.status === "archived"));
+  const candidates = currentCandidates.length > 0 ? currentCandidates : tierCandidates;
   // Reconnecting can create another connection/grant for the same GitHub
   // account. Ambiguity is about provider identities, not the number of rows.
   // Only trust GitHub's stable account ID; equal logins or missing metadata
