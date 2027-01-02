@@ -8,6 +8,7 @@ const RATES: Record<string, readonly [string, string, string, string]> = {
   "gpt-6-astra": ["10", "1", "12.5", "50"],
   "gpt-6-sol": ["2", "0.2", "2.5", "10"],
   "gpt-6.1-sol": ["2", "0.1", "2.5", "10"],
+  "gpt-6.2-sol": ["2", "0.1", "2.5", "10"],
   "gpt-6-luna": ["0.1", "0.01", "0.125", "0.5"],
   "gpt-5.6-sol": ["4", "0.4", "5", "20"],
 };
@@ -85,7 +86,7 @@ export function priceCodexReceipt(
     costStatus: "estimated",
     pricingProvenance: {
       source: "rate_card",
-      version: VERSION,
+      version: model === "gpt-6.2-sol" ? "openai-gpt-6.2-2026-12-04" : VERSION,
       evidence: `https://developers.openai.com/api/docs/pricing; ${assumptions.join("; ")}`
         + (receipt.pricingProvenance?.evidence ? `; ${receipt.pricingProvenance.evidence}` : ""),
       inputCentsPerMillion: unitsToCents(usdToUnits(rates[0])),
