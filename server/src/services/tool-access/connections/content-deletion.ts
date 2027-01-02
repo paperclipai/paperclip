@@ -25,6 +25,7 @@ import { logActivity, type LogActivityInput } from "../../activity-log.js";
 import { getStorageService } from "../../../storage/index.js";
 import type { StorageService } from "../../../storage/types.js";
 import { createStoredObjectDeletion } from "./stored-object-deletion.js";
+import { deleteResultArtifacts } from "./content-deletion-artifacts.js";
 import { CHECKPOINT_CONTENT_DELETED_MARKER, DELETED_TEXT, RESULT_TEXT_KEYS, withoutActionResults, withoutCheckpointAnswers, withoutResultText, withoutRunAnswers } from "./content-cleaning.js";
 import { abandonedInvocationSql, listSql, openInvocationSql, settledRunSql, UNSETTLED_ACTION_REQUEST_STATUSES } from "./tool-invocation-liveness.js";
 import { forgetRunCopies, forgetRunInTrainingExamples, runCopiesRemainSql } from "./run-copies.js";
@@ -371,6 +372,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         .set({
           argumentsSummary: clearedSummary(sql`${toolInvocations.argumentsSummary}`, deletedAt) as never,
           resultSummary: clearedSummary(sql`${toolInvocations.resultSummary}`, deletedAt) as never,
+          resultArtifactId: null,
           progress: null,
         })
         .where(and(
@@ -382,6 +384,7 @@ export function createConnectionContentDeletion(db: Db, deps: {
         ))
         .returning({ id: toolInvocations.id });
       progress.counts.toolCalls += cleared.length;
+      if (cleared.length > 0) await deleteResultArtifacts(tx, scope.companyId, cleared.map((row) => row.id));
       await tx
         .update(toolInvocations)
         .set({ status: "cancelled", errorCode: "content_deleted", completedAt: new Date(), updatedAt: new Date() })
