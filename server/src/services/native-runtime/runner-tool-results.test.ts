@@ -81,6 +81,16 @@ describe("assigned tool result capture", () => {
     expect(pages).toBeLessThan(10);
   });
 
+  it("reserves the completed result's real byte size", async () => {
+    const result = { content: "x".repeat(600_000) };
+    const io = {
+      reserveResponseCapture: vi.fn(async () => async () => {}),
+      saveResponse: vi.fn(async (bytes: Buffer) => ({ artifactId: "saved", byteSize: bytes.length })),
+    };
+    await captureRunnerToolResult(result, io);
+    expect(io.reserveResponseCapture).toHaveBeenCalledWith(undefined, Buffer.byteLength(JSON.stringify(result)));
+  });
+
   it.each(["reserve", "save", "settle"])("preserves completed actions as uncertain when %s fails", async stage => {
     const fail = async () => { throw new Error("private provider response must not be exposed"); };
     const settle = vi.fn(stage === "settle" ? fail : async () => undefined);
