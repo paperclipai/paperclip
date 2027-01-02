@@ -325,7 +325,8 @@ export function createPluginRunnerTaskOwner(input: {
     if (input.projectAuthCheckVersion !== 1) throw new Error("Plugin Runner managed project authentication validation unavailable");
     const provider = input.harness === "codex" ? "openai" : input.harness === "claude" ? "anthropic" : input.harness;
     const retryDeadline = Date.now() + PROJECT_AUTH_RETRY_WINDOW_MS;
-    const deadline = input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
+    const currentDeadline = () =>
+      input.executionContext ? Math.min(retryDeadline, input.executionContext.deadlineAtMs) : retryDeadline;
     let validation!: PluginEnvironmentTaskResult;
     for (let attempt = 0; ; attempt++) {
       try {
@@ -334,12 +335,12 @@ export function createPluginRunnerTaskOwner(input: {
       } catch (error) {
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
         const pluginTaskError = readPluginTaskError(error), backoffMs = projectAuthRetryDelayMs(attempt);
-        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= deadline) {
+        if (!pluginTaskError || pluginTaskError.retryable !== true || isNonRetryablePluginTaskError(pluginTaskError) || attempt + 1 >= PROJECT_AUTH_MAX_ATTEMPTS || Date.now() + backoffMs >= currentDeadline()) {
           throw error;
         }
         await delay(backoffMs, undefined, input.executionContext ? { signal: input.executionContext.signal } : undefined).catch(() => {});
         if (released || stopRequested || input.executionContext?.signal.aborted) throw new Error("Plugin Runner preparation cancelled");
-        if (Date.now() >= deadline) throw error;
+        if (Date.now() >= currentDeadline()) throw error;
       }
     }
     if (released || stopRequested) throw new Error("Plugin Runner preparation cancelled");

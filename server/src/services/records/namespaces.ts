@@ -375,7 +375,7 @@ export async function getFolderPermissions(
   const isPrivileged = isPrivilegedCompanyActor(actor);
   const explicitNsPerms =
     actor && explicitNs
-      ? evaluateEffectivePermissions(actor, explicitNs, nsPermRows)
+      ? evaluateEffectivePermissions(actor, explicitNs, nsPermRows, { allowOrphanRecovery: false })
       : null;
 
   const hasReadableSubtreeDb =
@@ -572,7 +572,9 @@ export async function putFolderPermissions(
 
     if (actor) {
       if (existingNs) {
-        const nsEffective = evaluateEffectivePermissions(actor, existingNs, existingNsPerms);
+        const nsEffective = evaluateEffectivePermissions(actor, existingNs, existingNsPerms, {
+          allowOrphanRecovery: false,
+        });
         if (!nsEffective.manage_schema) {
           throw forbidden(
             `Permission denied: missing "manage_schema" permission on namespace "${input.prefix}"`,
@@ -684,13 +686,16 @@ export async function putFolderPermissions(
           canManageSchema: grant.canManageSchema ?? false,
         }));
         const wouldLockOutSelf =
-          !evaluateEffectivePermissions(actor, savedNs, candidateRows).manage_schema ||
+          !evaluateEffectivePermissions(actor, savedNs, candidateRows, {
+            allowOrphanRecovery: false,
+          }).manage_schema ||
           managedDbs.some(
             (dbRow) =>
               !evaluateEffectivePermissions(
                 actor,
                 { ...dbRow, accessMode: nextAccessMode },
                 candidateRows,
+                { allowOrphanRecovery: false },
               ).manage_schema,
           );
         if (wouldLockOutSelf) {

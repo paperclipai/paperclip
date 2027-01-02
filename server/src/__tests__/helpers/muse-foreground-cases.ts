@@ -33,7 +33,7 @@ type ReadyOAuth = {
 };
 type Dispatch = NonNullable<Parameters<typeof requestMusePickup>[4]>["resumeQueuedRunsForAgent"];
 
-function createQueue(db: Db) {
+export function createMuseTestQueue(db: Db) {
   const deps = createHeartbeatQueueTestDependencies(db);
   deps.getAgent.mockImplementation(async id => (await db.select().from(agents).where(eq(agents.id, id)))[0] ?? null);
   deps.instanceSettings.getExperimental.mockImplementation(() => instanceSettingsService(db).getExperimental());
@@ -60,7 +60,7 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
     const contact = new Date(Date.now() - 341_000);
     await db.update(bindings).set({ clientVersion: MUSE_TASK_ACCESS_CLIENT_VERSION, receiverContactAt: contact })
       .where(eq(bindings.id, binding.id));
-    const { queue, resume, execute, cancel } = createQueue(db);
+    const { queue, resume, execute, cancel } = createMuseTestQueue(db);
     const [project] = await db.insert(projects).values({ companyId, name: "Pickup project" }).returning();
     const [task] = await db.insert(issues).values({
       companyId, projectId: project.id, assigneeAgentId: agentId, responsibleUserId: operatorId,
@@ -282,7 +282,7 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
       const { db, input, runId, agentId, binding } = f;
       await expect(f.submit(input, async () => { throw new Error("Interrupted before claim"); }))
         .rejects.toThrow("Interrupted before claim");
-      const restarted = createQueue(db);
+      const restarted = createMuseTestQueue(db);
       await restarted.queue.startNextQueuedRunForAgent(agentId);
       await f.assertParked();
       expect(restarted.execute).not.toHaveBeenCalled();
@@ -291,7 +291,7 @@ export function registerMusePickupCases(oauth: () => Promise<ReadyOAuth>, origin
         throw new Error("Interrupted after commit");
       })).rejects.toThrow("Interrupted after commit");
       expect(restarted.execute).toHaveBeenCalledExactlyOnceWith(runId);
-      const replay = createQueue(db);
+      const replay = createMuseTestQueue(db);
       await expect(f.submit(input, replay.resume)).resolves.toEqual({ runId, status: "submitted" });
       await expect(f.submit({ ...input, expectedRevision: input.expectedRevision + 1 }, replay.resume))
         .rejects.toMatchObject({ status: 409 });

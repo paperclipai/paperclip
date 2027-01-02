@@ -294,6 +294,13 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignment
     { tool: "accept", result: { status: "accepted" }, outcome: "completed", error: false },
     { tool: "accept", result: { status: "rejected", code: "private rejection" }, outcome: "rejected", error: true },
     { tool: "accept", result: { status: "pending" }, outcome: "pending", error: false },
+    { tool: "accept_and_reply", result: { status: "pending", phase: "accept", requestId: "private-id" }, outcome: "pending", error: false, replyPhase: "accept" },
+    { tool: "accept_and_reply", result: { status: "pending", phase: "report", message: "private text" }, outcome: "pending", error: false, replyPhase: "report" },
+    { tool: "accept_and_reply", result: { status: "pending", phase: "finish" }, outcome: "pending", error: false, replyPhase: "finish" },
+    { tool: "accept_and_reply", result: { status: "pending", phase: "private phase" }, outcome: "pending", error: false },
+    { tool: "accept_and_reply", result: { status: "feedback_required", phase: "report" }, outcome: "pending", error: false },
+    { tool: "accept_and_reply", result: { status: "completed", phase: "finish" }, outcome: "completed", error: false },
+    { tool: "finish", result: { status: "pending", phase: "report" }, outcome: "pending", error: false },
     { tool: "operation_status", result: { status: "reserved", requestId: "private-request" }, outcome: "pending", error: false },
     { tool: "operation_status", result: { status: "admitted", requestId: "private-request" }, outcome: "pending", error: false },
     { tool: "operation_status", result: { status: "unknown" }, outcome: "unknown", error: true },
@@ -319,10 +326,35 @@ it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("correlates authorized assignment
       "paperclip.task.run.run_id": hash(runId),
       "paperclip.mcp.outcome": test.outcome,
       ...("readStatus" in test ? { "paperclip.mcp.read_status": test.readStatus } : {}),
+      ...("replyPhase" in test ? { "paperclip.mcp.reply_phase": test.replyPhase } : {}),
     });
     expect(span.status.code).toBe(test.error ? 2 : 0);
     expect(span.events).toEqual([]);
   });
+});
+
+it("omits the pending reply phase without assignment authorization", async () => {
+  const exporter = setupTracing();
+  const value = { outcome: "completed", result: { status: "pending", phase: "accept", runId: "untrusted" } };
+  await withAgentMcpSpan("call", async () => value, "private-agent", "paperclip_dot_accept_and_reply");
+  expect(exporter.getFinishedSpans().map(span => span.attributes)).toEqual([{
+    "paperclip.mcp.tool": "paperclip_dot_accept_and_reply",
+    "paperclip.mcp.agent_hash": agentHash,
+    "paperclip.mcp.outcome": "pending",
+  }]);
+});
+
+it("runs a pending Dot reply once without tracing when the exporter is disabled", async () => {
+  const exporter = setupTracing();
+  vi.stubEnv("OTEL_EXPORTER_OTLP_ENDPOINT", "");
+  const value = { outcome: "completed", result: { status: "pending", phase: "report" } };
+  const work = vi.fn(async () => {
+    recordAuthorizedAgentMcpRun("private-run");
+    return value;
+  });
+  expect(await withAgentMcpSpan("call", work, "private-agent", "paperclip_dot_accept_and_reply")).toBe(value);
+  expect(work).toHaveBeenCalledOnce();
+  expect(exporter.getFinishedSpans()).toEqual([]);
 });
 
 it.each([TraceFlags.NONE, TraceFlags.SAMPLED])("isolates authorized Grok replies from concurrent tools with ingress flags %i", async flags => {

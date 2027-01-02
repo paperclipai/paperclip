@@ -2036,6 +2036,57 @@ describe("IssueThreadInteractionCard secret-proposal card", () => {
     expect(host.textContent).toContain("Antigravity");
     expect(host.textContent).toContain("Approve secret");
   });
+
+  it("renders self-access env var details and executed receipt on secret-kind proposals", () => {
+    const selfAccessInteraction = {
+      ...pendingSecretProposalInteraction,
+      id: "interaction-secret-self-env-pending",
+      title: "Approve suggested secret",
+      payload: {
+        ...pendingSecretProposalInteraction.payload,
+        acceptLabel: "Approve & grant",
+        secretProposal: {
+          version: 1 as const,
+          proposalId: "bbbbbbbb-2222-4222-8222-222222222222",
+          proposalKind: "secret" as const,
+          sourceSecretLabel: "integrations/xai/api-key",
+          proposedKey: "api-key",
+          selfEnvVarName: "XAI_API_KEY",
+          proposedByAgentName: "Antigravity",
+          justification: "Needed for live Grok research in this conversation.",
+          expiresAt: pendingSecretProposalInteraction.payload.secretProposal!.expiresAt,
+        },
+      },
+    };
+    const pendingHost = renderCard({
+      interaction: selfAccessInteraction,
+      onAcceptInteraction: vi.fn(),
+      onRejectInteraction: vi.fn(),
+    });
+    expect(pendingHost.textContent).toContain("Self-access env var");
+    expect(pendingHost.textContent).toContain("Approving will also grant Antigravity access as environment variable XAI_API_KEY");
+    expect(pendingHost.textContent).toContain("Approve & grant");
+
+    const executedHost = renderCard({
+      interaction: {
+        ...selfAccessInteraction,
+        id: "interaction-secret-self-env-executed",
+        status: "accepted" as const,
+        resolvedAt: "2026-12-31T17:00:00.000Z",
+        result: {
+          version: 1 as const,
+          outcome: "accepted" as const,
+          secretProposal: {
+            version: 1 as const,
+            status: "executed" as const,
+            updatedAt: "2026-12-31T17:00:00.000Z",
+          },
+        },
+      },
+    });
+    expect(executedHost.textContent).toContain("Secret saved & access granted");
+    expect(executedHost.textContent).toContain("granted to Antigravity as XAI_API_KEY");
+  });
 });
 
 /**

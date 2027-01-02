@@ -6,7 +6,7 @@ import { focusManager, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { DotRunnerConnection } from "./DotRunnerConnection";
 import { ApiError } from "../api/api-error";
-import { createConnectivityStore } from "../lib/connectivity";
+import { ConnectivityProvider, createConnectivityStore, type ConnectivityStore } from "../lib/connectivity";
 import { dotConnectionQuery } from "../lib/dot-connection-query";
 import { isVisibilityReconciledQuery } from "../lib/live-reconcile";
 import { createAppQueryClient } from "../lib/query-client";
@@ -24,7 +24,8 @@ vi.mock("../api/client", () => ({
   api: apiMock,
 }));
 
-vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => ({ current: true, userId: "operator" }) }));
+const identity = vi.hoisted(() => ({ current: true, userId: "operator" }));
+vi.mock("@/api/companies-query", () => ({ useAccountIdentity: () => identity }));
 const copy = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: copy }));
 
@@ -45,6 +46,8 @@ describe("DotRunnerConnection", () => {
     apiMock.post.mockReset();
     apiMock.delete.mockReset();
     copy.mockReset();
+    identity.current = true;
+    identity.userId = "operator";
   });
 
   function runtimeQueryClient() {
@@ -54,20 +57,23 @@ describe("DotRunnerConnection", () => {
     );
   }
 
-  async function renderConnection(queryClient = runtimeQueryClient()) {
+  async function renderRuntime(queryClient: ReturnType<typeof runtimeQueryClient>, store?: ConnectivityStore) {
+    const connection = <QueryClientProvider client={queryClient}>
+      <DotRunnerConnection
+        companyId="11111111-1111-4111-8111-111111111111"
+        agentId="22222222-2222-4222-8222-222222222222"
+      />
+    </QueryClientProvider>;
+    await act(async () => {
+      root!.render(store ? <ConnectivityProvider store={store}>{connection}</ConnectivityProvider> : connection);
+    });
+  }
+
+  async function renderConnection(queryClient = runtimeQueryClient(), store?: ConnectivityStore) {
     container = document.createElement("div");
     document.body.appendChild(container);
     root = createRoot(container);
-    await act(async () => {
-      root!.render(
-        <QueryClientProvider client={queryClient}>
-          <DotRunnerConnection
-            companyId="11111111-1111-4111-8111-111111111111"
-            agentId="22222222-2222-4222-8222-222222222222"
-          />
-        </QueryClientProvider>,
-      );
-    });
+    await renderRuntime(queryClient, store);
     for (let i = 0; i < 10 && !container.textContent?.includes("Event subscription:"); i++) {
       await act(async () => {
         if (vi.isFakeTimers()) await vi.advanceTimersByTimeAsync(0);
@@ -93,6 +99,7 @@ describe("DotRunnerConnection", () => {
     await act(async () => { disconnect()!.click(); });
     expect(apiMock.delete).toHaveBeenCalledExactlyOnceWith(`${path}?expectedBindingId=${originalId}`);
     await vi.waitFor(() => expect(el.querySelector('[role="alert"]')?.textContent).toContain(message));
+    expect(el.textContent).not.toContain("Paperclip revoked this connection");
     expect(apiMock.get).toHaveBeenCalledTimes(2);
     await act(async () => { disconnect()!.click(); });
     expect(apiMock.delete).toHaveBeenNthCalledWith(2, `${path}?expectedBindingId=${replacementId}`);
@@ -169,7 +176,7 @@ describe("DotRunnerConnection", () => {
     expect(el.textContent).toContain("Event subscription: expired");
   });
 
-  it("tells the operator to resubscribe, not pair again, when a ready Dot's subscription expired", async () => {
+  it("explains who can renew when an expired subscription does not expose the renewal action", async () => {
     apiMock.get.mockResolvedValue({
       enabled: true,
       resourceUrl: "https://paperclip.example/mcp/runner",
@@ -184,17 +191,138 @@ describe("DotRunnerConnection", () => {
     });
     const el = await renderConnection();
     expect(el.textContent).toContain("Event subscription: expired");
-    expect(el.textContent).toContain("Ask the Dot to subscribe again");
-    expect(el.textContent).toContain("You do not need to pair it again");
+    expect(el.textContent).toContain("Renewal requires an idle agent and a valid authorization.");
+    expect(el.textContent).toContain("ask it to renew paperclip.dot.mailbox_updated with the existing plugin and callback");
+    expect(el.textContent).toContain("If the plugin lost access");
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
     expect(el.textContent).not.toContain("Create a new prompt");
   });
 
   const idle = {
-    enabled: true, canConfigureConnection: true, agentLifecycleState: "ready", agentStatus: "idle",
+    enabled: true, canConfigureConnection: true, agentLifecycleState: "ready" as const, agentStatus: "idle",
     resourceUrl: "https://paperclip.example/mcp/runner",
     binding: { id: "33333333-3333-4333-8333-333333333333", generation: 7, chatOperatorId: "operator",
-      status: "ready", connected: true, subscriptionVerified: true, hasPendingChallenge: false },
+      status: "ready" as const, connected: true, subscriptionVerified: true, hasPendingChallenge: false,
+      pairingExpiresAt: null, challengeExpiresAt: null },
   };
+
+  const expiredConnection = {
+    ...idle,
+    binding: { ...idle.binding, companyId: "11111111-1111-4111-8111-111111111111", agentId: "22222222-2222-4222-8222-222222222222",
+      chatOperatorId: undefined, subscriptionVerified: false, subscriptionExpired: true, subscriptionRenewalOperatorId: "operator" },
+  };
+
+  it("offers the pairing operator a scoped prompt to restore the expired subscription", async () => {
+    apiMock.get.mockResolvedValue(expiredConnection);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy renewal prompt"]');
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    await vi.waitFor(() => expect(copy).toHaveBeenCalledOnce());
+    expect(apiMock.get).toHaveBeenLastCalledWith(expect.stringContaining("/dot-binding"), expect.objectContaining({
+      fresh: true, cache: "no-store",
+    }));
+    const prompt = copy.mock.calls[0]![0] as string;
+    for (const value of [expiredConnection.binding.companyId, expiredConnection.binding.agentId, expiredConnection.binding.id,
+      "generation=7", "responsibleUser.id=operator", "events/subscribe", "paperclip.dot.mailbox_updated"]) {
+      expect(prompt).toContain(value);
+    }
+    expect(prompt).not.toMatch(/https?:|One-use pairing code:|I authorize|paperclip_dot_request_turn/);
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { ...expiredConnection, binding: { ...expiredConnection.binding, subscriptionRenewalOperatorId: undefined } },
+    { ...expiredConnection, binding: { ...expiredConnection.binding, generation: 8 } },
+    { ...expiredConnection, binding: { ...expiredConnection.binding, subscriptionExpired: false, subscriptionVerified: true } },
+    { ...expiredConnection, agentStatus: "running" },
+  ])("does not copy a subscription prompt for a changed connection (%#)", async changed => {
+    apiMock.get.mockResolvedValueOnce(expiredConnection).mockResolvedValue(changed);
+    const el = await renderConnection();
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy renewal prompt"]');
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    expect(apiMock.get).toHaveBeenNthCalledWith(2, expect.stringContaining("/dot-binding"), expect.objectContaining({ fresh: true }));
+    expect(copy).not.toHaveBeenCalled();
+    expect(document.body.textContent).not.toContain("Restore task updates only for my existing Paperclip connection");
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
+
+  it("hides the renewal action while connection updates are paused", async () => {
+    const store = createConnectivityStore({ browserOnline: true });
+    apiMock.get.mockResolvedValue(expiredConnection);
+    const el = await renderConnection(runtimeQueryClient(), store);
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).not.toBeNull();
+    await act(async () => store.setBrowserOnline(false));
+    expect(el.textContent).toContain("Connection updates paused");
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
+  });
+
+  it("does not offer renewal based on a cached expired binding before the board read", async () => {
+    const client = runtimeQueryClient();
+    client.setQueryData(dotConnectionQuery(
+      expiredConnection.binding.companyId, expiredConnection.binding.agentId, "runtime", "operator",
+    ).queryKey, { ...expiredConnection, recheckAt: null });
+    let respond!: (value: typeof expiredConnection) => void;
+    apiMock.get.mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }));
+    const el = await renderConnection(client);
+    expect(el.textContent).toContain("Event subscription: expired");
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
+    expect(apiMock.get).toHaveBeenCalledOnce();
+    await act(async () => respond(expiredConnection));
+    await vi.waitFor(() => expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).not.toBeNull());
+  });
+
+  it("does not copy if the account changes during the fresh renewal check", async () => {
+    let respond!: (value: typeof expiredConnection) => void;
+    apiMock.get.mockResolvedValueOnce(expiredConnection)
+      .mockImplementationOnce(() => new Promise(resolve => { respond = resolve; }))
+      .mockResolvedValue({ ...expiredConnection, binding: { ...expiredConnection.binding, subscriptionRenewalOperatorId: undefined } });
+    const client = runtimeQueryClient();
+    const el = await renderConnection(client);
+    const button = el.querySelector<HTMLButtonElement>('button[aria-label="Copy renewal prompt"]');
+    expect(button).not.toBeNull();
+    await act(async () => button!.click());
+    identity.userId = "other-operator";
+    await renderRuntime(client);
+    await act(async () => respond(expiredConnection));
+    expect(el.querySelector('button[aria-label="Copy renewal prompt"]')).toBeNull();
+    expect(copy).not.toHaveBeenCalled();
+  });
+
+  it("shows ChatGPT task cleanup after revoke, reload and re-pairing", async () => {
+    apiMock.get.mockResolvedValue(idle);
+    apiMock.delete.mockImplementationOnce(async () => {
+      apiMock.get.mockResolvedValue({ ...idle, binding: null });
+    });
+    const el = await renderConnection();
+    const button = (label: string) => [...el.querySelectorAll("button")].find(item => item.textContent === label);
+    const checkCleanup = (view: HTMLElement) => {
+      const summary = [...view.querySelectorAll("summary")].find(item => item.textContent === "ChatGPT cleanup");
+      expect(summary).toBeDefined();
+      const details = summary!.closest("details")!;
+      expect(details.querySelector("a")?.getAttribute("href")).toBe("https://chatgpt.com/");
+      expect(details.textContent).toContain("Settings → Notifications → Manage tasks");
+      expect(details.textContent).toContain("Pause its mailbox listener and renewal tasks");
+      expect(details.textContent).toContain("Leave tasks for other pairings running");
+    };
+    await act(async () => button("Revoke connection")!.click());
+    await vi.waitFor(() => expect(button("Pair Dot")?.disabled).toBe(false));
+    await vi.waitFor(() => expect(el.querySelector('[role="status"]')?.textContent ?? "").toContain("Paperclip revoked this connection"));
+    checkCleanup(el);
+    act(() => root!.unmount());
+    el.remove();
+    const reloaded = await renderConnection();
+    checkCleanup(reloaded);
+    expect(reloaded.textContent).not.toContain("Paperclip revoked this connection");
+
+    apiMock.get.mockResolvedValue({ ...idle, binding: { ...idle.binding, id: "replacement", generation: 8 } });
+    await act(async () => [...reloaded.querySelectorAll("button")].find(item => item.textContent === "Refresh connection")!.click());
+    await vi.waitFor(() => expect(reloaded.textContent).toContain("Event subscription: verified"));
+    checkCleanup(reloaded);
+    expect(apiMock.delete).toHaveBeenCalledOnce();
+    expect(apiMock.post).not.toHaveBeenCalled();
+  });
 
   it("lets the operator copy just the chat instructions for an existing Dot without pairing again", async () => {
     apiMock.get.mockResolvedValue(idle);
@@ -296,6 +424,7 @@ describe("DotRunnerConnection", () => {
     const prompt = copy.mock.calls[0]![0] as string;
     expect(prompt).toContain(`bindingId=${nextId}`);
     expect(prompt).toContain("paperclip_dot_confirm_event");
+    expect(prompt).toContain("Reuse scheduled tasks for this exact binding");
     expect(prompt).not.toMatch(/fake-renewed-code|paperclip_dot_pair|paperclip_dot_set_avatar|I authorize|https?:/i);
     expect(apiMock.post).toHaveBeenCalledOnce();
     apiMock.get.mockResolvedValue({ ...state, binding: { ...connected, status: "ready", subscriptionVerified: true } });
@@ -425,8 +554,11 @@ describe("DotRunnerConnection", () => {
     expect(prompt).toContain("Check the company, agent, and permissions");
     expect(prompt.split("\n\n")[0]).toMatch(/I authorize you to .*copy your current Dot profile picture to this agent during setup/);
     expect(prompt).toContain("refreshBefore");
-    expect(prompt).toContain("Subscribe again with the same arguments before then");
+    expect(prompt).toContain("Renew with the same arguments by refreshBefore or after expiry");
     expect(prompt).toContain("without a new pairing");
+    expect(prompt).toContain("Reuse scheduled tasks for this exact binding");
+    expect(prompt).toContain("at most one listener and one renewal");
+    expect(prompt).toContain("Never schedule inbox polling");
     expect(prompt.indexOf("paperclip_dot_set_avatar")).toBeGreaterThan(prompt.lastIndexOf("paperclip_dot_confirm_event"));
     expect(prompt).toContain("I authorize routine text-only replies in the same Paperclip chat where I send you requests directly.");
     expect(prompt).toContain("I also authorize checking task status, assignees, or comment counts in that chat when I ask.");

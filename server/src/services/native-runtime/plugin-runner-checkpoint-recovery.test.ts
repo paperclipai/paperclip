@@ -138,15 +138,67 @@ describe("plugin Runner suspension checkpoint recovery", () => {
     expect(pendingPluginRunnerSuspend(control, identity)).toBeNull();
   });
 
-  it("keeps failing closed on non-probe, non-trailing, or non-pending runner.drain commands in settled check", () => {
+  it("tolerates a definitively failed trailing recovery-probe runner.drain after a settled terminal journal", () => {
+    const failedProbe = {
+      commandId: "command_resume_probe_901f68200ad84d8b82313e2d89f3e56f",
+      controllerSeq: 3,
+      type: "runner.drain",
+      status: "failed",
+      payload: {},
+      result: {
+        commandId: "command_resume_probe_901f68200ad84d8b82313e2d89f3e56f",
+        commandType: "runner.drain",
+        controllerSeq: 3,
+        status: "failed",
+        result: {
+          code: "command_execution_failed",
+          message: "failed to resume Codex provider: failed to start codex provider: Codex thread/resume response timed out",
+        },
+      },
+    };
+    const control = {
+      identity,
+      commands: [
+        { commandId: "prepare", controllerSeq: 1, type: "run.prepare", status: "completed" },
+        { commandId: "turn-start", controllerSeq: 2, type: "turn.start", status: "completed" },
+        failedProbe,
+      ],
+      committedEvents: [{ eventType: "run.terminal", envelope: { ...identity } }],
+    };
+    expect(isSettledRemoteWarmControlState(control, identity)).toBe(true);
+    expect(pendingPluginRunnerSuspend(control, identity)).toBeNull();
+  });
+
+  it("keeps failing closed on non-probe, non-trailing, indeterminate, or malformed runner.drain commands in settled check", () => {
     const baseCommands = [
       { commandId: "prepare", controllerSeq: 1, type: "run.prepare", status: "completed" },
       { commandId: "turn-start", controllerSeq: 2, type: "turn.start", status: "completed" },
     ];
     const settledEvents = [{ eventType: "run.terminal", envelope: { ...identity } }];
+    const failedResult = (overrides: Record<string, unknown> = {}) => ({
+      commandId: "command_resume_probe_1",
+      commandType: "runner.drain",
+      controllerSeq: 3,
+      status: "failed",
+      result: { code: "command_execution_failed", message: "provider resume timed out" },
+      ...overrides,
+    });
     const unsafe = [
       [...baseCommands, { commandId: "command_close_drain_1", controllerSeq: 3, type: "runner.drain", status: "pending", payload: {} }],
+      [...baseCommands, { commandId: "command_close_drain_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ commandId: "command_close_drain_1" }) }],
       [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {} }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: { code: "execution_indeterminate" } }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: { code: " execution_indeterminate " } }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ result: { code: "execution_indeterminate" } }) }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ result: { code: "  execution_indeterminate\t" } }) }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ status: "completed" }) }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ commandId: "command_resume_probe_other" }) }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ commandType: "runner.suspend" }) }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult({ controllerSeq: 4 }) }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: { extra: true }, result: failedResult() }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "failed", payload: {}, result: failedResult() },
+        { commandId: "turn-later", controllerSeq: 4, type: "turn.start", status: "completed" }],
+      [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.suspend", status: "failed", payload: {}, result: failedResult({ commandType: "runner.suspend" }) }],
       [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "indeterminate", payload: {} }],
       [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "pending", payload: { extra: true } }],
       [...baseCommands, { commandId: "command_resume_probe_1", controllerSeq: 3, type: "runner.drain", status: "pending", payload: {}, result: { ok: true } }],
@@ -169,21 +221,39 @@ describe("plugin Runner suspension checkpoint recovery", () => {
     }, identity)).toBe(false);
   });
 
-  it("recovers a pending runner.suspend followed by an unexecuted trailing recovery-probe runner.drain", () => {
-    const { control, runnerState, suspend } = fixture();
-    control.commands.push({
-      commandId: "command_resume_probe_abc123",
-      controllerSeq: 3,
-      type: "runner.drain",
-      status: "pending",
-      result: null,
-      payload: {},
-    } as never);
-    expect(pendingPluginRunnerSuspend(control, identity)).toBe(suspend);
-    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
+  it("recovers a pending runner.suspend followed by an unexecuted or definitively failed trailing recovery-probe runner.drain", () => {
+    for (const trailing of [
+      {
+        commandId: "command_resume_probe_abc123",
+        controllerSeq: 3,
+        type: "runner.drain",
+        status: "pending",
+        result: null,
+        payload: {},
+      },
+      {
+        commandId: "command_resume_probe_901f68200ad84d8b82313e2d89f3e56f",
+        controllerSeq: 3,
+        type: "runner.drain",
+        status: "failed",
+        payload: {},
+        result: {
+          commandId: "command_resume_probe_901f68200ad84d8b82313e2d89f3e56f",
+          commandType: "runner.drain",
+          controllerSeq: 3,
+          status: "failed",
+          result: { code: "command_execution_failed", message: "Codex thread/resume response timed out" },
+        },
+      },
+    ]) {
+      const { control, runnerState, suspend } = fixture();
+      control.commands.push(trailing as never);
+      expect(pendingPluginRunnerSuspend(control, identity)).toBe(suspend);
+      expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
 
-    runnerState.pendingTerminalDelivery = null;
-    expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
+      runnerState.pendingTerminalDelivery = null;
+      expect(inspectPluginRunnerCheckpointSettlement(control, identity, runnerState)).toBe("settled");
+    }
   });
 
   it("keeps failing closed when runner.suspend is followed by non-probe or session.open trailing commands", () => {

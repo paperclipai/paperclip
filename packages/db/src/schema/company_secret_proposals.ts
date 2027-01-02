@@ -17,6 +17,7 @@ export const companySecretProposals = pgTable(
     proposedName: text("proposed_name"),
     proposedKey: text("proposed_key"),
     proposedDescription: text("proposed_description"),
+    selfEnvVarName: text("self_env_var_name"),
     justification: text("justification").notNull(),
     valueCiphertext: jsonb("value_ciphertext").$type<Record<string, unknown> | null>(),
     valueFingerprintSha256: text("value_fingerprint_sha256"),

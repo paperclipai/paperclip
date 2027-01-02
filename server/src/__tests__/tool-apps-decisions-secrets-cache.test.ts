@@ -4,7 +4,9 @@ import { eq } from "drizzle-orm";
 import {
   agents,
   companies,
+  companyMemberships,
   createDb,
+  decisionTargetIssues,
   decisions,
   heartbeatRuns,
   issues,
@@ -15,6 +17,10 @@ import {
 } from "@paperclipai/db";
 import { cacheInvalidationBus } from "../services/cache-invalidation-bus.js";
 import { attentionService } from "../services/attention.js";
+import { loadDecisionLane } from "../services/attention-decision-lane.js";
+import { createAttentionReadTiming } from "../services/attention-read-timing.js";
+import { issueReadSqlCondition, type AuthorizationActor } from "../services/authorization.js";
+import { captureClientQueries } from "./helpers/query-plan.js";
 import {
   getDecisionPresenceCacheToken,
   hasAnyDecisionRow,
@@ -692,5 +698,93 @@ describeDatabase("tool_applications, tool_connections, decisions, and secrets.ge
       const txRows = await readCachedToolProfileEntriesByProfileIds(tx, companyId, [profileId]);
       expect(txRows.map((row) => row.id)).toContain(txEntryId);
     });
+  });
+
+  it("caches empty open-decision presence when actor readCondition is present without caching false empties for unreadable private target issues", async () => {
+    invalidateDecisionPresenceCache(db);
+    const companyId = await seedCompany();
+    const workerId = randomUUID();
+    const viewerUserId = `viewer-${randomUUID()}`;
+    const ownerUserId = `owner-${randomUUID()}`;
+    await db.insert(agents).values({
+      id: workerId, companyId, name: "Decision Lane Worker", role: "engineer",
+      adapterType: "process", adapterConfig: {}, runtimeConfig: {}, status: "idle",
+    });
+    await db.insert(companyMemberships).values([
+      { companyId, principalType: "user", principalId: viewerUserId, status: "active", membershipRole: "member" },
+      { companyId, principalType: "user", principalId: ownerUserId, status: "active", membershipRole: "owner" },
+    ]);
+    const settledOriginIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: settledOriginIssueId, companyId, identifier: "DEC-1", title: "Settled decision origin",
+      status: "in_progress", priority: "medium", issueNumber: 1,
+    });
+    const settledRunId = randomUUID();
+    await db.insert(heartbeatRuns).values({
+      id: settledRunId, companyId, agentId: workerId, invocationSource: "assignment", status: "succeeded",
+    });
+    await db.insert(decisions).values({
+      id: randomUUID(), companyId, originAgentId: workerId, originIssueId: settledOriginIssueId, originRunId: settledRunId,
+      title: "Already decided", body: "Historical decision", options: [{ id: "ok", label: "OK", effects: [] }],
+      status: "decided", expiresAt: new Date(Date.now() + 3_600_000), signedSpec: "sig-decided",
+      targetSnapshots: {}, continuationPolicy: "none", metadata: {},
+    });
+
+    const viewerActor: AuthorizationActor = {
+      type: "board", userId: viewerUserId, source: "cloud_tenant", companyIds: [companyId], isInstanceAdmin: false,
+    };
+    const ownerActor: AuthorizationActor = {
+      type: "board", userId: ownerUserId, source: "cloud_tenant", companyIds: [companyId], isInstanceAdmin: false,
+    };
+    const viewerReadCondition = await issueReadSqlCondition(db, viewerActor);
+    const ownerReadCondition = await issueReadSqlCondition(db, ownerActor);
+    invalidateDecisionPresenceCache(db);
+
+    const { result: firstEmpty, queries: firstQueries } = await captureClientQueries(db, () =>
+      loadDecisionLane({
+        readDb: db, cacheDb: db, companyId, readCondition: viewerReadCondition, summaryOnly: true,
+        dismissals: new Map(), includeAllSources: true, openDecisionLimit: 50, timing: createAttentionReadTiming(),
+      }),
+    );
+    expect(firstEmpty.openDecisions).toEqual([]);
+    expect(firstQueries).toHaveLength(1);
+    expect(isCompanyOpenDecisionsKnownEmpty(db, companyId)).toBe(true);
+
+    const { result: cachedEmpty, queries: cachedQueries } = await captureClientQueries(db, () =>
+      loadDecisionLane({
+        readDb: db, cacheDb: db, companyId, readCondition: viewerReadCondition, summaryOnly: false,
+        dismissals: new Map(), includeAllSources: true, openDecisionLimit: 50, timing: createAttentionReadTiming(),
+      }),
+    );
+    expect(cachedEmpty.openDecisions).toEqual([]);
+    expect(cachedQueries).toHaveLength(0);
+
+    const privateIssueId = randomUUID();
+    await db.insert(issues).values({
+      id: privateIssueId, companyId, identifier: "DEC-PRIV-1", title: "Private target issue",
+      status: "in_progress", priority: "medium", issueNumber: 2,
+      visibility: "private", privacyRootIssueId: privateIssueId, responsibleUserId: ownerUserId,
+    });
+    const privateDecisionId = randomUUID();
+    await db.insert(decisions).values({
+      id: privateDecisionId, companyId, originAgentId: workerId, originIssueId: settledOriginIssueId, originRunId: settledRunId,
+      title: "Private decision", body: "Targets private task", options: [{ id: "approve", label: "Approve", effects: [] }],
+      status: "open", expiresAt: new Date(Date.now() + 3_600_000), signedSpec: "sig-private",
+      targetSnapshots: {}, continuationPolicy: "none", metadata: {},
+    });
+    await db.insert(decisionTargetIssues).values({ decisionId: privateDecisionId, issueId: privateIssueId, companyId });
+
+    const restrictedRead = await loadDecisionLane({
+      readDb: db, cacheDb: db, companyId, readCondition: viewerReadCondition, summaryOnly: false,
+      dismissals: new Map(), includeAllSources: true, openDecisionLimit: 50, timing: createAttentionReadTiming(),
+    });
+    expect(restrictedRead.openDecisions).toEqual([]);
+    expect(isCompanyOpenDecisionsKnownEmpty(db, companyId)).toBe(false);
+
+    const ownerRead = await loadDecisionLane({
+      readDb: db, cacheDb: db, companyId, readCondition: ownerReadCondition, summaryOnly: false,
+      dismissals: new Map(), includeAllSources: true, openDecisionLimit: 50, timing: createAttentionReadTiming(),
+    });
+    expect(ownerRead.openDecisions.map((d) => d.id)).toEqual([privateDecisionId]);
   });
 });

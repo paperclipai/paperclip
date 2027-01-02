@@ -1,4 +1,6 @@
+import { externalChatPreparationProof, isExternalChatPreparationFailure, requiresExternalRetryFence } from "../../modules/external-agents/index.js";
 import { isCanonicalUuid, textAsUuid } from "../../database-id-filter.js";
+import { queuedCommentIdsFromRunContext, withQueuedCommentIdsInWakePayload } from "../../lib/queued-comment-context.js";
 import { hasPendingRunCleanup } from "../execution-blocker.js";
 import { failedRunWorkspaceHoldRefusesStart, REMOTE_WORKSPACE_WRITER_PENDING_CODE, REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
   runOwnerFenceHeldSql } from "../remote-workspace-writer-hold.js";
@@ -636,15 +638,8 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
       return { outcome: "not_scheduled" as const, reason: REMOTE_WORKSPACE_WRITER_PENDING_MESSAGE,
         errorCode: REMOTE_WORKSPACE_WRITER_PENDING_CODE, issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
-    // Pre-turn runner revision mismatches settle before any external Dot/Muse
-    // provider turn starts, so waiting for the Runner update cannot duplicate
-    // external work. Keep refusing all other outcomes and unconfirmed stops.
     const executionRecovery = parseObject(run.resultJson?.executionRecovery);
-    const externalExecutionProvider =
-      ["openai_dot", "claude_duet", "muse"].includes(String(parseObject(agent.adapterConfig).provider)) ||
-      ["openai_dot", "claude_duet", "muse"].includes(
-        String(parseObject(parseObject(parseObject(run.runnerProfileJson).nativeExecutionInput).provider).kind),
-      );
+    const externalExecutionProvider = requiresExternalRetryFence(run, agent);
     const preTurnRunnerRevisionWait =
       externalExecutionProvider &&
       run.errorCode === RUNNER_REVISION_MISMATCH_CODE &&
@@ -654,7 +649,10 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
         (executionRecovery.kind == null &&
           executionRecovery.providerWorkStarted == null &&
           (await isPreTurnNativeRunnerRevisionMismatch(db, run))));
-    if (externalExecutionProvider && !preTurnRunnerRevisionWait) {
+    const retryExternalChatSetup = externalExecutionProvider && isExternalChatPreparationFailure(run)
+      && opts?.retryReason == null && opts?.wakeReason == null && opts?.maxAttempts == null && opts?.delayMs == null
+      && !opts?.forceFreshSession && !opts?.preserveWakeContext;
+    if (externalExecutionProvider && !preTurnRunnerRevisionWait && !retryExternalChatSetup) {
       return { outcome: "not_scheduled" as const, reason: "Dot external execution must be reconciled before a new assignment; Paperclip cannot confirm its external stop.", issueId: readNonEmptyString(run.contextSnapshot?.issueId) };
     }
     if (run.errorCode === NATIVE_SANDBOX_DISK_FULL) {
@@ -1031,6 +1029,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             | "issue_terminal_status"
             | "issue_not_in_progress"
             | "continuation_user_authorization_missing"
+            | "external_chat_preparation_unconfirmed"
             | "workspace_verification_cleanup_pending"
             | "issue_execution_lock_changed";
           issueId: string | null;
@@ -1039,6 +1038,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
 
     const scheduleResult = await db.transaction(
       async (tx): Promise<ScheduledRetryTransactionResult> => {
+        let chatRetry: Awaited<ReturnType<typeof externalChatPreparationProof>> = null;
         // All automatic failure paths share the same predecessor claim. A
         // duplicate monitor, restart sweep or wake must reuse its successor.
         if (
@@ -1069,6 +1069,16 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
               run: existing,
               reusedExisting: true,
             };
+          if (retryExternalChatSetup && responsibleUserId === run.responsibleUserId) {
+            chatRetry = await externalChatPreparationProof(db, tx, run, agent);
+          }
+          if (retryExternalChatSetup && !chatRetry) {
+            return {
+              outcome: "not_scheduled", issueId, errorCode: "external_chat_preparation_unconfirmed",
+              reason: "Paperclip could not confirm that this chat still needs a retry and no external work started.",
+              details: {},
+            };
+          }
           if (transientIssueId !== null) {
             if (transientIssueId !== issueId)
               await tx.execute(
@@ -1362,6 +1372,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             payload: withRecoveryContext(
               {
                 ...(issueId ? { issueId } : {}),
+                ...(retryExternalChatSetup ? withQueuedCommentIdsInWakePayload({}, queuedCommentIdsFromRunContext(contextSnapshot)) : {}),
                 retryOfRunId: run.id,
                 ...interactionContinuationPayload,
                 retryReason,
@@ -1411,6 +1422,7 @@ export function createHeartbeatRetries(db: Db, dependencies: HeartbeatRetryDepen
             status: "scheduled_retry",
             wakeupRequestId: wakeupRequest.id,
             contextSnapshot: retryContextSnapshot,
+            ...(chatRetry ? { runnerProfileJson: { externalChatRetry: chatRetry } } : {}),
             ...(hasConversationContinuationPolicy(run.resultJson)
               ? { resultJson: { conversationContinuation: CONVERSATION_CONTINUATION_POLICY } } : {}),
             responsibleUserId,

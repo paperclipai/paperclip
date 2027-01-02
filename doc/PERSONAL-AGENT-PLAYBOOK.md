@@ -17,6 +17,12 @@ grade the result. An **intake task** records a new request for the agent itself
 to do managed work. A **receipt** records the outcome of one operation so the
 caller can recover it after a lost response.
 
+For Dot, Grok Bot and Claude Duet, retry delegated work with its original
+request UUID and inputs. Uppercase and lowercase spellings of the same
+UUID identify one request on that connection. Use a new UUID for new work.
+If Paperclip finds multiple older tasks or receipts for that UUID, inspect
+the existing tasks and runs before continuing.
+
 | Request in the agent's conversation | Route | What to verify in Paperclip |
 | --- | --- | --- |
 | “Who owns ENG-42 and what did they say last?” | Read the current task and comments directly. | The answer reflects the latest visible data. No new task, run or workspace. |
@@ -134,7 +140,9 @@ even if the previous run finishes stopping later.
 The prompt asks Duet to check
 `paperclip_duet_capabilities`, then `paperclip_duet_inbox`. Use
 `paperclip_duet_pick_up` with the exact queued run ID. An existing offer
-can be read and accepted directly. Retry with the same IDs. A pickup receipt
+can be read and accepted directly. Retry with the same IDs. Paperclip returns
+the stored run UUID in lowercase. Changing the case of the UUID on a retry
+reuses the same pickup receipt. A pickup receipt
 belongs to one binding generation and only authorizes dispatch. Runner still
 enforces checkout, approval, budget, tool and completion rules. A queued
 message, an offered assignment and a saved reply are distinct states.
@@ -190,6 +198,18 @@ authorize the replacement connection.
 5. Use [Runner](RUNNER-INTEGRATION-PLAYBOOK.md) for delegated work. Reuse
    the admitted assignment across calls. Honor Stop and revocation before
    late effects. Record exactly which remote actions can still be running.
+
+If the sandbox plugin worker is unavailable before dispatch, Paperclip can
+retry setup for a single direct chat message to Dot, Muse or Claude Duet.
+The usual limit is two retries. Paperclip must confirm the original message
+and connection are current and that no provider work began. The retry
+remains automated. Paperclip checks the original sender again for a
+direct reply, including after a correction. During the countdown, use Stop
+in the chat composer to cancel the pending retry and keep the message.
+Stop targets one run. If that attempt ended before Stop arrived, check
+the current attempt and use Stop again. Claude Duet still requires
+pickup of the new run. A scheduled retry does not mean the provider
+received a request.
 
 See [Grok's direct operations](../server/src/modules/external-agents/grok-direct.ts),
 [tool selection](../server/src/modules/external-agents/dot.ts),

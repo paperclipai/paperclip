@@ -36,9 +36,14 @@ export interface ExternalProviderOperation {
   action: "accept" | "tool" | "progress" | "finish" | "renew" | "request_user_input" | "consume_input";
   input: Record<string, unknown>;
 }
+export type ExternalDispatchDecision = "acknowledge" | "cancel";
 /** Broker port uses only the authenticated run's existing PRP command lane. */
 export interface ExternalProviderPort {
-  dispatch(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
+  dispatch(event: {
+    sourceEventId: string;
+    payload: Record<string, unknown>;
+    cancellationJournaled?: boolean;
+  }): Promise<ExternalDispatchDecision>;
   settle(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;
   /** Persist the exact answer delivery before acknowledging the Runner event. */
   inputAvailable?(event: { sourceEventId: string; payload: Record<string, unknown> }): Promise<void>;

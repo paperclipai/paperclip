@@ -123,41 +123,71 @@ afterEach(() => {
 });
 
 describe("SuggestedSecretsApprovalCard", () => {
-  it("renders single pending secret with header provenance, hidden value indicator, and fallback link", () => {
+  it("renders single pending secret with only essentials (name, description, Reject/Approve) and no noisy chrome", () => {
     const onApprove = vi.fn();
     const onReject = vi.fn();
 
     const { host } = renderWithProviders(
       <SuggestedSecretsApprovalCard
-        proposals={[baseSecretProposal]}
+        proposals={[
+          {
+            ...baseSecretProposal,
+            proposedKey: "xai_api_key",
+          },
+        ]}
         companyPrefix="PAP"
         onApprove={onApprove}
         onReject={onReject}
       />,
     );
 
-    expect(host.textContent).toContain("Suggested company secret");
     expect(host.textContent).toContain("XAI_API_KEY");
-    expect(host.textContent).toContain("xAI API key for Grok search.");
+    expect(host.textContent).toContain("Suggested by");
     expect(host.textContent).toContain("Antigravity");
-    expect(host.textContent).toContain("Dotta");
-    expect(host.textContent).toContain("Value hidden");
-    expect(host.textContent).toContain("sha256:abcdef0123");
-    expect(host.textContent).toContain("44 bytes");
-    expect(host.textContent).toContain("Needed to run xAI Grok queries");
+    expect(host.textContent).toContain("Reason given by the agent");
+    expect(host.textContent).toContain("xAI API key for Grok search.");
 
-    const taskLink = findLink(host, /PAP-16279.*Chat with Antigravity/i);
-    expect(taskLink?.getAttribute("href")).toBe("/PAP/issues/PAP-16279");
+    // Stripped chrome must not appear on the inline card
+    expect(host.textContent).not.toContain("xai_api_key");
+    expect(host.textContent).not.toContain("Company secret");
+    expect(host.textContent).not.toContain("Pending approval");
+    expect(host.textContent).not.toContain("Value hidden");
+    expect(host.textContent).not.toContain("sha256:");
+    expect(host.textContent).not.toContain("44 bytes");
+    expect(host.textContent).not.toContain("Scope: Company-wide");
+    expect(host.textContent).not.toContain("Recommended by");
+    expect(host.textContent).not.toContain("Approving saves the secret immediately");
+    expect(host.textContent).not.toContain("raw secret values are never exposed");
 
-    const fallbackLink = findLink(host, /Company Secrets/i);
-    expect(fallbackLink?.getAttribute("href")).toBe("/PAP/company/settings/secrets?tab=proposals");
-
-    const approveBtn = findButton(host, /Approve secret/i);
+    const approveBtn = findButton(host, /^\s*Approve\s*$/i);
     expect(approveBtn).toBeDefined();
     act(() => {
       approveBtn!.click();
     });
-    expect(onApprove).toHaveBeenCalledWith(baseSecretProposal, {});
+    expect(onApprove).toHaveBeenCalledWith(
+      { ...baseSecretProposal, proposedKey: "xai_api_key" },
+      {},
+    );
+  });
+
+  it("falls back to justification when proposedDescription is absent", () => {
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[
+          {
+            ...baseSecretProposal,
+            proposedDescription: null,
+          },
+        ]}
+        companyPrefix="PAP"
+        onApprove={vi.fn()}
+        onReject={vi.fn()}
+      />,
+    );
+
+    expect(host.textContent).toContain("Needed to run xAI Grok queries");
+    expect(host.textContent).toContain("Reason given by the agent");
+    expect(host.textContent).toContain("Antigravity");
   });
 
   it("requires a non-empty reason when rejecting a secret proposal", () => {
@@ -214,7 +244,7 @@ describe("SuggestedSecretsApprovalCard", () => {
       />,
     );
 
-    expect(host.textContent).toContain("2 suggested secrets awaiting approval");
+    expect(host.textContent).toContain("2 suggested secrets");
     const approveAllBtn = findButton(host, /Approve all \(2\)/i);
     expect(approveAllBtn).toBeDefined();
     act(() => {
@@ -284,9 +314,47 @@ describe("SuggestedSecretsApprovalCard", () => {
     );
 
     expect(host.textContent).toContain("Saved to Company Secrets");
-    expect(host.textContent).toContain("Rejected — secret was not saved");
+    const secretsLink = findLink(host, /Company Secrets/i);
+    expect(secretsLink?.getAttribute("href")).toBe("/PAP/company/settings/secrets?secret=secret-1");
+    expect(host.textContent).toContain("Rejected");
     expect(host.textContent).toContain("Not needed for this task");
     expect(host.textContent).toContain("Duplicate secret key");
+  });
+
+  it("links approved-secret receipts to the Secrets tab (with deep-link when createdSecretId is present) and never ?tab=proposals", () => {
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[
+          {
+            ...baseSecretProposal,
+            id: "prop-with-id",
+            status: "approved",
+            resolvedAt: "2026-12-31T16:35:00.000Z",
+            createdSecretId: "secret-abc/1",
+          },
+          {
+            ...secondSecretProposal,
+            id: "prop-without-id",
+            status: "approved",
+            resolvedAt: "2026-12-31T16:36:00.000Z",
+            createdSecretId: null,
+          },
+        ]}
+        companyPrefix="PAP"
+      />,
+    );
+
+    const links = Array.from(host.querySelectorAll("a")).filter((a) =>
+      /Company Secrets/i.test(a.textContent ?? ""),
+    );
+    expect(links).toHaveLength(2);
+    expect(links[0]?.getAttribute("href")).toBe(
+      "/PAP/company/settings/secrets?secret=secret-abc%2F1",
+    );
+    expect(links[1]?.getAttribute("href")).toBe("/PAP/company/settings/secrets");
+    for (const link of links) {
+      expect(link.getAttribute("href")).not.toContain("tab=proposals");
+    }
   });
 
   it("loads task-associated proposals via TaskSuggestedSecretsCard and approves inline", async () => {
@@ -321,12 +389,15 @@ describe("SuggestedSecretsApprovalCard", () => {
     expect(onPendingIds).toHaveBeenCalledWith(["prop-xai-1"]);
 
     act(() => {
-      findButton(host, /Approve secret/i)!.click();
+      findButton(host, /^\s*Approve\s*$/i)!.click();
     });
 
     await waitForCondition(() => {
       expect(approveSpy).toHaveBeenCalledWith("company-1", "prop-xai-1", {});
       expect(host.textContent).toContain("Saved to Company Secrets");
+      expect(findLink(host, /Company Secrets/i)?.getAttribute("href")).toBe(
+        "/PAP/company/settings/secrets?secret=secret-created-99",
+      );
     });
   });
 
@@ -379,5 +450,57 @@ describe("SuggestedSecretsApprovalCard", () => {
       expect(host.querySelector('[data-testid="suggested-secret-item-prop-xai-1"]')).toBeTruthy();
     });
     expect(listSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("renders self-access env var notice and Approve & grant button when selfEnvVarName is set", () => {
+    const onApprove = vi.fn();
+    const selfAccessProposal: SecretProposalView = {
+      ...baseSecretProposal,
+      id: "prop-self-env-1",
+      selfEnvVarName: "XAI_API_KEY",
+    };
+
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[selfAccessProposal]}
+        companyPrefix="PAP"
+        onApprove={onApprove}
+        onReject={vi.fn()}
+      />,
+    );
+
+    const notice = host.querySelector('[data-testid="suggested-secret-self-access-prop-self-env-1"]');
+    expect(notice?.textContent).toContain("Approving will also grant Antigravity access as environment variable XAI_API_KEY");
+    const approveBtn = findButton(host, /Approve & grant/i);
+    expect(approveBtn).toBeDefined();
+
+    act(() => {
+      approveBtn!.click();
+    });
+    expect(onApprove).toHaveBeenCalledWith(selfAccessProposal, {});
+  });
+
+  it("shows granted env var in the approved receipt for self-access secret proposals", () => {
+    const approvedSelfAccess: SecretProposalView = {
+      ...baseSecretProposal,
+      id: "prop-self-env-approved",
+      status: "approved",
+      selfEnvVarName: "XAI_API_KEY",
+      createdSecretId: "secret-self-99",
+      appliedBindingConfigPath: "env.XAI_API_KEY",
+      viewerCanApprove: false,
+    };
+
+    const { host } = renderWithProviders(
+      <SuggestedSecretsApprovalCard
+        proposals={[approvedSelfAccess]}
+        companyPrefix="PAP"
+      />,
+    );
+
+    const resolution = host.querySelector('[data-testid="suggested-secret-resolution-prop-self-env-approved"]');
+    expect(resolution?.textContent).toContain("Saved to Company Secrets");
+    expect(resolution?.textContent).toContain("granted as XAI_API_KEY");
+    expect(host.querySelector('[data-testid="suggested-secret-self-access-prop-self-env-approved"]')).toBeNull();
   });
 });

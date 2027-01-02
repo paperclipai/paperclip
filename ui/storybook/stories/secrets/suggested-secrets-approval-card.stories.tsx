@@ -31,6 +31,45 @@ const responsibleUserAlex = {
   image: null,
 };
 
+const openRouterSecretProposal: SecretProposalView = {
+  id: "proposal-openrouter-api-key",
+  companyId: "company-storybook",
+  kind: "secret",
+  status: "pending",
+  justification:
+    "Requested by Dotta B after logging into the OpenRouter Paperclip workspace in the shared browser to issue a $1,000/month API key and save it as a company secret.",
+  proposedName: "OPENROUTER_API_KEY",
+  proposedKey: "openrouter_api_key",
+  proposedDescription:
+    "OpenRouter API key (Paperclip PAP company secret) from the Paperclip workspace with a $1,000/month credit limit (expires Jan 1, 2028).",
+  valueFingerprintSha256: "3b4fa054731a9c0e8f21b4d5c6e7f8a9b0c1d2e3",
+  valueLength: 73,
+  secretId: null,
+  secretName: null,
+  secretProposalId: null,
+  secretProposalName: null,
+  targetType: null,
+  target: null,
+  configPath: null,
+  proposedBy: antigravityAgent,
+  responsibleUser: responsibleUserDotta,
+  originIssue: {
+    id: "issue-chat-antigravity",
+    key: "PAP-16279",
+    title: "Chat with Antigravity",
+  },
+  originRunId: "run-antigravity-1",
+  expiresAt: "2099-12-31T23:59:59.000Z",
+  createdAt: "2026-12-31T16:30:00.000Z",
+  resolvedByUserId: null,
+  resolvedAt: null,
+  resolutionReason: null,
+  createdSecretId: null,
+  appliedBindingConfigPath: null,
+  viewerCanApprove: true,
+  approveBlockReason: null,
+};
+
 const xaiSecretProposal: SecretProposalView = {
   id: "proposal-xai-api-key",
   companyId: "company-storybook",
@@ -102,9 +141,11 @@ const bindingSecretProposal: SecretProposalView = {
 function InteractiveCardDemo({
   initialProposals,
   showCompanySecretsLink = true,
+  showProvenance = false,
 }: {
   initialProposals: SecretProposalView[];
   showCompanySecretsLink?: boolean;
+  showProvenance?: boolean;
 }) {
   const [proposals, setProposals] = useState<SecretProposalView[]>(initialProposals);
   const [approvingIds, setApprovingIds] = useState<string[]>([]);
@@ -164,6 +205,7 @@ function InteractiveCardDemo({
         onReject={handleReject}
         onApproveAll={handleApproveAll}
         showCompanySecretsLink={showCompanySecretsLink}
+        showProvenance={showProvenance}
       />
       <ToastViewport />
     </div>
@@ -192,17 +234,18 @@ type Story = StoryObj<typeof meta>;
 
 export const PendingSingleSecret: Story = {
   args: {
-    proposals: [xaiSecretProposal],
+    proposals: [openRouterSecretProposal],
     companyPrefix: "PAP",
   },
-  render: () => <InteractiveCardDemo initialProposals={[xaiSecretProposal]} />,
+  render: () => <InteractiveCardDemo initialProposals={[openRouterSecretProposal]} />,
   play: async ({ canvasElement }) => {
     const c = within(canvasElement);
-    await expect(c.getByText("Suggested company secret")).toBeInTheDocument();
-    await expect(c.getByText("XAI_API_KEY")).toBeInTheDocument();
-    await expect(c.getByText(/Value hidden/i)).toBeInTheDocument();
+    await expect(c.getByText("OPENROUTER_API_KEY")).toBeInTheDocument();
     await expect(
-      c.getByRole("button", { name: /Approve secret/i }),
+      c.getByRole("button", { name: /^Approve$/i }),
+    ).toBeInTheDocument();
+    await expect(
+      c.getByRole("button", { name: /^Reject$/i }),
     ).toBeInTheDocument();
   },
 };
@@ -224,7 +267,7 @@ export const PendingMultipleSecrets: Story = {
   play: async ({ canvasElement }) => {
     const c = within(canvasElement);
     await expect(
-      c.getByText("3 suggested secrets awaiting approval"),
+      c.getByText("3 suggested secrets"),
     ).toBeInTheDocument();
     await expect(
       c.getByRole("button", { name: /Approve all \(3\)/i }),
@@ -232,11 +275,11 @@ export const PendingMultipleSecrets: Story = {
     await userEvent.click(
       within(c.getByTestId("suggested-secret-item-proposal-xai-api-key")).getByRole(
         "button",
-        { name: /Approve secret/i },
+        { name: /^Approve$/i },
       ),
     );
     await expect(
-      await c.findByText(/Saved to Company Secrets/i),
+      await c.findByText(/Saved to/i),
     ).toBeInTheDocument();
   },
 };
@@ -448,11 +491,30 @@ export const CompanySecretsPageSection: Story = {
       <InteractiveCardDemo
         initialProposals={[xaiSecretProposal, deployTokenProposal]}
         showCompanySecretsLink={false}
+        showProvenance
       />
 
       <div className="rounded-lg border border-border/70 bg-card/50 p-4 text-xs text-muted-foreground">
         Existing company secrets table appears directly below…
       </div>
+    </div>
+  ),
+};
+
+const xaiSecretWithSelfAccessProposal: SecretProposalView = {
+  ...xaiSecretProposal,
+  id: "proposal-xai-api-key-self-access",
+  selfEnvVarName: "XAI_API_KEY",
+};
+
+export const SingleSecretWithSelfAccess: Story = {
+  args: {
+    proposals: [xaiSecretWithSelfAccessProposal],
+    companyPrefix: "PAP",
+  },
+  render: () => (
+    <div className="mx-auto max-w-2xl">
+      <InteractiveCardDemo initialProposals={[xaiSecretWithSelfAccessProposal]} />
     </div>
   ),
 };

@@ -2283,7 +2283,7 @@ describe("warm runner attach -> turn.submit under simulated 80ms remote RPC + 50
         } as unknown as RunnerdExternalDriver["options"]["execution"],
         port: {
           attach: async () => async () => undefined,
-          dispatch: async () => undefined,
+          dispatch: async () => "acknowledge" as const,
           settle: async () => undefined,
         },
         readProviderState: async () => null,

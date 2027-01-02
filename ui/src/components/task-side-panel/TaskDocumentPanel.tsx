@@ -29,8 +29,7 @@ import { createIssueDetailPath } from "@/lib/issueDetailBreadcrumb";
 import { documentAnnotationsQuery } from "@/lib/document-annotations-query";
 import { queryKeys } from "@/lib/queryKeys";
 import { Link, useLocation } from "@/lib/router";
-import { uiStyle } from "@/lib/ui-refresh";
-import { cn } from "@/lib/utils";
+import { DocumentSaveNotices, DocumentSaveStatus } from "@/components/DocumentSaveState";
 import { DocumentDialogs, DocumentMenuItems, useDocumentActions } from "./TaskDocumentActions";
 import { useDocumentTabEditor } from "./useDocumentTabEditor";
 
@@ -462,16 +461,6 @@ export function TaskDocumentPanel({
       userProfileMap={userProfileMap}
     />
   );
-  const saveLabel = editor.conflictDoc
-    ? "Conflict"
-    : editor.saveError
-      ? "Not saved"
-      : editor.isDirty || editor.saveStatus === "saving"
-        ? "Saving…"
-        : editor.saveStatus === "saved"
-          ? "Saved"
-          : null;
-
   return (
     <article
       className={isHistoricalPreview ? "space-y-4" : "space-y-2"}
@@ -494,63 +483,7 @@ export function TaskDocumentPanel({
           </div>
         </header>
       ) : null}
-      {editor.conflictDoc && !isHistoricalPreview ? (
-        <div
-          data-testid="document-edit-conflict-banner"
-          className={`rounded-md border px-3 py-3 ${uiStyle(
-            "border-amber-500/30 bg-amber-500/5",
-            "border-warning/30 bg-warning-surface",
-          )}`}
-        >
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-0.5">
-              <p className={uiStyle("text-sm font-medium text-amber-800 dark:text-amber-200", "text-sm font-medium text-warning")}>
-                Document changed elsewhere
-              </p>
-              <p className="text-xs text-muted-foreground">
-                {`Revision ${editor.conflictDoc.latestRevisionNumber} was saved while you were editing. Autosave is paused.`}
-              </p>
-            </div>
-            <div className="flex flex-wrap items-center gap-2 shrink-0">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={editor.reloadLatestFromConflict}
-              >
-                Reload latest
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                disabled={editor.isSaving}
-                onClick={() => void editor.saveDraft({ overrideBaseRevisionId: editor.conflictDoc?.latestRevisionId })}
-              >
-                {editor.isSaving ? "Saving…" : "Overwrite"}
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-      {editor.saveError && !isHistoricalPreview ? (
-        <div
-          data-testid="document-edit-error-banner"
-          role="alert"
-          className="flex items-center justify-between gap-2 rounded-md border border-destructive/30 bg-danger-surface px-3 py-2 text-xs text-destructive"
-        >
-          <span>{editor.saveError}</span>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            className="h-6 px-2 text-xs"
-            disabled={editor.isSaving}
-            onClick={() => void editor.saveDraft()}
-          >
-            Retry
-          </Button>
-        </div>
-      ) : null}
+      {!isHistoricalPreview ? <DocumentSaveNotices editor={editor} /> : null}
       {isHistoricalPreview && selectedHistoricalRevision ? (
         <DocumentHistoricalPreviewBanner
           revisionNumber={selectedHistoricalRevision.revisionNumber}
@@ -587,6 +520,7 @@ export function TaskDocumentPanel({
           ariaLabel={`Edit ${title}`}
           onFlush={editor.flush}
           acceptSuggestions={editor.acceptSuggestions}
+          live={editor.live}
           mentions={mentions}
           agentMap={agentMap}
           userProfileMap={userProfileMap}
@@ -609,16 +543,7 @@ export function TaskDocumentPanel({
             editDisabledReason: currentDoc.lockedAt ? "Document is locked" : null,
             status: (
               <>
-                {saveLabel ? (
-                  <span
-                    data-testid="document-save-status"
-                    role="status"
-                    data-settled={editor.conflictDoc || editor.saveError ? undefined : ""}
-                    className={cn("document-save-status px-1 text-xs text-muted-foreground", (editor.conflictDoc || editor.saveError) && "text-warning")}
-                  >
-                    {saveLabel}
-                  </span>
-                ) : null}
+                <DocumentSaveStatus editor={editor} />
                 {revisionPicker}
               </>
             ),

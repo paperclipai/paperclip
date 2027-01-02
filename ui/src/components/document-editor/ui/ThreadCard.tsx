@@ -244,6 +244,8 @@ export function ThreadCard({
   const isOpen = thread.status === "open";
   const isSuggestion = kind === "suggestion";
   const isMine = isOwnThread(thread, review.currentUserId);
+  const canWithdraw = isOpen && isMine && (canDecide || Boolean(review.changesOwnThreadsOnly && review.decideSuggestion));
+  const canChangeStatus = !review.changesOwnThreadsOnly || (isMine && isOpen);
   const quote = threadQuote(thread);
   const author = review.resolveAuthor({ agentId: thread.createdByAgentId, userId: thread.createdByUserId });
 
@@ -302,17 +304,18 @@ export function ThreadCard({
       {isSuggestion ? (
         <>
           <AuthorLine author={author} date={thread.createdAt}>
+            {canWithdraw ? (
+              <Button type="button" variant="ghost" size="icon-xs" aria-label="Withdraw suggestion" title="Withdraw" disabled={isBusy} onClick={run(() => review.decideSuggestion!(thread.id, "withdrawn"))}>
+                <Undo2 aria-hidden />
+              </Button>
+            ) : null}
             {isOpen && canDecide ? (
               <>
-                {isMine ? (
-                  <Button type="button" variant="ghost" size="icon-xs" aria-label="Withdraw suggestion" title="Withdraw" disabled={isBusy} onClick={run(() => review.decideSuggestion!(thread.id, "withdrawn"))}>
-                    <Undo2 aria-hidden />
-                  </Button>
-                ) : (
+                {!isMine ? (
                   <Button type="button" variant="ghost" size="icon-xs" aria-label="Reject suggestion" title="Reject" disabled={isBusy} onClick={run(() => review.decideSuggestion!(thread.id, "rejected"))}>
                     <X aria-hidden />
                   </Button>
-                )}
+                ) : null}
                 <Button type="button" variant="ghost" size="icon-xs" aria-label="Accept suggestion" title="Accept" disabled={isBusy || isDetached} onClick={run(() => onAccept(thread.id))}>
                   <Check aria-hidden />
                 </Button>
@@ -357,7 +360,7 @@ export function ThreadCard({
             />
           ) : null}
           <div className={cn("flex items-center justify-end gap-1", isSuggestion && "hidden")}>
-            {!isSuggestion ? (
+            {!isSuggestion && canChangeStatus ? (
               <Button
                 type="button"
                 size="xs"

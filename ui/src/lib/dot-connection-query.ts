@@ -24,6 +24,7 @@ export function dotConnectionQuery(
       const lifetime = connection.binding?.subscriptionExpiresInMs;
       return { ...connection, recheckAt: lifetime == null ? null : startedAt + lifetime };
     },
+    refetchOnMount: query => query.state.data?.binding?.subscriptionExpired ? "always" : true,
     refetchIntervalInBackground: false,
     refetchInterval: ({ state }) => {
       if (state.error || state.fetchStatus !== "idle" || !state.data) return false;

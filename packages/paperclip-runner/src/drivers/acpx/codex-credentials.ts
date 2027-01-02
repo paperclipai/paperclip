@@ -259,12 +259,12 @@ async function stageClaimedManagedCodexCredential(
   await removeCredentialArtifacts([destination, stagingPath, ...additionalCleanupPaths], home);
   const environment = input.environment ?? {};
   const hasApiKey = Boolean(
-    environment.CODEX_API_KEY || environment.OPENAI_API_KEY,
+    environment.CODEX_API_KEY?.trim() || environment.OPENAI_API_KEY?.trim(),
   );
   const inlineJson = environment.PAPERCLIP_ACPX_CODEX_AUTH_JSON_SECRET;
-  const hasInlineJson = typeof inlineJson === "string" && inlineJson.length > 0;
+  const hasInlineJson = typeof inlineJson === "string" && inlineJson.trim().length > 0;
   const hasManagedFile =
-    typeof input.sourcePath === "string" && input.sourcePath.length > 0;
+    typeof input.sourcePath === "string" && input.sourcePath.trim().length > 0;
   const sourceCount = [hasApiKey, hasInlineJson, hasManagedFile].filter(
     Boolean,
   ).length;
