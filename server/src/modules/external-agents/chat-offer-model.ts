@@ -61,8 +61,9 @@ function isMaskedLine(admitted: string, original: string) {
  */
 export function replaceAdmittedPromptNote(input: {
   admittedPrompt: string; prompt: string; noteStart: number; noteEnd: number; note: string;
+  maskKnownNoteExamples?: (text: string) => string;
 }) {
-  const { admittedPrompt, prompt, noteStart, noteEnd, note } = input;
+  const { admittedPrompt, prompt, noteStart, noteEnd, note, maskKnownNoteExamples } = input;
   if (admittedPrompt.endsWith(prompt)) {
     const handoff = admittedPrompt.slice(0, admittedPrompt.length - prompt.length);
     if (handoff && !handoff.endsWith("\n\n")) return undefined;
@@ -75,11 +76,15 @@ export function replaceAdmittedPromptNote(input: {
   if (handoffLines < 0 || (handoffLines > 0 && (handoffLines < 2 || admitted[handoffLines - 1] !== ""))) return undefined;
   const noteLine = prompt.slice(0, noteStart).split("\n").length - 1;
   const afterNote = noteLine + prompt.slice(noteStart, noteEnd).split("\n").length;
+  const originalNote = prompt.slice(noteStart, noteEnd);
+  const admittedNote = admitted.slice(handoffLines + noteLine, handoffLines + afterNote).join("\n");
+  const replacement = admittedNote === originalNote ? note
+    : admittedNote === maskKnownNoteExamples?.(originalNote) ? maskKnownNoteExamples(note) : undefined;
+  if (replacement === undefined) return undefined;
   for (const [index, line] of original.entries()) {
+    if (index >= noteLine && index < afterNote) continue;
     const actual = admitted[handoffLines + index]!;
-    if (actual === line) continue;
-    // The replacement note has not been through the Runner, so a masked note keeps the full offer.
-    if ((index >= noteLine && index < afterNote) || !isMaskedLine(actual, line)) return undefined;
+    if (actual !== line && !isMaskedLine(actual, line)) return undefined;
   }
-  return [...admitted.slice(0, handoffLines + noteLine), note, ...admitted.slice(handoffLines + afterNote)].join("\n");
+  return [...admitted.slice(0, handoffLines + noteLine), replacement, ...admitted.slice(handoffLines + afterNote)].join("\n");
 }

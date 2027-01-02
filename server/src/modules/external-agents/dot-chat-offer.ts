@@ -1,6 +1,6 @@
 import type { dotAgentBindings, dotRunnerAssignments, heartbeatRuns, issues } from "@paperclipai/db";
 import { renderPaperclipChatModeDirective } from "../../services/heartbeat/task-markdown.js";
-import { readAdmittedChatOffer } from "./chat-offer-model.js";
+import { readAdmittedChatOffer, replaceAdmittedPromptNote } from "./chat-offer-model.js";
 
 export const DOT_COMPACT_CHAT_VIEW = "compact_direct_chat";
 
@@ -48,15 +48,11 @@ export function compactDotChatOffer({
     noteStart < 0 || model.task.prompt.lastIndexOf(note) !== noteStart) return;
 
   const start = noteStart + sectionStart + 1;
-  const before = model.task.prompt.slice(0, start);
-  const after = model.task.prompt.slice(start + rendered.length);
-  const exactPrompt = admittedPrompt.endsWith(model.task.prompt);
-  const expected = exactPrompt ? model.task.prompt : before + redactRunnerGuideExample(rendered) + after;
-  if (!admittedPrompt.endsWith(expected)) return;
-  const handoff = admittedPrompt.slice(0, admittedPrompt.length - expected.length);
-  if (handoff && !handoff.endsWith("\n\n")) return;
-
-  const compact = renderPaperclipChatModeDirective(companyPrefix, "standard", { compactReference: compactDotChatGuide(companyPrefix) });
-  const prompt = handoff + before + (exactPrompt ? compact : redactRunnerGuideExample(compact)) + after;
+  const prompt = replaceAdmittedPromptNote({
+    admittedPrompt, prompt: model.task.prompt, noteStart: start, noteEnd: start + rendered.length,
+    note: renderPaperclipChatModeDirective(companyPrefix, "standard", { compactReference: compactDotChatGuide(companyPrefix) }),
+    maskKnownNoteExamples: redactRunnerGuideExample,
+  });
+  if (prompt === undefined) return;
   return { offerView: DOT_COMPACT_CHAT_VIEW, text: JSON.stringify({ ...model, task: { ...model.task, prompt } }) };
 }

@@ -36,7 +36,7 @@ import * as dotFeedback from "../services/dot-assignment-follow-up.js";
 import { createQueuedCommentQueue } from "../modules/wake-queue/index.js";
 import { grokOperationRequestId } from "../modules/external-agents/grok-wake-offer.js";
 import { hasAcknowledgedExternalReplyDecline } from "../modules/external-agents/index.js";
-import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredNativeReview, offeredWork, receiveGrokOffer, root, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
+import { db, externalUrl, fixture, gateway, grokChatReplyInput, grokTestClient, holdGrokOperation, offeredNativeReview, offeredWork, receiveGrokOffer, root, startExternalChatAssignment, startGrokChatAssignment, startRunnerTestServer, temporary, uploadGrantUrl, useDotRunnerHarness, type DotBroker } from "./helpers/dot-runner-harness.js";
 
 vi.mock("../services/connector-runtime.js", { spy: true });
 
@@ -430,6 +430,39 @@ describe("durable Dot Runner integration (part 2)", () => {
       await close();
     }
   }, 30_000);
+
+  it("keeps the compact Dot offer when the Runner masks the sample header in a connector guide", async () => {
+    const guide = await readFile(new URL("../../../skills/microsoft-teams/SKILL.md", import.meta.url), "utf8");
+    vi.mocked(prepareConnectorSkillDelivery).mockImplementation(async config => ({ config, instructions: guide }));
+    onTestFinished(() => { vi.mocked(prepareConnectorSkillDelivery).mockReset(); });
+    const question = "What is twenty-one plus twenty-one?";
+    const { f, assignmentId, call, close } = await startExternalChatAssignment(
+      "openai_dot", question, "paperclip", undefined, false, false);
+    try {
+      const full = await call("paperclip_dot_read", { assignmentId });
+      const { pendingOffer } = await call("paperclip_dot_inbox", { includeAssignment: true, assignmentView: "compact_direct_chat" });
+      const compact = pendingOffer.assignment;
+      expect(compact).toMatchObject({ assignmentId, offerView: "compact_direct_chat" });
+      expect(compact.text.length).toBeLessThan(full.text.length);
+      const { prompt } = JSON.parse(compact.text).task;
+      expect(prompt).toContain(question);
+      expect(prompt).toContain("# Microsoft Teams task tools");
+      expect(prompt).toContain("Authorization: Bearer [REDACTED]");
+      expect(prompt).not.toContain("Bearer $PAPERCLIP_API_KEY");
+
+      const setPrompt = (text: string) => f.db.update(dotRunnerAssignments).set({
+        projection: sql`jsonb_set(${dotRunnerAssignments.projection}, '{text}', to_jsonb(${text}::text))`,
+      }).where(eq(dotRunnerAssignments.id, assignmentId));
+      const model = JSON.parse(full.text);
+      await setPrompt(JSON.stringify({ ...model, task: { ...model.task,
+        prompt: model.task.prompt.replace("Bearer [REDACTED]", "Bearer [REDACTED] extra") } }));
+      const changed = await call("paperclip_dot_inbox", { includeAssignment: true, assignmentView: "compact_direct_chat" });
+      expect(changed.pendingOffer.assignment).not.toHaveProperty("offerView");
+      await setPrompt(full.text);
+    } finally {
+      await close();
+    }
+  }, 60_000);
 
   it("accepts and publishes one compact Grok direct-chat reply through the existing tool envelope", async () => {
     const acceptRequestId = randomUUID(), finishRequestId = randomUUID(), reportRequestId = randomUUID();
