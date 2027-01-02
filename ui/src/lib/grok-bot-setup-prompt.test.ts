@@ -1,6 +1,16 @@
 import { expect, it } from "vitest";
 import { buildGrokAccessPrompt, buildGrokRoutinePrompt, GROK_BOT_REFRESH_TOOLS_PROMPT } from "./grok-bot-setup-prompt";
 
+it.each(["Night Shift", "Grok".padEnd(100, "x")])("keeps complete routine paragraphs below the observed Activity cutoff for %s", botName => {
+  const bindingId = "819a59d5-c7b1-4ec3-8100-dbfd2e72799e";
+  const paragraphs = buildGrokRoutinePrompt(bindingId, botName).split("\n\n");
+
+  for (const paragraph of paragraphs) {
+    expect(paragraph.length).toBeLessThan(512);
+    expect(paragraph).toMatch(/\.$/);
+  }
+});
+
 it("acknowledges a scoped wake before reading or working on any offer", () => {
   const prompt = buildGrokRoutinePrompt("binding-fixture", "Grok fixture");
 
