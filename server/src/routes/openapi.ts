@@ -15469,7 +15469,16 @@ registerCurrentRoute({
 registerCurrentRoute({
   method: "get", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],
   summary: "Check Claude connector authorization and confirmed tool access",
-  responses: { 200: r.ok(), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
+  description: "Only the operator who started a pending setup can replace its code. The binding includes pairingOperatorId only for that operator with configuration access.",
+  responses: { 200: r.ok(z.object({
+    enabled: z.boolean(), resourceUrl: z.string().nullable(), agentStatus: z.string(),
+    agentLifecycleState: z.enum(AGENT_LIFECYCLE_STATES), canConfigureConnection: z.boolean(), canManageBinding: z.boolean(),
+    binding: dotInvitationResponseSchema.shape.binding.unwrap().pick({
+      id: true, companyId: true, agentId: true, generation: true, status: true, connected: true,
+      subscriptionVerified: true, assignment: true, hasPendingChallenge: true,
+      pairingOperatorId: true, pairingExpiresAt: true, challengeExpiresAt: true,
+    }).extend({ providerKind: z.literal("claude_duet"), wakeVerified: z.literal(false) }).nullable(),
+  })), 400: r.badRequest, 401: r.unauthorized, 403: r.forbidden, 404: r.notFound },
 });
 registerCurrentRoute({
   method: "post", path: "/api/companies/{companyId}/agents/{agentId}/duet-binding", tags: ["agents"],

@@ -20,6 +20,7 @@ import { DuetRunnerConnection } from "../DuetConnectionPanel";
 
 const mocks = vi.hoisted(() => ({
   current: true,
+  userId: "user-1",
   getExperimental: vi.fn(),
   createDotInvite: vi.fn(),
   getDotConnection: vi.fn(),
@@ -70,7 +71,7 @@ vi.mock("@/lib/clipboard", () => ({ copyTextToClipboard: vi.fn(async () => {}) }
 
 vi.mock("@/api/companies-query", async (importOriginal) => ({
   ...await importOriginal<typeof import("@/api/companies-query")>(),
-  useAccountIdentity: () => ({ userId: "user-1", current: mocks.current, settled: true, failed: false }),
+  useAccountIdentity: () => ({ userId: mocks.userId, current: mocks.current, settled: true, failed: false }),
 }));
 
 vi.mock("@/lib/router", () => ({
@@ -94,6 +95,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mocks.current = true;
+    mocks.userId = "user-1";
     sessionStorage.clear();
     host = document.createElement("div");
     document.body.appendChild(host);
@@ -473,17 +475,19 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     let status = "none";
     let bindingId = binding.id;
     let ready = false;
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
     vi.spyOn(api, "get").mockImplementation(async path => {
       if (path === duetApi) return null;
       if (path !== bindingApi) throw Error("Unexpected read");
       return { ...connection, agentLifecycleState: ready ? "ready" : "verifying",
-        binding: status === "none" ? null : { ...binding, id: bindingId, status, connected: status !== "pairing" } };
+        binding: status === "none" ? null : { ...binding, id: bindingId, status, connected: status !== "pairing",
+          pairingOperatorId: status === "pairing" ? "user-1" : undefined, pairingExpiresAt: expiresAt } };
     });
     const post = vi.spyOn(api, "post").mockImplementation(async path => {
       if (path === duetApi) return { agent, approvalId: null, binding: null };
       if (path !== bindingApi) throw Error("Unexpected write");
       status = "pairing";
-      return { bindingId: binding.id, pairingCode: code, expiresAt: new Date(Date.now() + 60_000).toISOString() };
+      return { bindingId: binding.id, pairingCode: code, expiresAt };
     });
     const client = await renderDialog({ experimental: duetSettings, hiddenSettings: [] });
     expect(button("Claude Duet")).toBeDefined();
@@ -562,7 +566,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     const get = vi.spyOn(api, "get").mockImplementation(async path => {
       if (path === duetApi) return current && { agent, approvalId: null, binding: current };
       if (path !== bindingApi) throw Error("Unexpected read");
-      return { ...connection, binding: current };
+      return { ...connection, binding: current && mocks.userId === "user-1" ? { ...current, pairingOperatorId: "user-1" } : current };
     });
     const post = vi.spyOn(api, "post").mockImplementation(async path => {
       if (path === duetApi) return { agent, approvalId: null, binding: null };
@@ -576,14 +580,81 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
       get.mockImplementationOnce(() => new Promise(resolve => {
         finishCheck = () => {
           current = { ...binding, id: "other-tab", pairingExpiresAt: new Date(Date.now() + 900_000).toISOString() };
-          resolve({ ...connection, binding: current });
+          resolve({ ...connection, binding: { ...current, pairingOperatorId: "user-1" } });
         };
       }));
       flushSync(() => button("Check status")!.click());
       return () => finishCheck();
     }
-    return { post, holdStatusCheck };
+    return { get, post, holdStatusCheck };
   }
+
+  it("limits pending Duet replacement to the original editor across an account change, reload and expiry", async () => {
+    const { get, post } = mockDuetPairing(10_000);
+    const revoke = vi.spyOn(api, "delete").mockRejectedValue(Error("Unexpected revoke"));
+    const renderSettings = (client: QueryClient) => flushSync(() => root!.render(<QueryClientProvider client={client}>
+      <DuetRunnerConnection companyId="company-1" agentId="leo" />
+    </QueryClientProvider>));
+    const newClient = () => createAppQueryClient({ connectivity: createConnectivityStore({ browserOnline: true }) });
+    const client = newClient();
+    root = createRoot(host);
+    renderSettings(client);
+    await vi.waitFor(() => expect(button("Reconnect Claude Duet")?.disabled).toBe(false));
+    vi.useFakeTimers();
+    flushSync(() => button("Reconnect Claude Duet")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    mocks.userId = "user-2";
+    get.mockResolvedValueOnce({ ...connection, binding: { ...binding, pairingOperatorId: "user-1",
+      pairingExpiresAt: new Date(Date.now() + 10_000).toISOString() } });
+    renderSettings(client);
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    await vi.waitFor(() => expect(button("Revoke access")).toBeDefined());
+    expect(button("Create new code")).toBeUndefined();
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(host.textContent).toContain("person who started setup");
+    expect(button("Check status")?.disabled).toBe(false);
+    flushSync(() => root!.unmount());
+    root = createRoot(host);
+    const fresh = newClient();
+    renderSettings(fresh);
+    await vi.waitFor(() => expect(host.textContent).toContain("person who started setup"));
+    expect(button("Create new code")).toBeUndefined();
+    await advancePairingClock(10_000);
+    await vi.waitFor(() => expect(host.textContent).toContain("expired"));
+    expect(button("Create new code")).toBeUndefined();
+    flushSync(() => button("Revoke access")!.click());
+    expect(button("Confirm revoke")).toBeDefined();
+    expect(revoke).not.toHaveBeenCalled();
+    mocks.userId = "user-1";
+    renderSettings(fresh);
+    await vi.waitFor(() => expect(button("Create new code")?.disabled).toBe(false));
+    expect(host.textContent).toContain("expired");
+    expect(button("Confirm revoke")).toBeUndefined();
+    expect(button("Copy pairing code")).toBeUndefined();
+    get.mockResolvedValueOnce({ ...connection, binding: { ...binding, status: "connected", connected: true } });
+    flushSync(() => button("Check status")!.click());
+    await vi.waitFor(() => expect(button("Copy verification prompt")).toBeDefined());
+    expect(button("Create new code")).toBeUndefined();
+    expect(host.textContent).not.toContain("expired");
+    expect(post).toHaveBeenCalledTimes(1);
+  });
+
+  it("removes the local Duet code and cancels renewal when another tab completes consent", async () => {
+    const { get, post } = mockDuetPairing(10_000);
+    await openDuet();
+    await vi.waitFor(() => expect(button("Continue")?.disabled).toBe(false));
+    vi.useFakeTimers();
+    flushSync(() => button("Continue")!.click());
+    await vi.waitFor(() => expect(button("Copy pairing code")).toBeDefined());
+    get.mockResolvedValue({ ...connection, binding: { ...binding, status: "connected", connected: true } });
+    await advancePairingClock(2_500);
+    await vi.waitFor(() => expect(button("Copy verification prompt")).toBeDefined());
+    expect(button("Copy pairing code")).toBeUndefined();
+    expect(document.querySelector('input[type="password"]')).toBeNull();
+    await advancePairingClock(10_000);
+    expect(button("Create new code")).toBeUndefined();
+    expect(post).toHaveBeenCalledTimes(2);
+  });
 
   it("keeps a pending Duet code across remount and replaces only the latest binding on request", async () => {
     const { post, holdStatusCheck } = mockDuetPairing();
@@ -705,10 +776,12 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
 
   it("requires explicit revocation in Runtime settings and reconnects the same agent", async () => {
     let status: "ready" | "pairing" | null = "ready";
+    const expiresAt = new Date(Date.now() + 60_000).toISOString();
     vi.spyOn(api, "get").mockImplementation(async path => {
       if (path !== bindingApi) throw Error("Unexpected read");
       return { ...connection, agentLifecycleState: "ready",
-        binding: status && { ...binding, connected: status === "ready", id: status === "ready" ? "first" : "next", status } };
+        binding: status && { ...binding, connected: status === "ready", id: status === "ready" ? "first" : "next", status,
+          pairingOperatorId: status === "pairing" ? "user-1" : undefined, pairingExpiresAt: expiresAt } };
     });
     const revoke = vi.spyOn(api, "delete").mockImplementation(async () => {
       status = null;
@@ -716,7 +789,7 @@ describe("ExternalAgentInviteDialog hiddenSettings copy", () => {
     });
     const pair = vi.spyOn(api, "post").mockImplementation(async () => {
       status = "pairing";
-      return { bindingId: "next", pairingCode: "n".repeat(32), expiresAt: new Date(Date.now() + 60_000).toISOString() };
+      return { bindingId: "next", pairingCode: "n".repeat(32), expiresAt };
     });
     const client = new QueryClient();
     root = createRoot(host);
