@@ -104,6 +104,59 @@ describe("update command", () => {
     expect(detectInstallMode(path.join(source, "cli", "src", "index.ts"), paths)).toBe("source");
   });
 
+  it("resolves symlinks before classifying global-npm, npx, and source install modes", async () => {
+    const paths = resolveInstallStorePaths();
+    const realRoot = path.join(root, "real");
+    const gitBinRoot = path.join(root, "git-bin");
+    const plainBinRoot = path.join(root, "plain-bin");
+    fs.mkdirSync(path.join(gitBinRoot, ".git"), { recursive: true });
+    fs.mkdirSync(plainBinRoot, { recursive: true });
+
+    const globalTarget = path.join(realRoot, "lib", "node_modules", "paperclipai", "dist", "index.js");
+    fs.mkdirSync(path.dirname(globalTarget), { recursive: true });
+    fs.writeFileSync(globalTarget, "");
+
+    const npxTarget = path.join(realRoot, ".npm", "_npx", "abc", "node_modules", "paperclipai", "dist", "index.js");
+    fs.mkdirSync(path.dirname(npxTarget), { recursive: true });
+    fs.writeFileSync(npxTarget, "");
+
+    const sourceTarget = path.join(realRoot, "checkout", "cli", "src", "index.ts");
+    fs.mkdirSync(path.join(realRoot, "checkout", ".git"), { recursive: true });
+    fs.mkdirSync(path.dirname(sourceTarget), { recursive: true });
+    fs.writeFileSync(sourceTarget, "");
+
+    let globalEntry: string;
+    let npxEntry: string;
+    let sourceEntry: string;
+    if (process.platform === "win32") {
+      const globalLinkDir = path.join(gitBinRoot, "global-bin");
+      const npxLinkDir = path.join(gitBinRoot, "npx-bin");
+      const sourceLinkDir = path.join(plainBinRoot, "source-bin");
+      fs.symlinkSync(path.dirname(globalTarget), globalLinkDir, "junction");
+      fs.symlinkSync(path.dirname(npxTarget), npxLinkDir, "junction");
+      fs.symlinkSync(path.dirname(sourceTarget), sourceLinkDir, "junction");
+      globalEntry = path.join(globalLinkDir, "index.js");
+      npxEntry = path.join(npxLinkDir, "index.js");
+      sourceEntry = path.join(sourceLinkDir, "index.ts");
+    } else {
+      globalEntry = path.join(gitBinRoot, "paperclipai-global");
+      npxEntry = path.join(gitBinRoot, "paperclipai-npx");
+      sourceEntry = path.join(plainBinRoot, "paperclipai-source");
+      fs.symlinkSync(globalTarget, globalEntry);
+      fs.symlinkSync(npxTarget, npxEntry);
+      fs.symlinkSync(sourceTarget, sourceEntry);
+    }
+
+    expect(detectInstallMode(globalEntry, paths)).toBe("global-npm");
+    expect(detectInstallMode(npxEntry, paths)).toBe("npx");
+    expect(detectInstallMode(sourceEntry, paths)).toBe("source");
+    expect(detectInstallMode(path.join(plainBinRoot, "missing.js"), paths)).toBe("unknown");
+
+    const runCommand = vi.fn<CommandRunner>(async () => ({ stdout: '"2.0.0"\n', stderr: "" }));
+    await updateCommand({ dryRun: true }, { paths, executablePath: globalEntry, runCommand });
+    expect(runCommand).toHaveBeenCalledTimes(1);
+  });
+
   it("resolves every channel and preserves the recorded channel by default", () => {
     const manifest = { channel: "pinned", version: "1.2.3" } as InstallManifest;
     expect(resolveUpdateRequest(manifest, {})).toEqual({ spec: "1.2.3", channel: "pinned", explicit: false });
