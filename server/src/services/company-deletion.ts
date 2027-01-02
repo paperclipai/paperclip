@@ -48,6 +48,12 @@ import {
   executionWorkspaces,
   goals,
   heartbeatRuns,
+  completionContracts,
+  nativeRunFinalizations,
+  nativeRunResults,
+  statusDecisionEffects,
+  statusDecisions,
+  workAssessments,
   runIdentityContexts,
   heartbeatRunEvents,
   costEvents,
@@ -186,7 +192,13 @@ export async function deleteCompany(db: Db, id: string, actorUserId?: string | n
         await notifyUnsafeWorkspaceExportRecovery(tx, { companyId: id });
         await executionAdmissionCompanyDeletion.deleteCompanyData(tx, id);
         await lockRunsAndSweepLateActivity(tx, id);
+        await tx.delete(statusDecisionEffects).where(eq(statusDecisionEffects.companyId, id));
+        await tx.delete(nativeRunFinalizations).where(eq(nativeRunFinalizations.companyId, id));
+        await tx.delete(statusDecisions).where(eq(statusDecisions.companyId, id));
+        await tx.delete(workAssessments).where(eq(workAssessments.companyId, id));
+        await tx.delete(nativeRunResults).where(eq(nativeRunResults.companyId, id));
         await tx.delete(heartbeatRuns).where(eq(heartbeatRuns.companyId, id));
+        await tx.delete(completionContracts).where(eq(completionContracts.companyId, id));
         await tx.delete(agentWakeupRequests).where(eq(agentWakeupRequests.companyId, id));
         await tx.delete(agentApiKeys).where(eq(agentApiKeys.companyId, id));
         await tx.delete(agentRuntimeState).where(eq(agentRuntimeState.companyId, id));
