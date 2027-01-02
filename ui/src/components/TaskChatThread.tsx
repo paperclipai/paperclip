@@ -3277,13 +3277,13 @@ export function TaskChatThread(threadProps: TaskChatThreadProps) {
         {externalProvider === "muse" && delayedExternalPickup && !stoppingTail && (
           <span className="text-xs text-muted-foreground">
             {museOfferHeld ? "Check the notice in " : museOfferPresented
-              ? "Automatic pickup is paused. Paperclip can’t confirm delivery. Check "
+              ? "Paperclip can’t confirm delivery. Don’t repeat pickup. Check "
               : "Muse has not accepted this assignment yet. Check "}
             <a href="https://muse.ai" target="_blank" rel="noopener noreferrer" className="underline underline-offset-2 hover:text-foreground">
               Muse’s main chat
             </a>
             {museOfferHeld ? ". To cancel this assignment, use Stop in Paperclip." : museOfferPresented
-              ? " for the original request or a review notice. If the response was lost, ask Muse to inspect the original offer without accepting it. If unsure, use Stop."
+              ? " for the request or a review notice. If needed, ask Muse to inspect the original offer without accepting it. If the saved offer is missing or you’re unsure, use Stop."
               : " for a request or safety notice."}
             {!museOfferHeld && liveRun?.execution?.cause === "muse_receiver_wait"
               && connectionStatus === "online" && <> If there’s no notice, ask Muse to run <code>pickup --brief</code> with the paired Paperclip client and review this {conversationMode ? "message" : "task"} before accepting.</>}

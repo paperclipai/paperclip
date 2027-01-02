@@ -3188,10 +3188,10 @@ describe("TaskChatThread runtime transcript selection", () => {
   });
 
   it.each([
-    { conversationMode: false, adapterType: "paperclip_runner" },
-    { conversationMode: true, adapterType: "paperclip_runner" },
-    { conversationMode: true, adapterType: "" },
-  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, adapter: $adapterType)", async ({ conversationMode, adapterType }) => {
+    { conversationMode: false, adapterType: "paperclip_runner", ageMs: 0 },
+    { conversationMode: true, adapterType: "paperclip_runner", ageMs: 0 },
+    { conversationMode: true, adapterType: "", ageMs: 341_000 },
+  ])("guides inspection of a presented Muse offer until Stop (chat: $conversationMode, age: $ageMs)", async ({ conversationMode, adapterType, ageMs }) => {
     const run = { ...nativeRunningRun(), adapterType };
     const muse = museRunnerAgent(run.agentId);
     const onCancelRun = vi.fn(async () => {});
@@ -3202,7 +3202,7 @@ describe("TaskChatThread runtime transcript selection", () => {
         phase: stopping ? "finishing" : "waiting_for_provider", canStop: !stopping,
         cause: stopping ? "muse_stopping" : "muse_offer_presented",
         label: stopping ? "Stopping in Paperclip" : "Awaiting Muse acceptance",
-        lastConfirmedActivityAt: new Date(Date.now() - 341_000).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
+        lastConfirmedActivityAt: new Date(Date.now() - ageMs).toISOString(), retryAt: null, attempt: 1, maxAttempts: 3,
         recoveryOwner: null, nextAction: null, permittedActions: [], predecessorRunId: null, successorRunId: null,
       } },
     });
@@ -3210,13 +3210,15 @@ describe("TaskChatThread runtime transcript selection", () => {
     expect(container.textContent).toContain("Awaiting Muse acceptance");
     expect(container.textContent).toContain("Paperclip can’t confirm delivery");
     expect(container.textContent).toContain("inspect the original offer");
+    expect(container.textContent).toContain("Don’t repeat pickup");
+    expect(container.textContent).toContain("If the saved offer is missing or you’re unsure, use Stop");
     expect(container.textContent).not.toMatch(/pickup --brief|paused for review|detector check/);
     expect(container.querySelector('a[href="https://muse.ai"]')?.textContent).toBe("Muse’s main chat");
     const stop = () => container.querySelector<HTMLButtonElement>('[data-testid="task-chat-composer-stop"]');
     await act(async () => { stop()!.click(); });
     show(true);
     expect(container.textContent?.match(/Stopping in Paperclip/g)).toHaveLength(1);
-    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief/);
+    expect(container.textContent).not.toMatch(/Working|inspect the original|pickup --brief|saved offer is missing/);
     expect(container.querySelector('a[href="https://muse.ai"]')).toBeNull();
     expect(stop()).toBeNull();
     expect(onCancelRun).toHaveBeenCalledOnce();

@@ -227,7 +227,8 @@ export function TaskChatRunnerHeader({
   const waitingLabel = runnerWaitingLabel(props, waitingToStart);
   const agentQueue = agentQueueWaitFor(props);
   const waitingForProvider = props.status === "running" && props.execution?.phase === "waiting_for_provider";
-  const museOfferHeld = waitingForProvider && props.execution?.cause === "muse_offer_held";
+  const musePickupPaused = waitingForProvider
+    && (props.execution?.cause === "muse_offer_held" || props.execution?.cause === "muse_offer_presented");
   const providerPickupWait = waitingForProvider && Boolean(waitAction);
   const offeredAtMs = providerPickupWait ? Date.parse(props.execution?.lastConfirmedActivityAt ?? "") : NaN;
   const pickupStartedAtMs = Number.isFinite(offeredAtMs) ? offeredAtMs : null;
@@ -239,7 +240,7 @@ export function TaskChatRunnerHeader({
   const workingWithAction = props.status === "running" && props.execution?.phase === "working" && Boolean(waitAction);
   const turnWait = waitActionAtMs != null && Boolean(waitAction);
   const providerDelayed = useWaitingToStart(
-    (providerPickupWait && !museOfferHeld) || workingWithAction || turnWait,
+    (providerPickupWait && !musePickupPaused) || workingWithAction || turnWait,
     turnWait ? waitActionAtMs : workingWithAction ? props.startedAtMs : pickupStartedAtMs,
     turnWait ? 0 : workingWithAction ? 60_000 : undefined,
   );
@@ -247,7 +248,7 @@ export function TaskChatRunnerHeader({
     && (props.execution?.cause === "muse_receiver_wait" || props.execution?.cause === "muse_stop_wait");
   const delayedWait = providerDelayed || (waitingToStart && waitingLabel === WAITING_TO_START_LABEL);
   const museDetectorLate = waitingForProvider && props.execution?.cause === "muse_receiver_wait";
-  const showWaitAction = !agentQueue && (museOfferHeld || museConnectionWait || museDetectorLate || (!statusContent && delayedWait));
+  const showWaitAction = !agentQueue && (musePickupPaused || museConnectionWait || museDetectorLate || (!statusContent && delayedWait));
   const waitingAction = showWaitAction ? waitAction : null;
   const replySlot = props.agentName ? (
     <AgentReplyReference
@@ -264,7 +265,7 @@ export function TaskChatRunnerHeader({
       {replySlot}
       <div className={cn("flex min-h-6 min-w-0 items-center gap-2", !compactBottom && "pb-1", !props.agentName && "px-1", waitingAction && "flex-wrap")} data-testid="task-chat-runner-identity-row">
         {props.agentName ? <TaskChatAgentIdentity agentName={props.agentName} agentIcon={props.agentIcon} agent={props.agent} /> : null}
-        {(museOfferHeld ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={displayStartedAtMs}
+        {(musePickupPaused ? null : statusContent) ?? (agentQueue ? <AgentQueueWait queue={agentQueue} /> : null) ?? <RunnerTurnStatus status={props.status} startedAtMs={displayStartedAtMs}
           finishedAtMs={props.finishedAtMs} continuedAfterSteering={props.continuedAfterSteering}
           waitingLabel={waitingLabel} waitingForProvider={waitingForProvider} />}
         {waitingAction}
