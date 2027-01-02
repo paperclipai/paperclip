@@ -177,14 +177,16 @@ function buildIssueNavigationStateSql(
       -- policy, direct comment authorship, and exact timestamps.
       select pr.id
       from participant_reads pr
-      where exists (
-        select 1 from ${issueComments}
+      where coalesce((
+        select true from ${issueComments}
         where ${issueComments.companyId} = ${companyId}
           and ${issueComments.issueId} = pr.id
+          and ${issueComments.createdAt} > pr.comment_read_at
           and ${issueComments.deletedAt} is null
           and (${issueComments.authorUserId} is null or ${issueComments.authorUserId} <> ${userId})
-          and ${issueComments.createdAt} > pr.comment_read_at
-      )
+        order by ${issueComments.createdAt} desc
+        limit 1
+      ), false)
     ), request_unread_participants as materialized (
       select pr.id
       from participant_reads pr

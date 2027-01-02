@@ -260,6 +260,7 @@ export function touchedByUserCondition(
 export function withdrawnForUserReceiptFilter(companyId: string, userId: string) {
   return sql<boolean>`(
     ${activityLog.companyId} = ${companyId}
+    AND (${activityLog.details} ->> 'handledForUserId') IS NOT NULL
     AND (${activityLog.details} ->> 'handledForUserId') = ${userId}
     AND ${activityLog.details} -> 'receipt' ->> 'outcome' = 'withdrawn'
   )`;
@@ -328,18 +329,20 @@ export function buildUnreadActivityFromWatermarksCondition(params: {
   } = params;
   const externalCommentBranch = lastExternalCommentAt
     ? sql`${lastExternalCommentAt} > ${myLastTouchAt}`
-    : sql`EXISTS (
-        SELECT 1
+    : sql`COALESCE((
+        SELECT true
         FROM ${issueComments}
-        WHERE ${issueComments.issueId} = ${issues.id}
-          AND ${issueComments.companyId} = ${companyId}
+        WHERE ${issueComments.companyId} = ${companyId}
+          AND ${issueComments.issueId} = ${issues.id}
+          AND ${issueComments.createdAt} > ${myLastTouchAt}
           AND ${issueComments.deletedAt} IS NULL
           AND (
             ${issueComments.authorUserId} IS NULL
             OR ${issueComments.authorUserId} <> ${userId}
           )
-          AND ${issueComments.createdAt} > ${myLastTouchAt}
-      )`;
+        ORDER BY ${issueComments.createdAt} DESC
+        LIMIT 1
+      ), false)`;
   const pendingRequestBranch = latestPendingRequestAt
     ? sql`(${issues.status} NOT IN ('done', 'cancelled') AND ${latestPendingRequestAt} > ${myLastRequestReadAt})`
     : pendingUserRequestCondition(companyId, userId, myLastRequestReadAt);

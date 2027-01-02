@@ -191,12 +191,12 @@ export function buildParticipationBaseCtesSql(params: {
         SELECT DISTINCT ${activityLog.entityId} AS entity_id
         FROM ${activityLog}
         WHERE ${userParticipationActivityCondition(companyId, touchedByUserId)}
+          AND NOT EXISTS (
+            SELECT 1
+            FROM direct_issue_participants dip
+            WHERE dip.id_text = ${activityLog.entityId}
+          )
       ) al
-      WHERE NOT EXISTS (
-        SELECT 1
-        FROM direct_issue_participants dip
-        WHERE dip.id_text = al.entity_id
-      )
     ),
     ${membershipTailCtes}${archiveCte},
     eligible AS MATERIALIZED (
