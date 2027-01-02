@@ -51,7 +51,7 @@ import {
   nativeRetryCancellationCommitCondition,
   rethrowNativeCancellationLockConflict,
 } from "../native-runtime/native-cancellation-request.js";
-import { cancellationResultJson } from "../run-cancellation.js";
+import { cancellationResultJson, readRunCancellation } from "../run-cancellation.js";
 import { CONTROLLER_LEASE_LOST_FAILURE_CODE } from "../legacy-controller-lease.js";
 import { isWaitingConversation } from "../agent-conversations.js";
 import { PROCESS_IDENTITY_RECORDED } from "../native-local-process-stop.js";
@@ -675,6 +675,51 @@ function readNonEmptyString(value: unknown): string | null {
   return typeof value === "string" && value.trim().length > 0 ? value : null;
 }
 
+function nativeRunStopIntentSql() {
+  return sql`(${heartbeatRuns.runtimeMode} = 'native'
+    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'schema' = 'paperclip.native-cancellation.v1'
+    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'scope' = 'run'
+    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'reasonCode' = 'cancellation_run_only'
+    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'runId' = ${heartbeatRuns.id}::text
+    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'companyId' = ${heartbeatRuns.companyId}::text
+    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'issueId' = ${heartbeatRuns.nativeIssueId}::text)`;
+}
+
+function recordedResumeStopSql() {
+  const result = heartbeatRuns.resultJson;
+  return sql<boolean>`coalesce(${heartbeatRuns.runtimeMode} = 'native' and (
+    jsonb_typeof(${result}->'startupCancellation') = 'object'
+    or ${result}->'executionCancellation'->>'state' in ('requested', 'acknowledged')
+    or ${result}->'cancellation'->'expected' = 'true'::jsonb
+    or (${nativeRunStopIntentSql()} and ${result}->'nativeCancellation'->>'dispatchState' = 'acknowledged')
+  ), false)`;
+}
+
+function currentNativeStopFieldsSql() {
+  return sql`(
+    select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
+    from jsonb_each(${heartbeatRuns.resultJson}) as stop_field(key, value)
+    where stop_field.key in ('nativeCancellation', 'executionCancellation', 'startupCancellation',
+      'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'reassignmentStopRequested')
+  )`;
+}
+
+function cancelledNativeResultSql(incoming: Record<string, unknown>) {
+  const startup = sql`${heartbeatRuns.resultJson}->'startupCancellation'`;
+  const budget = sql`${startup}->'budgetEnforcement'`;
+  const delivery = parseObject(parseObject(incoming.startupCancellation).budgetEnforcement);
+  const deliveredAt = readNonEmptyString(delivery.deliveredAt);
+  const currentStartup = deliveredAt ? sql`case when jsonb_typeof(${budget}) = 'object' and ${budget}->>'deliveredAt' is null
+      and (${budget}) - 'lastAttemptAt' = ${JSON.stringify(delivery)}::jsonb - 'lastAttemptAt' - 'deliveredAt'
+      then jsonb_set(${startup}, '{budgetEnforcement,deliveredAt}', to_jsonb(${deliveredAt}::text))
+      else ${startup} end` : startup;
+  return sql`${preserveWorkspaceRestoreRecoveryMetadataSql(incoming, true)}
+    || case when ${nativeRunStopIntentSql()} then ${currentNativeStopFieldsSql()} else '{}'::jsonb end
+    || case when jsonb_typeof(${startup}) = 'object'
+      then jsonb_build_object('startupCancellation', ${currentStartup})
+      else '{}'::jsonb end`;
+}
+
 function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown> | null, setupFailure = false) {
   const projected = incoming === null ? sql`null::jsonb` : sql`${JSON.stringify(incoming)}::jsonb`;
   const result = setupFailure ? sql`case when ${heartbeatRuns.runtimeMode} = 'native'
@@ -686,19 +731,8 @@ function preserveNativeExecutionObligationsSql(incoming: Record<string, unknown>
     and ${projected}->'executionRecovery'->>'kind' = 'bootstrap'
     and ${projected}->'executionRecovery'->>'providerWorkStarted' = 'false'
     then ${projected} - 'executionRecovery' else ${projected} end` : projected;
-  return sql`case when ${heartbeatRuns.runtimeMode} = 'native'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'schema' = 'paperclip.native-cancellation.v1'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'scope' = 'run'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'reasonCode' = 'cancellation_run_only'
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'runId' = ${heartbeatRuns.id}::text
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'companyId' = ${heartbeatRuns.companyId}::text
-    and ${heartbeatRuns.resultJson}->'nativeCancellation'->>'issueId' = ${heartbeatRuns.nativeIssueId}::text
-    then coalesce(${result}, '{}'::jsonb) || (
-      select coalesce(jsonb_object_agg(stop_field.key, stop_field.value), '{}'::jsonb)
-      from jsonb_each(${heartbeatRuns.resultJson}) as stop_field(key, value)
-      where stop_field.key in ('nativeCancellation', 'executionCancellation', 'startupCancellation',
-        'cancellation', 'cancelledByActorType', 'cancelledByUserId', 'reassignmentStopRequested')
-    ) else ${result} end`;
+  return sql`case when ${nativeRunStopIntentSql()}
+    then coalesce(${result}, '{}'::jsonb) || ${currentNativeStopFieldsSql()} else ${result} end`;
 }
 
 /** Run lifecycle binds status, progress, liveness, and completion operations. */
@@ -1341,9 +1375,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
               ...patch,
               ...(status === "failed" && patch?.resultJson !== undefined ? { resultJson: preserveNativeExecutionObligationsSql(patch.resultJson, options?.setupFailure) } : {}),
               ...(status === "cancelled" && previousStatus?.runtimeMode === "native" && patch?.resultJson
-                ? { resultJson: options?.preparingNativeResume
-                  ? preserveNativeExecutionObligationsSql(patch.resultJson)
-                  : preserveWorkspaceRestoreRecoveryMetadataSql(patch.resultJson) } : {}),
+                ? { resultJson: cancelledNativeResultSql(patch.resultJson) } : {}),
               ...(patch?.usageJson ? { usageJson: preserveAcceptedRunUsageProjectionSql(patch.usageJson) } : {}),
               executionStatusDeliveryId: randomUUID(),
               updatedAt: new Date(),
@@ -1365,7 +1397,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
                     sql`${heartbeatRuns}.xmin::text = ${previous?.rowVersion ?? null}`,
                   ]
                   : []),
-                ...(status === "failed" && options?.preparingNativeResume ? [sql`${recordedUserStopRequestSql()} is not true`] : []),
+                ...(status === "failed" && options?.preparingNativeResume ? [not(recordedResumeStopSql())] : []),
                 ...(cancellationCondition ? [cancellationCondition] : []),
                 ...(unstartedCancelCondition ? [unstartedCancelCondition] : []),
                 ...(isHeartbeatRunTerminalStatus(status)
@@ -1426,25 +1458,26 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
   // still running or queued, it forces a terminal status before the lease is
   // released. It never overwrites a status that another path already made
   // terminal.
-  async function terminalizeRunOnLeaseRelease(
-    staleRun: typeof heartbeatRuns.$inferSelect,
-    releaseStoppedResume?: (run: typeof heartbeatRuns.$inferSelect, reason: string) => Promise<void>,
-  ): Promise<typeof heartbeatRuns.$inferSelect> {
-    if (isNativeRunnerOwnershipHeld(staleRun)) return staleRun;
-    if (isHeartbeatRunTerminalStatus(staleRun.status)) return staleRun;
-    if (staleRun.status !== "running" && staleRun.status !== "queued") return staleRun;
+  async function terminalizeForLeaseRelease(staleRun: HeartbeatRun, preparingNativeResume = false) {
+    const unchanged = (run: HeartbeatRun) => ({ run, releaseStoppedResume: false });
+    if (isNativeRunnerOwnershipHeld(staleRun)) return unchanged(staleRun);
+    if (isHeartbeatRunTerminalStatus(staleRun.status)) return unchanged(staleRun);
+    if (staleRun.status !== "running" && staleRun.status !== "queued") return unchanged(staleRun);
     let run = staleRun;
+    let stoppedResume = false;
     let write: Awaited<ReturnType<typeof setRunStatusFromLive>> | null = null;
     let terminalStatus: "succeeded" | "cancelled" | "interrupted" = "interrupted";
     let issueId: string | null = null;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const current = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id))
-        .then((rows) => rows[0] ?? null);
-      if (!current) return run;
-      run = current;
-      if (isNativeRunnerOwnershipHeld(run)) return run;
-      if (isHeartbeatRunTerminalStatus(run.status)) return run;
-      if (run.status !== "running" && run.status !== "queued") return run;
+      const [current] = await db.select({
+        run: heartbeatRuns, stoppedResume: preparingNativeResume ? recordedResumeStopSql() : sql<boolean>`false`,
+      }).from(heartbeatRuns).where(eq(heartbeatRuns.id, run.id));
+      if (!current) return unchanged(run);
+      run = current.run;
+      stoppedResume = current.stoppedResume;
+      if (isNativeRunnerOwnershipHeld(run)) return unchanged(run);
+      if (isHeartbeatRunTerminalStatus(run.status)) return unchanged(run);
+      if (run.status !== "running" && run.status !== "queued") return unchanged(run);
 
       // Choose the terminal status that reflects the true outcome. When the issue
       // already reached a terminal status, the run reached its goal, so use the
@@ -1465,7 +1498,7 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
       // Teardown can beat the cancellation finalizer. Preserve the acknowledged
       // user intent instead of reporting an infrastructure interruption.
       const acknowledgedGitHubSupersession = hasAcknowledgedNativeGitHubSupersessionStopIntent(run);
-      if (hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
+      if (stoppedResume || hasRecordedUserStopRequest(run) || hasAcknowledgedNativeStopIntent(run) || hasAcknowledgedNativeReassignmentStopIntent(run)
         || hasAcknowledgedNativeLifecycleStopIntent(run) || acknowledgedGitHubSupersession) terminalStatus = "cancelled";
 
       // Match both "running" and "queued". A queued run has released its lease but
@@ -1477,10 +1510,10 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         ["running", "queued"],
         {
           finishedAt: run.finishedAt ?? new Date(),
-          error: run.error ?? (terminalStatus === "interrupted"
+          error: run.error ?? (stoppedResume ? readRunCancellation(run.resultJson)?.reason : null) ?? (terminalStatus === "interrupted"
             ? `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown` : null),
           errorCode:
-            run.errorCode ??
+            run.errorCode ?? (stoppedResume ? readNonEmptyString(parseObject(run.resultJson?.startupCancellation).errorCode) : null) ??
             (acknowledgedGitHubSupersession
               ? "github_review_superseded"
               : terminalStatus === "interrupted"
@@ -1490,17 +1523,17 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
         undefined,
         terminalStatus === "cancelled"
           ? undefined
-          : and(not(recordedUserStopRequestSql()), not(acknowledgedNativeGitHubSupersessionStopSql())),
-        releaseStoppedResume ? { preparingNativeResume: true } : undefined,
+          : and(not(preparingNativeResume ? recordedResumeStopSql() : recordedUserStopRequestSql()),
+            not(acknowledgedNativeGitHubSupersessionStopSql())),
       );
       if (write.updated) break;
       if (!write.run || isHeartbeatRunTerminalStatus(write.run.status)) break;
     }
-    if (!write) return run;
+    if (!write) return unchanged(run);
     const message = `run terminalized on environment lease release: heartbeat_runs.status was still ${run.status} at teardown`;
     if (!write.updated) {
       // Another path already finalized the run. Keep that terminal outcome.
-      return write.run ?? run;
+      return unchanged(write.run ?? run);
     }
 
     const terminalRun = write.run;
@@ -1522,11 +1555,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
           "failed to append run event for lease-release terminalization",
         );
       });
-      if (releaseStoppedResume && terminalRun.status === "cancelled" && hasRecordedUserStopRequest(terminalRun)) {
-        await releaseStoppedResume(terminalRun, terminalRun.error ?? "Cancelled by a user");
-      }
     }
-    return terminalRun ?? run;
+    return { run: terminalRun ?? run, releaseStoppedResume: stoppedResume && terminalRun?.status === "cancelled" };
   }
 
   function publishRunLifecyclePluginEvent(
@@ -3229,7 +3259,8 @@ export function createHeartbeatLifecycle(db: Db, dependencies: HeartbeatLifecycl
     handleRunLivenessContinuation,
     handleSuccessfulRunHandoff,
     updateRuntimeState,
-    terminalizeRunOnLeaseRelease,
+    terminalizeForLeaseRelease,
+    terminalizeRunOnLeaseRelease: async (run: HeartbeatRun) => (await terminalizeForLeaseRelease(run)).run,
     clearDetachedRunWarning,
   };
 }

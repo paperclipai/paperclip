@@ -2355,7 +2355,9 @@ export function heartbeatService(
     // Set once the dispatch gate enters the adapter or native executor. Unlike
     // nativeDispatchStarted it also covers a gate that fails after entering.
     let dispatchGateEntered = false;
-    const preparingNativeResume = () => !!runOptions.nativeResumeClaim && !dispatchGateEntered && !nativeDispatchStarted;
+    const preparingNativeResume = () => !dispatchGateEntered && !nativeDispatchStarted &&
+      (Boolean(runOptions.nativeResumeClaim) || runOptions.nativeRestartRecovery?.kind === "bootstrap_incomplete"
+        || runOptions.nativeRestartRecovery?.kind === "resume_dead_runner");
     const nativeDispatchMayHaveStarted = () => nativeDispatchStarted || dispatchGateEntered || nativeOwnershipHeld
       || Boolean(runOptions.nativeRestartRecovery || runOptions.nativeLeaseOwner);
     const preparationHandedOff = () => shutdownHandedOff() && !legacyAdapterEntered && !nativeDispatchStarted;
@@ -5540,6 +5542,7 @@ export function heartbeatService(
       let failedProcessCancellationSeen = failedProcessRunCancellations.has(run.id);
       await instructionWorkingCopy?.nativeInstructionReservation?.release().catch(error => logger.warn({ runId: run.id, err: error }, "Managed warm session preparation cleanup failed"));
       let latestRun = await getRun(run.id).catch(() => null);
+      let stoppedResume: typeof latestRun = null;
       if (preparationHandedOff() && (!latestRun || latestRun.status === "running")) nativeSessionResumeScheduled = true;
       nativeOwnershipHeld =
         nativeOwnershipHeld ||
@@ -5606,18 +5609,14 @@ export function heartbeatService(
           !nativeWorkspaceFinalizeScheduled &&
           !nativeOwnershipHeld && !nativeStartupCleanupScheduled && !nativeStartupCleanupError
         ) {
-          latestRun = await terminalizeRunOnLeaseRelease(
-            latestRun,
-            preparingNativeResume() ? runControl.releaseCancelledRun : undefined,
-          ).catch(
-            (terminalizeErr) => {
-              logger.error(
-                { err: terminalizeErr, runId: run.id },
-                "failed to terminalize run before environment lease release",
-              );
-              return latestRun;
-            },
-          );
+          const disposition = await runLifecycle.terminalizeForLeaseRelease(latestRun, preparingNativeResume()).catch(err => {
+            logger.error({ err, runId: run.id }, "failed to terminalize run before environment lease release");
+            return null;
+          });
+          if (disposition) {
+            latestRun = disposition.run;
+            if (disposition.releaseStoppedResume) stoppedResume = disposition.run;
+          }
           if (preparingNativeResume() && latestRun?.status === "cancelled" && !hasRequiredWorkspaceRecovery(latestRun.resultJson)) {
             await preserveNativeWorkspaceOnFailure();
           }
@@ -5836,6 +5835,11 @@ export function heartbeatService(
         if (adapterExecutionControls.get(run.id) === executionControl) {
           adapterExecutionControls.delete(run.id);
         }
+      }
+      if (stoppedResume && !nativeOwnershipHeld) {
+        await runControl.releaseCancelledRun(stoppedResume, stoppedResume.error ?? "Run cancelled").catch(err => {
+          logger.error({ err, runId: run.id }, "Failed to release a cancelled native resume after cleanup");
+        });
       }
       if (latestRun) await reconcileMuseNativeTerminalRun(db, latestRun);
       // Scratch preparation is optional. Its removal cannot be the only proof

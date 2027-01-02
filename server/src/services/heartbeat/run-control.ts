@@ -1923,7 +1923,6 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
     await setWakeupStatus(run.wakeupRequestId, "cancelled", { finishedAt: run.finishedAt ?? new Date(), error: reason });
     await releaseIssueExecutionAndPromote(run);
     await finalizeAgentStatus(run.agentId, "cancelled", undefined, { wasFirstHeartbeat: timerClaimWasFirstHeartbeat(run) });
-    await startNextQueuedRunForAgent(run.agentId);
   }
 
   async function cancelRun(
@@ -2083,6 +2082,7 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       }
       if (run.status === "cancelled" && readNativeStartupCleanup(run)?.state === "complete" && await settleStartupCleanup(run)) {
         await releaseCancelledRun(run, reason);
+        await startNextQueuedRunForAgent(run.agentId);
       }
       return run;
     }
